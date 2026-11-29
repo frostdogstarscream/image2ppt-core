@@ -79,7 +79,7 @@ def verified_owner(identifier,graph,source,baseline):
 
 
 def _tight_peer_ink_mask(source, bbox, size, pad=2):
-    """Return a tight dilated glyph/ink mask when a peer sits on a clean local surround."""
+    """Return a tight dilated glyph/ink mask when a peer sits on a clean or smoothly graded surround."""
     import cv2
     w_img, h_img = size
     bx, by, bw, bh = [float(v) for v in bbox]
@@ -98,44 +98,114 @@ def _tight_peer_ink_mask(source, bbox, size, pad=2):
     if len(border_vals) < 12:
         border_vals = np.concatenate([outer[0, :], outer[-1, :], outer[:, 0], outer[:, -1]], axis=0)
     bg = np.median(border_vals, axis=0)
-    if float(np.percentile(np.abs(border_vals - bg).max(1), 80)) > 8.0:
-        return None
     crop = source[y0:y1, x0:x1].astype(np.float32)
-    ink = np.abs(crop - bg).max(2) > 14.0
+    if float(np.percentile(np.abs(border_vals - bg).max(1), 80)) <= 14.0:
+        ink = np.abs(crop - bg).max(2) > 14.0
+    else:
+        oh, ow = outer.shape[:2]
+        if oh < 3:
+            return None
+        row_bg = np.zeros((oh, 3), dtype=np.float32)
+        valid_rows = np.zeros(oh, dtype=bool)
+        for r in range(oh):
+            row_b = outer[r, ~inner_mask[r]]
+            if len(row_b) >= 2:
+                row_bg[r] = np.median(row_b, axis=0)
+                valid_rows[r] = True
+        if int(valid_rows.sum()) < max(3, oh // 2):
+            return None
+        vr_idx = np.flatnonzero(valid_rows)
+        all_r = np.arange(oh, dtype=np.float32)
+        for c_idx in range(3):
+            row_bg[:, c_idx] = np.interp(all_r, vr_idx.astype(np.float32), row_bg[vr_idx, c_idx])
+        outer_err = np.abs(outer - row_bg[:, None, :]).max(2)
+        if float(np.percentile(outer_err[~inner_mask], 80)) > 14.0:
+            return None
+        crop_bg = row_bg[y0 - by0:y1 - by0, None, :]
+        ink = np.abs(crop - crop_bg).max(2) > 14.0
     frac = float(ink.mean())
     if frac < 0.02 or frac > 0.72 or int(ink.sum()) < 6:
         return None
     full = np.zeros((h_img, w_img), bool)
-    k = 2 * pad + 1
-    full[y0:y1, x0:x1] = cv2.dilate(ink.astype('uint8'), np.ones((k, k), np.uint8)) > 0
+    if pad > 0:
+        k = 2 * pad + 1
+        full[y0:y1, x0:x1] = cv2.dilate(ink.astype('uint8'), np.ones((k, k), np.uint8)) > 0
+    else:
+        full[y0:y1, x0:x1] = ink
     return full
+
+
+def _voronoi_peer_erase_mask(peer_pad1, peer_core, own_core, region_box, size):
+    """Clip tight peer halo along Voronoi midpoints between peer_core and own_core."""
+    import cv2
+    w_img, h_img = size
+    x0 = max(0, int(np.floor(region_box[0])))
+    y0 = max(0, int(np.floor(region_box[1])))
+    x1 = min(w_img, int(np.ceil(region_box[0] + region_box[2])))
+    y1 = min(h_img, int(np.ceil(region_box[1] + region_box[3])))
+    if x1 <= x0 or y1 <= y0:
+        return peer_pad1
+    own_sub = own_core[y0:y1, x0:x1]
+    peer_sub = peer_core[y0:y1, x0:x1]
+    pad1_sub = peer_pad1[y0:y1, x0:x1]
+    if not own_sub.any() or not peer_sub.any():
+        return peer_pad1
+    d_own = cv2.distanceTransform((~own_sub).astype(np.uint8), cv2.DIST_L2, 5)
+    d_peer = cv2.distanceTransform((~peer_sub).astype(np.uint8), cv2.DIST_L2, 5)
+    out = peer_pad1.copy()
+    out[y0:y1, x0:x1] = (pad1_sub & ((d_peer <= d_own) | peer_sub)) & ~own_sub
+    return out
 
 
 def protection(text,graph,source,blocked,baseline=None,*,purpose='erase',diagnostics=None):
     from .parallel_fusion import glyph_evidence
     classified=roles(graph);surfaces={s.id:s for s in graph.surface.shapes}
-    size=source.shape[1::-1];context=blocked.copy();panels=[];rows=[]
+    size=source.shape[1::-1];context=blocked.copy();erase_base=blocked.copy();panels=[];rows=[]
     near_box=[text.bbox[0]-8,text.bbox[1]-8,text.bbox[2]+16,text.bbox[3]+16]
+    intersecting_peers = [p for p in graph.text.texts if p.id != text.id and intersection(p.bbox, near_box)]
+    own_core = _tight_peer_ink_mask(source, text.bbox, size, pad=0) if intersecting_peers else None
     for peer in graph.text.texts:
         if peer.id==text.id:continue
-        tight=_tight_peer_ink_mask(source,peer.bbox,size,pad=2) if intersection(peer.bbox,near_box) else None
-        if tight is not None:
-            context|=tight
-            rows.append((peer.id,'TEXT',tight,{'method':'tight-peer-glyph-mask/1'}))
+        if intersection(peer.bbox, near_box):
+            tight_ctx = _tight_peer_ink_mask(source, peer.bbox, size, pad=2)
+            if tight_ctx is not None:
+                context |= tight_ctx
+                peer_core = _tight_peer_ink_mask(source, peer.bbox, size, pad=0)
+                tight_pad1 = _tight_peer_ink_mask(source, peer.bbox, size, pad=1)
+                if tight_pad1 is not None and peer_core is not None and own_core is not None:
+                    ux0 = min(near_box[0], text.bbox[0], peer.bbox[0]) - 2
+                    uy0 = min(near_box[1], text.bbox[1], peer.bbox[1]) - 2
+                    ux1 = max(near_box[0] + near_box[2], text.bbox[0] + text.bbox[2], peer.bbox[0] + peer.bbox[2]) + 2
+                    uy1 = max(near_box[1] + near_box[3], text.bbox[1] + text.bbox[3], peer.bbox[1] + peer.bbox[3]) + 2
+                    erase_mask = _voronoi_peer_erase_mask(tight_pad1, peer_core, own_core, [ux0, uy0, ux1 - ux0, uy1 - uy0], size)
+                    method = 'voronoi-tight-peer-glyph-mask/1'
+                elif tight_pad1 is not None:
+                    erase_mask = tight_pad1
+                    method = 'tight-peer-glyph-mask-pad1/1'
+                else:
+                    erase_mask = tight_ctx
+                    method = 'tight-peer-glyph-mask/1'
+                erase_base |= erase_mask
+                rows.append((peer.id, 'TEXT', erase_mask, {'method': method}))
+            else:
+                mask = rectangle(peer.bbox, size)
+                context |= mask
+                erase_base |= mask
+                rows.append((peer.id, 'TEXT', mask, {'method': 'independent-text-scope'}))
         else:
-            mask=rectangle(peer.bbox,size);context|=mask
+            mask=rectangle(peer.bbox,size);context|=mask;erase_base|=mask
             rows.append((peer.id,'TEXT',mask,{'method':'independent-text-scope'}))
     for peer in graph.asset.objects:
         role=classified[peer.id];mask=verified_owner(peer.id,graph,source,baseline)
         if mask is not None:
-            context|=mask
+            context|=mask;erase_base|=mask
             rows.append((peer.id,role['role'],mask,{'method':'hash-bound-verified-owner-mask'}))
             continue
         if (role['role']!='BACKGROUND_PANEL_CANDIDATE' and intersection(peer.bbox,near_box)
                 and (min(peer.bbox[2],peer.bbox[3])<=14 or role['role']=='FOREGROUND_OBJECT')):
             tight=_tight_peer_ink_mask(source,peer.bbox,size,pad=2)
             if tight is not None:
-                context|=tight
+                context|=tight;erase_base|=tight
                 rows.append((peer.id,role['role'],tight,{'method':'tight-peer-ink-mask/1'}))
                 continue
         mask=rectangle(peer.bbox,size)
@@ -143,7 +213,7 @@ def protection(text,graph,source,blocked,baseline=None,*,purpose='erase',diagnos
         if role['role']=='BACKGROUND_PANEL_CANDIDATE' and intersection(peer.bbox,text.bbox):
             containing=[surfaces[i] for i in role['surface_ids'] if intersection(surfaces[i].bbox,text.bbox)>0]
             if not containing:
-                context|=mask;rows.append((peer.id,role['role'],mask,report));continue
+                context|=mask;erase_base|=mask;rows.append((peer.id,role['role'],mask,report));continue
             surface=max(containing,key=lambda b:intersection(b.bbox,text.bbox))
             evidence,report=panel_evidence(peer,surface,graph,source)
             report['surface_id']=surface.id
@@ -154,7 +224,7 @@ def protection(text,graph,source,blocked,baseline=None,*,purpose='erase',diagnos
                 clean,_,_=evidence
                 panels.append((peer.id,mask&~clean,report))
                 continue
-        context|=mask;rows.append((peer.id,role['role'],mask,report))
+        context|=mask;erase_base|=mask;rows.append((peer.id,role['role'],mask,report))
     if purpose=='context':return context
     if purpose not in ('erase','both'):raise ValueError('unsupported protection purpose')
     allowed=np.zeros(source.shape[:2],bool)
@@ -168,7 +238,7 @@ def protection(text,graph,source,blocked,baseline=None,*,purpose='erase',diagnos
             if min(box[:2])<0 or x+w+3>size[0] or y+h+3>size[1]:raise ValueError('target leaves source')
             backing,_=background_model(source,box,context)
             style=next(s for s in graph.text.styles if s.id==text.style)
-            ink,_=glyph_evidence(source,box,style.color,backing)
+            ink,_=glyph_evidence(source,box,style.color,backing,multi_color=True)
             original=np.zeros(source.shape[:2],bool);original[y-3:y+h+3,x-3:x+w+3]=ink
             reference,fit=fit_gradient(source,box,context)
             completion=TextMaskCompletion.analyze(source,original,context,box,reference,glyph_height=style.size_px)
@@ -176,7 +246,7 @@ def protection(text,graph,source,blocked,baseline=None,*,purpose='erase',diagnos
                 allowed=completion.masks['semantic_completion']
         except (ValueError,RecoveryBlocked) as exc:
             for _,_,report in panels:report['target_mask_failure']=str(exc)
-    protected=context.copy()
+    protected=erase_base.copy()
     for identifier,mask,report in panels:
         mask=mask&~allowed
         report.update(target_authorized_pixels=int(allowed.sum()),remaining_unknown_pixels=int(mask.sum()))

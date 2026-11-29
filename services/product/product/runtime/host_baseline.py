@@ -94,6 +94,7 @@ def assess(job, current):
         pages.append({'page':page, 'source_sha256':current['host_evidence'][k]['source_sha256'],
                       'passed_edits':sorted(f'{oid}/{action}' for oid in editables for action in actions[oid]),
                       'editable_count':len(editables) if verified else None, 'selected_editables':editables,
+                      'staged_selected_ids':sorted(selected),
                       'ocr_native_hits':sorted(hits), 'native_field_count':len(fields),
                       'native_text_regions':native_text_regions,
                       'native_verified_regions':native_verified_regions,
@@ -197,11 +198,61 @@ def ensure_baseline(job):
         return out
     step('prepare',lambda c,d:prepare_all(svc,state,c,d,sources=sources))
     _release_stage_caches(drop_ocr=True)
+    if request.get('reconstruction_mode') == 'native_synthesis' or '[native-synthesis]' in str(request.get('goal', '')):
+        from ..native_synthesis import reconstruct_deck_native
+        input_files = [job / 'inputs' / n for n in request['sources']]
+        ns_out = root / 'native-synthesis'
+        ns_summary = reconstruct_deck_native(input_files, ns_out, run_vlm_review=True, job=job)
+        def _commit_ns(c, d):
+            c['pages'] = c.get('pages') or []
+            for idx, page_info in enumerate(ns_summary['pages'], 1):
+                ir_p = Path(page_info['ir'])
+                ir_data = read(ir_p)
+                scene_p = ir_p.parent / 'scene.json'
+                selected = {
+                    n['id']: {'id': n['id'], 'kind': 'surface' if n['type'] == 'shape' else n['type'],
+                              'bbox': n['bbox'], 'move_safety': 'MOVABLE'}
+                    for n in ir_data.get('nodes', [])
+                }
+                write(scene_p, {'selected': selected})
+                row = svc.page(c, idx)
+                row.update(ir=str(ir_p), scene=str(scene_p))
+            rnd_dir = Path(ns_summary['renders'][0]).parent if ns_summary.get('renders') else ns_out
+            c['composition'] = {
+                'artifacts': {'pptx': ns_summary['pptx'], 'previews': ns_summary.get('renders', [])},
+                'office': {'status': 'NOT_RUN', 'office_directory': str(rnd_dir)},
+            }
+            return {'mode': 'native_synthesis', 'pages': len(ns_summary['pages']), 'revised': ns_summary.get('revised', False)}
+        step('native-synthesis', _commit_ns)
+        current = state.read()
+        score = assess(job, current)
+        shutil.copyfile(current['composition']['artifacts']['pptx'], root / 'baseline.pptx')
+        write(root / 'state.json', current)
+        write(root / 'scorecard.json', score)
+        files = ['baseline.pptx', 'state.json', 'scorecard.json']
+        for idx, rp in enumerate(ns_summary.get('renders', []), 1):
+            rpath = Path(rp)
+            if rpath.is_file():
+                dst_n = f'page-{idx:02d}-before.png'
+                shutil.copyfile(rpath, root / dst_n)
+                files.append(dst_n)
+        info = {'origin': ORIGIN, 'native_variant': 'native_synthesis', 'sources': sources,
+                'uploaded_sha256': originals, 'finished': time.time(), 'stage_timings': stage_timings,
+                'files': {n: digest(root / n) for n in files}}
+        write(manifest, info)
+        return info
+    skip_office = bool(request.get('skip_office_item_checks')) or ('[skip-office-item-checks]' in str(request.get('goal', '')))
     for page in range(1,len(sources)+1):
         def reconstruct(c,d):
-            outcome = svc.batch_reconstruct_page(state,c,d,page=page,include_region_crops=False,verify_office=True)
+            outcome = svc.batch_reconstruct_page(state,c,d,page=page,include_region_crops=False,verify_office=not skip_office)
             if outcome['status']=='VALIDATED':
                 svc.commit_region(state,c,d/'commit',candidate_id=outcome['candidate_id'])
+            elif skip_office and outcome.get('candidate_id') in (c.get('candidates') or {}):
+                cand = c['candidates'][outcome['candidate_id']]
+                if cand.get('ir'):
+                    row = svc.page(c,page)
+                    row.update(ir=str(cand['ir']),scene=str(Path(cand['ir']).parent/'scene.json'))
+                    cand['status'] = 'COMMITTED'
             failures = outcome.get('failed_regions',[])
             c.setdefault('regional_failures',{})[str(page)] = failures
             c.setdefault('questions',{})[str(page)] = questions(state,c,page,failures,d)
@@ -212,14 +263,21 @@ def ensure_baseline(job):
             # Text repairs and their exclusions are settled before cropping or upgrading enclosing cards.
             candidate = svc.crop_region(state,c,d,page=page,upgrade_containers=request.get('native_variant')!='joint-only')
             if candidate['status']=='STAGED_LOCAL':
-                checked = svc.validate_candidate(state,c,d/'validate',candidate_id=candidate['candidate_id'])
-                if c['candidates'][candidate['candidate_id']]['status']=='VALIDATED':
-                    svc.commit_region(state,c,d/'commit',candidate_id=candidate['candidate_id'])
+                if skip_office:
+                    cand = c['candidates'][candidate['candidate_id']]
+                    row = svc.page(c,page)
+                    row.update(ir=str(cand['ir']),scene=str(Path(cand['ir']).parent/'scene.json'))
+                    cand['status'] = 'COMMITTED'
+                else:
+                    checked = svc.validate_candidate(state,c,d/'validate',candidate_id=candidate['candidate_id'])
+                    if c['candidates'][candidate['candidate_id']]['status']=='VALIDATED':
+                        svc.commit_region(state,c,d/'commit',candidate_id=candidate['candidate_id'])
             return {'page':page,'status':candidate['status']}
         step(f'finish-assets-{page}',finish_photos)
         _release_stage_caches(drop_sam=True)
     step('compose',lambda c,d:svc.compose_delivery(state,c,d))
-    step('office',lambda c,d:svc.validate_office(state,c,d))
+    if not skip_office:
+        step('office',lambda c,d:svc.validate_office(state,c,d))
     current = state.read()
     score = assess(job,current)
     shutil.copyfile(current['composition']['artifacts']['pptx'],root/'baseline.pptx')

@@ -9,6 +9,7 @@ import sys
 import cv2
 import numpy as np
 from PIL import Image
+from .contracts import intersection
 from .materialize import digest,write,font_gate
 from .object_extract import rectangle,load_page
 from .object_closure import assemble
@@ -436,6 +437,8 @@ def adapt(graph,directory):
             snode['fill_opacity']=s.fill_opacity
         if s.corner_radius_px is not None:
             snode['corner_radius_px']=min(float(s.corner_radius_px),min(s.bbox[2],s.bbox[3])/2.0)
+        if getattr(s,'adj_px',None) is not None:
+            snode['adj_px']=min(float(s.adj_px),max(float(s.bbox[2]),float(s.bbox[3])))
         if s.fill_gradient is not None:
             snode['fill_gradient']=s.fill_gradient.model_dump(exclude_none=True)
         if s.shadow is not None:
@@ -492,21 +495,241 @@ def adapt(graph,directory):
         elif c['kind']=='text':
             t=next(t for t in graph.text.texts if t.id==c['id']);s=styles[t.style];ev='ev-'+t.id
             ir['evidence'].append({'id':ev,'kind':'text','bbox':t.bbox,'text':t.text})
-            max_ln_chars=max((len(ln) for ln in t.text.split('\n')), default=0)
-            allow_wrap=('\n' in t.text) and (float(t.bbox[2]) >= max_ln_chars * float(s.size_px) + 8.0)
-            node={'id':t.id,'type':'text','bbox':t.bbox,'z':z,'evidence_ids':[ev],'text':t.text,**attrs(s),
-                  'align':t.align,'wrap':allow_wrap,'insets':[0,0,0,0],'vertical_anchor':'top','paragraphs':[]}
+            tbbox = list(t.bbox)
+            tx0_orig, ty0_orig, tw0_orig, th0_orig = [float(v) for v in tbbox]
+            slide_w = float(((ir.get('canvas') or {}).get('target_px') or graph.image_size or [1280.0, 720.0])[0])
+            enclosing_surf = [
+                s_n.bbox for s_n in graph.surface.shapes
+                if s_n.bbox[2] >= max(64.0, tw0_orig + 8.0)
+                and intersection(t.bbox, s_n.bbox) >= 0.80 * max(1.0, tw0_orig * th0_orig)
+            ]
+            best_sb = min(enclosing_surf, key=lambda sb: float(sb[2]) * float(sb[3])) if enclosing_surf else None
+            peers = [
+                *[o.bbox for o in graph.text.texts if o.id != t.id],
+                *[o.bbox for o in graph.asset.objects if o.id != t.id],
+            ]
+            eff_align = t.align
+            if (eff_align == 'left' and '\n' not in t.text and not getattr(t, 'bullet_char', None)
+                    and len(t.text.strip()) <= 18 and best_sb is not None and tw0_orig <= 0.78 * float(best_sb[2])):
+                sbx, sby, sbw, sbh = [float(v) for v in best_sb]
+                ml = tx0_orig - sbx
+                mr = (sbx + sbw) - (tx0_orig + tw0_orig)
+                band_has_peer = any(
+                    ob and len(ob) == 4
+                    and min(ty0_orig + th0_orig, float(ob[1]) + float(ob[3])) > max(ty0_orig, float(ob[1]))
+                    and float(ob[0]) + float(ob[2]) > sbx + 4.0 and float(ob[0]) < sbx + sbw - 4.0
+                    and intersection(t.bbox, ob) == 0.0
+                    for ob in peers
+                )
+                if not band_has_peer and min(ml, mr) >= 8.0 and abs(ml - mr) <= max(7.0, 0.05 * sbw):
+                    eff_align = 'center'
+            allow_wrap = (
+                ('\n' in t.text)
+                or (len(t.text) >= 10 and tw0_orig >= 3.0 * float(s.size_px))
+                or (best_sb is not None and len(t.text) >= 5 and tw0_orig >= 2.2 * float(s.size_px))
+            )
+            if allow_wrap and eff_align == 'left':
+                max_right = slide_w - 4.0
+                if best_sb is not None:
+                    max_right = min(max_right, float(best_sb[0]) + float(best_sb[2]) - 6.0)
+                for ob in peers:
+                    if not ob or len(ob) != 4:
+                        continue
+                    ox, oy, ow, oh = [float(v) for v in ob]
+                    if min(ty0_orig + th0_orig, oy + oh) <= max(ty0_orig, oy):
+                        continue
+                    if ox >= tx0_orig + tw0_orig - 2.0:
+                        max_right = min(max_right, ox - 4.0)
+                if max_right >= tx0_orig + tw0_orig + 4.0:
+                    slack = min(12.0, max(4.0, 0.45 * float(s.size_px)))
+                    tbbox[2] = round(max(tw0_orig, min(max_right - tx0_orig, tw0_orig + slack)), 2)
+                elif '\n' not in t.text and best_sb is None:
+                    allow_wrap = False
+            elif eff_align == 'center':
+                bound_l, bound_r = 12.0, slide_w - 12.0
+                if best_sb is not None:
+                    bound_l = max(bound_l, float(best_sb[0]) + 4.0)
+                    bound_r = min(bound_r, float(best_sb[0]) + float(best_sb[2]) - 4.0)
+                max_sym = min(
+                    max(0.0, tx0_orig - bound_l),
+                    max(0.0, bound_r - (tx0_orig + tw0_orig)),
+                )
+                for ob in peers:
+                    if not ob or len(ob) != 4:
+                        continue
+                    ox, oy, ow, oh = [float(v) for v in ob]
+                    if min(ty0_orig + th0_orig, oy + oh) <= max(ty0_orig, oy):
+                        continue
+                    if intersection(t.bbox, ob) > 0.0:
+                        continue
+                    if ox + ow <= tx0_orig:
+                        max_sym = min(max_sym, max(0.0, tx0_orig - (ox + ow) - 4.0))
+                    elif ox >= tx0_orig + tw0_orig:
+                        max_sym = min(max_sym, max(0.0, ox - (tx0_orig + tw0_orig) - 4.0))
+                half = min(max_sym, max(32.0, 1.1 * float(s.size_px)))
+                if half > 0.01:
+                    tbbox[0] = round(tx0_orig - half, 2)
+                    tbbox[2] = round(tw0_orig + 2.0 * half, 2)
+            bullet_indent = float(c.get('bullet_indent_px') or 0.0)
+            if getattr(t, 'bullet_char', None) and bullet_indent > 0.0:
+                shift = min(bullet_indent, max(0.0, float(tbbox[0])))
+                if shift > 0.5:
+                    tbbox[0] = round(float(tbbox[0]) - shift, 2)
+                    tbbox[2] = round(float(tbbox[2]) + shift, 2)
+            node={'id':t.id,'type':'text','bbox':tbbox,'z':z,'evidence_ids':[ev],'text':t.text,**attrs(s),
+                  'align':eff_align,'wrap':allow_wrap,'insets':[0,0,0,0],'vertical_anchor':'top','paragraphs':[]}
             lines=[[]]
             for content,style in ([(x.text,styles[x.style]) for x in t.spans] or [(t.text,s)]):
                 for i,part in enumerate(content.split('\n')):
                     if i:lines.append([])
                     if part:lines[-1].append({'text':part,**attrs(style)})
             for runs in lines:
-                p={'text':''.join(r['text'] for r in runs),**attrs(s),'align':t.align,'runs':runs}
-                if t.line_spacing_px:p['line_spacing_pt']=t.line_spacing_px*.75
+                p={'text':''.join(r['text'] for r in runs),**attrs(s),'align':eff_align,'runs':runs}
+                if t.line_spacing_px:
+                    pitch_scale = 0.975 if len(lines) >= 3 else 1.0
+                    p['line_spacing_pt']=round(t.line_spacing_px*.75*pitch_scale, 2)
+                if getattr(t, 'bullet_char', None):
+                    bullet_obj = {'char': str(t.bullet_char)}
+                    if getattr(t, 'bullet_color', None):
+                        bullet_obj['color'] = t.bullet_color
+                    p['bullet'] = bullet_obj
+                    if bullet_indent > 0.0:
+                        p['left_indent_px'] = round(min(28.0, bullet_indent), 2)
                 node['paragraphs'].append(p)
             ir['nodes'].append(node)
-    movement=[c['move_members'] for c in chosen if c.get('move_members')]
+    by_id = {c['id']: c for c in chosen}
+    node_by_id = {n['id']: n for n in ir['nodes']}
+    for c in chosen:
+        if not (c.get('card_move_group') and c.get('move_members') and len(c.get('bbox', [])) == 4):
+            continue
+        sx, sy, sw, sh = [float(v) for v in c['bbox']]
+        for mid in c['move_members']:
+            node = node_by_id.get(mid)
+            if not node or node.get('type') != 'text' or len(node.get('bbox', [])) != 4:
+                continue
+            rec = by_id.get(mid)
+            rest = (rec.get('restore_bbox') or rec.get('bbox')) if rec else None
+            tx, ty, tw, th = [float(v) for v in node['bbox']]
+            if tx + tw > sx + sw and (tx + tw) - (sx + sw) <= 20.0 and tx >= sx - 2.0:
+                max_w = (sx + sw) - tx
+                rest_w = float(rest[2]) if rest and len(rest) == 4 else (tw - 16.0)
+                if rest is None or (float(rest[0]) + rest_w <= sx + sw + 2.0 and max_w >= rest_w - 2.0):
+                    node['bbox'] = [tx, ty, round(min(tw, max(min(rest_w + 4.0, max_w), max_w)), 2), th]
+                    tx, ty, tw, th = [float(v) for v in node['bbox']]
+            if ty + th > sy + sh and (ty + th) - (sy + sh) <= 12.0 and ty >= sy - 2.0:
+                max_h = (sy + sh) - ty
+                rest_h = float(rest[3]) if rest and len(rest) == 4 else (th - 10.0)
+                if rest is None or (float(rest[1]) + rest_h <= sy + sh + 2.0 and max_h >= rest_h - 2.0):
+                    node['bbox'] = [tx, ty, tw, round(min(th, max(min(rest_h + 2.0, max_h), max_h)), 2)]
+    canvas = ir.get('canvas') or {}
+    target_px = canvas.get('target_px') or graph.image_size or [1280.0, 720.0]
+    slide_w, slide_h = float(target_px[0]), float(target_px[1])
+    slide_area = max(1.0, slide_w * slide_h)
+
+    def _bbox_union_area(ids):
+        boxes = [node_by_id[i]['bbox'] for i in ids if i in node_by_id]
+        if not boxes:
+            return float('inf')
+        ux0 = min(float(b[0]) for b in boxes)
+        uy0 = min(float(b[1]) for b in boxes)
+        ux1 = max(float(b[0]) + float(b[2]) for b in boxes)
+        uy1 = max(float(b[1]) + float(b[3]) for b in boxes)
+        return max(0.0, ux1 - ux0) * max(0.0, uy1 - uy0)
+
+    def _bbox_inter(a, b):
+        ix0 = max(float(a[0]), float(b[0]))
+        iy0 = max(float(a[1]), float(b[1]))
+        ix1 = min(float(a[0]) + float(a[2]), float(b[0]) + float(b[2]))
+        iy1 = min(float(a[1]) + float(a[3]), float(b[1]) + float(b[3]))
+        return max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+
+    # Pre-export 2.5D sanitizer: drop near-empty ghost or completely buried container PNGs (a-c*)
+    from pathlib import Path as _Path
+    import numpy as _np
+    from PIL import Image as _Image
+    out_root = _Path(backing).parent if backing else None
+    assets_by_id = {a['id']: a for a in ir['assets']}
+    opaque_shapes = [
+        n for n in ir['nodes']
+        if n.get('type') == 'shape' and n.get('fill') not in (None, 'none', '')
+        and float(n.get('fill_opacity') if n.get('fill_opacity') is not None else 1.0) >= 0.90
+        and len(n.get('bbox', [])) == 4
+    ]
+    sanitized_nodes = []
+    for n in ir['nodes']:
+        if n.get('type') == 'image' and str(n.get('id', '')).startswith('a-c'):
+            drop_node = False
+            a_entry = assets_by_id.get(n.get('asset_id'))
+            if out_root is not None and a_entry and a_entry.get('path'):
+                ap = out_root / a_entry['path']
+                if ap.is_file():
+                    with _Image.open(ap) as im:
+                        arr_a = _np.array(im.convert('RGBA'))[..., 3]
+                    if arr_a.size and float((arr_a < 8).mean()) >= 0.98:
+                        drop_node = True
+            if not drop_node and len(n.get('bbox', [])) == 4:
+                na = max(1.0, float(n['bbox'][2]) * float(n['bbox'][3]))
+                if any(
+                    int(s.get('z', 0)) > int(n.get('z', 0))
+                    and _bbox_inter(n['bbox'], s['bbox']) >= 0.99 * na
+                    for s in opaque_shapes
+                ):
+                    drop_node = True
+            if drop_node:
+                continue
+        sanitized_nodes.append(n)
+    if len(sanitized_nodes) != len(ir['nodes']):
+        ir['nodes'] = sanitized_nodes
+        used_asset_ids = {n['asset_id'] for n in ir['nodes'] if n.get('asset_id')}
+        ir['assets'] = [a for a in ir['assets'] if a['id'] in used_asset_ids]
+        node_by_id = {n['id']: n for n in ir['nodes']}
+
+    explicit_movements = [(list(c['move_members']), 0) for c in chosen if c.get('move_members')]
+    explicit_primary_surfaces = {m[0] for m, _ in explicit_movements if m}
+    auto_movements = []
+    containers = [
+        n for n in ir['nodes']
+        if (
+            (n.get('type') == 'shape' and str(n.get('id', '')).startswith('s-'))
+            or (n.get('type') == 'image' and by_id.get(n.get('id', ''), {}).get('container_layer'))
+        )
+        and float(n['bbox'][2]) >= 24.0 and float(n['bbox'][3]) >= 16.0
+        and float(n['bbox'][2]) * float(n['bbox'][3]) <= 0.45 * slide_area
+    ]
+    for parent in sorted(containers, key=lambda n: float(n['bbox'][2]) * float(n['bbox'][3])):
+        px, py, pw, ph = [float(v) for v in parent['bbox']]
+        p_area = max(1.0, pw * ph)
+        children_ids = []
+        for m in sorted(ir['nodes'], key=lambda n: n['z']):
+            mid = m.get('id', '')
+            if mid == parent['id'] or mid == 'source-plate':
+                continue
+            if int(m.get('z', 0)) <= int(parent.get('z', 0)):
+                continue
+            mx, my, mw, mh = [float(v) for v in m['bbox']]
+            m_area = max(1.0, mw * mh)
+            if m_area >= 0.96 * p_area or m_area > 0.45 * slide_area:
+                continue
+            if mx < px - 6.0 or my < py - 6.0 or (mx + mw) > (px + pw + 6.0) or (my + mh) > (py + ph + 6.0):
+                continue
+            inter = _bbox_inter(parent['bbox'], m['bbox'])
+            min_frac = 0.90 if (m.get('type') == 'image' and str(mid).startswith('r-')) else 0.85
+            if inter / m_area >= min_frac:
+                children_ids.append(mid)
+        if children_ids:
+            if any(
+                cid in explicit_primary_surfaces
+                and (float(node_by_id[cid]['bbox'][2]) * float(node_by_id[cid]['bbox'][3])) >= 0.35 * p_area
+                for cid in children_ids if cid in node_by_id
+            ):
+                continue
+            auto_movements.append(([parent['id'], *children_ids], 1))
+
+    movement_entries = sorted(
+        [*explicit_movements, *auto_movements],
+        key=lambda item: (_bbox_union_area(item[0]), item[1], len(item[0])),
+    )
+    movement = [ids for ids, _ in movement_entries]
     if movement:
         from .runtime.marked_routes import apply_move_groups
         apply_move_groups(ir,movement)

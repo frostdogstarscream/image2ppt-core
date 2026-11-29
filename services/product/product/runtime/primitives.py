@@ -300,7 +300,11 @@ class PrimitiveTools:
             report={'retained_verified_objects':sorted(accepted.selected),'draft_update':True}
         else:
             ir, report = build(graph, snap, fonts, directory/'backing', strategy='off', text_candidates=False,surface_candidates=False)
-        write(ir.parent/'runtime-ocr-protection.json',{'source_sha256':snap['source_sha256'],'lines':ocr.get('lines',[])})
+        write(ir.parent/'runtime-ocr-protection.json',{
+            'source_sha256':snap['source_sha256'],
+            'lines':ocr.get('lines',[]),
+            'stripped_bullet_boxes':list(ocr.get('stripped_bullet_boxes') or []),
+        })
         while len(current['pages']) < page:
             current['pages'].append(None)
         current['pages'][page-1] = {'snapshot': snap, 'ir': str(ir), 'scene': str(ir.parent/'scene.json'),

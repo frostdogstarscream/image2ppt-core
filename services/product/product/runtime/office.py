@@ -48,15 +48,17 @@ def frame_feedback(result,graph,identifier):
             'meaning':'Measured transparent native-frame extent for create_candidate.frame_minimum. Source text bbox and authorized erase pixels remain independent.'}
 
 
-def check_local(pptx, irs, directory, *, target_ids=None):
+def check_local(pptx, irs, directory, *, target_ids=None, actions=('delete', 'move-scale')):
     from ..parallel_office import inspect, OfficeValidationError
     from ..parallel_edit_probe import inspect_text
     from ..parallel_residual_gate import inspect_residuals, residual_accepted
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     targets = set(target_ids) if target_ids is not None else None
+    act_tuple = tuple(actions) if actions is not None else ('delete', 'move-scale')
     result = {'status': 'UNKNOWN', 'pptx_sha256': digest(pptx), 'office_directory': str(directory/'office'),
-              'target_ids': sorted(targets) if targets is not None else None}
+              'target_ids': sorted(targets) if targets is not None else None,
+              'actions': list(act_tuple)}
     try:
         actual = None
         replacement = {'status': 'UNKNOWN', 'reason': 'not executed'}
@@ -69,7 +71,9 @@ def check_local(pptx, irs, directory, *, target_ids=None):
                     shutil.rmtree(directory/'replacement', ignore_errors=True)
                     time.sleep(2.0 * attempt)
                 try:
-                    actual = inspect(pptx, irs, directory/'office', **({'target_ids': targets} if targets is not None else {}))
+                    actual = inspect(pptx, irs, directory/'office',
+                                     **({'target_ids': targets} if targets is not None else {}),
+                                     **({'actions': act_tuple} if act_tuple != ('delete', 'move-scale') else {}))
                 except OfficeValidationError as exc:
                     report_file = directory/'office/report.json'
                     actual = json.loads(report_file.read_text('utf8')) if report_file.is_file() else {

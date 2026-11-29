@@ -14,6 +14,12 @@ from .service import RuntimeService, TOOLS, VisualReview
 
 
 READ_ONLY = {'get_job_context', 'inspect_scene', 'get_evidence', 'list_evidence', 'get_progress'}
+PLANNER_MCP_TOOLS = {
+    'get_job_context', 'get_evidence', 'prepare_page_evidence', 'parse_page_structure',
+    'plan_marked_page', 'review_numbered_text', 'batch_reconstruct_page', 'crop_region',
+    'commit_candidate', 'compose_delivery', 'validate_office', 'audit_delivery',
+    'record_visual_review', 'finalize_job',
+}
 DESCRIPTION = {
     'get_job_context': 'Read job status, version and immutable original-image evidence references.',
     'run_perception': 'Run OCR and text/asset/surface perception once and create a source-safe initial scene.',
@@ -197,14 +203,15 @@ def create_server(root, bound_job=None):
     service = RuntimeService(root)
     server = Server('image2ppt')
     def catalog():
-        profile='all'
+        profile = 'all'
+        request = {}
         if bound_job:
-            request=json.loads((service.state(bound_job).job/'request.json').read_text('utf8'))
-            profile=request.get('tool_profile','all')
-        shortcuts={'run_perception','run_parallel_pipeline','rebuild_region','repair_region',
-                   'prepare_page_evidence','batch_reconstruct_page'} if profile=='basic' else set()
-        if bound_job and request.get('experiment_profile') in (None,'baseline'):
-            shortcuts.update(('plan_marked_page','inspect_marked_region'))
+            request = json.loads((service.state(bound_job).job / 'request.json').read_text('utf8'))
+            profile = request.get('tool_profile', 'planner')
+        shortcuts = {'run_perception', 'run_parallel_pipeline', 'rebuild_region', 'repair_region',
+                     'prepare_page_evidence', 'batch_reconstruct_page'} if profile == 'basic' else set()
+        if bound_job and request.get('experiment_profile') in (None, 'baseline'):
+            shortcuts.update(('plan_marked_page', 'inspect_marked_region'))
         tools = [tool for tool in schemas() if tool.name not in shortcuts]
         if bound_job and request.get('host_stage0'):
             from .host_evidence import AGENT_TOOLS, ROLES
@@ -222,6 +229,8 @@ def create_server(root, bound_job=None):
                 if t.name=='prepare_page_evidence':
                     for n in ('auto_create_scene','run_layers','run_layout'):
                         props.pop(n,None)
+        if profile == 'planner' or (bound_job and request.get('host_stage0') and request.get('experiment_profile') is None and profile != 'basic'):
+            tools = [t for t in tools if t.name in PLANNER_MCP_TOOLS]
         if bound_job:
             for tool in tools:
                 schema = tool.inputSchema

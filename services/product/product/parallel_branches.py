@@ -82,6 +82,9 @@ def layer_evidence(snap,cache,saved=None):
     from .object_stage import obtain_layers
     from .object_extract import load_page
     expected=os.environ.get('LAYERD_MODEL_BINDING')
+    if not expected and (ROOT/'.runtime/parallel-services.json').is_file():
+        cfg=json.loads((ROOT/'.runtime/parallel-services.json').read_text(encoding='utf-8')).get('layerd') or {}
+        expected=cfg.get('model_binding')
     identity=snap['source_sha256']+('-'+expected[:16] if expected else '')
     target=Path(cache)/'layers'/identity
     with lease('layer-'+snap['source_sha256'],capacity=1):

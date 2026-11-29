@@ -21,6 +21,8 @@ STATIC_SYNC_FILES = [
     'scripts/compile.mjs',
     'scripts/compose.mjs',
     'scripts/ir.mjs',
+    'scripts/merge_native_batches.py',
+    'scripts/run_native_synthesis.py',
     'scripts/pptx_xml.py',
     'scripts/scorecard.py',
     'scripts/slide.mjs',
@@ -33,12 +35,14 @@ STATIC_SYNC_FILES = [
     'services/product/PARALLEL_R10.md',
     'skills/image2ppt-runtime/SKILL.md',
     'AGENTS.md',
+    'README.md',
     'skills/image2ppt/SKILL.md',
     'skills/image2ppt/references/parallel-product.md',
     'skills/image2ppt/references/slideir.md',
     '.agents/skills/image2ppt/SKILL.md',
     '.agents/skills/image2ppt/references/parallel-product.md',
     '.agents/skills/image2ppt/references/slideir.md',
+    'skills/image2ppt-claude/SKILL.md',
     'skills/image2ppt-claude/references/slideir.md',
 ]
 

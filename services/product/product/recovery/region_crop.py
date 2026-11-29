@@ -225,25 +225,25 @@ def _detect_flush_card_photo(
 
     def _is_border_line(vals: np.ndarray) -> bool:
         med = np.median(vals, axis=0)
-        return float(np.percentile(np.abs(vals - med).max(1), 85)) <= 6.5
+        return float(np.percentile(np.abs(vals - med).max(1), 85)) <= 8.0
 
     tx0, ty0, tx1, ty1 = bx, by, bx + bw, by + bh
-    for _ in range(3):
+    for _ in range(6):
         if tx1 - tx0 > 76 and _is_border_line(appearance[ty0:ty1, tx0]):
             tx0 += 1
         else:
             break
-    for _ in range(3):
+    for _ in range(6):
         if tx1 - tx0 > 76 and _is_border_line(appearance[ty0:ty1, tx1 - 1]):
             tx1 -= 1
         else:
             break
-    for _ in range(3):
+    for _ in range(6):
         if ty1 - ty0 > 56 and _is_border_line(appearance[ty0, tx0:tx1]):
             ty0 += 1
         else:
             break
-    for _ in range(3):
+    for _ in range(6):
         if ty1 - ty0 > 56 and _is_border_line(appearance[ty1 - 1, tx0:tx1]):
             ty1 -= 1
         else:
@@ -265,6 +265,8 @@ def _detect_flush_card_photo(
     strip_candidates: list[tuple[int, int]] = []
     if ty1 + 14 <= h_img:
         strip_candidates.append((ty1 + 2, min(h_img, ty1 + 14)))
+    if ty1 + 28 <= h_img:
+        strip_candidates.append((ty1 + 14, min(h_img, ty1 + 28)))
     if ty0 - 14 >= 0:
         strip_candidates.append((max(0, ty0 - 14), ty0 - 2))
 
@@ -277,7 +279,7 @@ def _detect_flush_card_photo(
         vals = lower_comp[sy0:sy1, sx0:sx1][allow].astype(np.float32)
         med = np.median(vals, axis=0)
         err = float(np.percentile(np.abs(vals - med).max(1), 80))
-        if err > 4.0:
+        if err > 6.5:
             continue
         photo_contrast = float(np.abs(sub.astype(np.float32) - med).max(2).mean())
         if photo_contrast < 14.0:
@@ -447,6 +449,207 @@ def _split_oversized_crop(
     return [crop]
 
 
+def _discover_plate_photo_seeds(
+    plate: np.ndarray,
+    graph: SceneGraph,
+    protected_boxes: list[list[int]],
+    existing_seeds: list[dict],
+) -> list[dict]:
+    """Discover unclaimed multi-tone framed photos directly from plate variance & color richness
+    when layout detection leaves image regions empty."""
+    h_img, w_img = plate.shape[:2]
+    if w_img < 300 or h_img < 200:
+        return []
+    size = (w_img, h_img)
+    page_area = float(w_img * h_img)
+    already_mask = np.zeros((h_img, w_img), dtype=bool)
+    for rec in graph.selected.values():
+        if rec.get('kind') in ('text', 'asset', 'table', 'chart') or rec.get('region_crop'):
+            rb = rec.get('restore_bbox') or rec.get('bbox')
+            if rb and len(rb) == 4:
+                already_mask |= rectangle(rb, size, pad=2)
+    for pb in protected_boxes:
+        already_mask |= rectangle(pb, size, pad=2)
+
+    cand_fg = _content(plate) & ~already_mask
+    closed = (cv2.morphologyEx(cand_fg.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)) > 0) & ~already_mask
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(closed.astype(np.uint8), connectivity=8)
+
+    def _is_uniform_line(vals: np.ndarray) -> bool:
+        med = np.median(vals, axis=0)
+        return float(np.percentile(np.abs(vals - med).max(1), 85)) <= 6.5
+
+    plate_f = plate.astype(np.float32)
+    extra: list[dict] = []
+
+    # Border-immune texture-island pass FIRST: 7x7 local std keeps 1-2px borders thin enough
+    # for a 9x9 morphological opening to erase them before framed photos are connected.
+    g_gray = cv2.cvtColor(plate, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    m_7 = cv2.blur(g_gray, (7, 7))
+    std_7 = np.sqrt(np.maximum(0.0, cv2.blur(g_gray * g_gray, (7, 7)) - np.square(m_7)))
+    tex = (std_7 > 11.0) & (~already_mask)
+    tex_opened = cv2.morphologyEx(tex.astype(np.uint8), cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+    tex_closed = (cv2.morphologyEx(tex_opened, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)) > 0) & (~already_mask)
+    bg_samples = plate_f[(~cand_fg) & (~already_mask)]
+    card_bg = np.median(bg_samples[::4], axis=0) if len(bg_samples) >= 64 else np.array([250.0, 250.0, 250.0], dtype=np.float32)
+    n_t, _, tstats, _ = cv2.connectedComponentsWithStats(tex_closed.astype(np.uint8), connectivity=8)
+    for cid in range(1, n_t):
+        bx, by, bw, bh, area = [int(v) for v in tstats[cid]]
+        if bw < 100 or bh < 68:
+            continue
+        box_area = float(bw * bh)
+        if box_area > 0.18 * page_area or (area / box_area) < 0.62:
+            continue
+        tx0, ty0, tx1, ty1 = bx, by, bx + bw, by + bh
+
+        def _is_bg_halo_line(vals: np.ndarray) -> bool:
+            return _is_uniform_line(vals) or float(np.abs(vals - card_bg).max(1).mean()) < 12.0
+
+        for _ in range(4):
+            if tx1 - tx0 > 100 and _is_bg_halo_line(plate_f[ty0:ty1, tx0]):
+                tx0 += 1
+            else:
+                break
+        for _ in range(4):
+            if tx1 - tx0 > 100 and _is_bg_halo_line(plate_f[ty0:ty1, tx1 - 1]):
+                tx1 -= 1
+            else:
+                break
+        for _ in range(4):
+            if ty1 - ty0 > 68 and _is_bg_halo_line(plate_f[ty0, tx0:tx1]):
+                ty0 += 1
+            else:
+                break
+        for _ in range(4):
+            if ty1 - ty0 > 68 and _is_bg_halo_line(plate_f[ty1 - 1, tx0:tx1]):
+                ty1 -= 1
+            else:
+                break
+
+        def _can_grow_line(vals: np.ndarray, mask_vals: np.ndarray) -> bool:
+            if float(mask_vals.mean()) > 0.08:
+                return False
+            if _is_uniform_line(vals) and float(vals.min()) >= 220.0:
+                return False
+            return float(np.abs(vals - card_bg).max(1).mean()) >= 14.0
+
+        for _ in range(6):
+            if tx0 > 0 and _can_grow_line(plate_f[ty0:ty1, tx0 - 1], already_mask[ty0:ty1, tx0 - 1]):
+                tx0 -= 1
+            else:
+                break
+        for _ in range(6):
+            if tx1 < w_img and _can_grow_line(plate_f[ty0:ty1, tx1], already_mask[ty0:ty1, tx1]):
+                tx1 += 1
+            else:
+                break
+        for _ in range(6):
+            if ty0 > 0 and _can_grow_line(plate_f[ty0 - 1, tx0:tx1], already_mask[ty0 - 1, tx0:tx1]):
+                ty0 -= 1
+            else:
+                break
+        for _ in range(6):
+            if ty1 < h_img and _can_grow_line(plate_f[ty1, tx0:tx1], already_mask[ty1, tx0:tx1]):
+                ty1 += 1
+            else:
+                break
+
+        tw, th = tx1 - tx0, ty1 - ty0
+        if tw < 100 or th < 68:
+            continue
+        sub_t = plate[ty0:ty1, tx0:tx1]
+        if float(cv2.cvtColor(sub_t, cv2.COLOR_RGB2GRAY).std()) < 18.0:
+            continue
+        q = (sub_t[::2, ::2].astype(np.uint16) // 16)
+        packed = (q[..., 0] << 8) | (q[..., 1] << 4) | q[..., 2]
+        if len(np.unique(packed)) < 20:
+            continue
+        tbox = [tx0, ty0, tw, th]
+        t_area = float(tw * th)
+        if any(_intersection_area(tbox, pb) > 0.12 * t_area for pb in protected_boxes):
+            continue
+        if any(
+            _intersection_area(tbox, s['bbox']) > 0.12 * min(t_area, max(1.0, float(s['bbox'][2] * s['bbox'][3])))
+            for s in existing_seeds
+        ):
+            continue
+        if any(
+            _intersection_area(tbox, s['bbox']) > 0.12 * min(t_area, float(s['bbox'][2] * s['bbox'][3]))
+            for s in extra
+        ):
+            continue
+        extra.append({
+            'id': f'plate-photo-{len(extra) + 1}',
+            'kind': 'layout:image',
+            'bbox': tbox,
+            'text': '',
+            'plate_photo': True,
+        })
+
+    for cid in range(1, n_lbl):
+        bx, by, bw, bh, area = [int(v) for v in stats[cid]]
+        if bw < 100 or bh < 70:
+            continue
+        box_area = float(bw * bh)
+        if box_area > 0.18 * page_area or (area / box_area) < 0.65:
+            continue
+        tx0, ty0, tx1, ty1 = bx, by, bx + bw, by + bh
+        for _ in range(3):
+            if tx1 - tx0 > 90 and _is_uniform_line(plate_f[ty0:ty1, tx0]):
+                tx0 += 1
+            else:
+                break
+        for _ in range(3):
+            if tx1 - tx0 > 90 and _is_uniform_line(plate_f[ty0:ty1, tx1 - 1]):
+                tx1 -= 1
+            else:
+                break
+        for _ in range(3):
+            if ty1 - ty0 > 64 and _is_uniform_line(plate_f[ty0, tx0:tx1]):
+                ty0 += 1
+            else:
+                break
+        for _ in range(3):
+            if ty1 - ty0 > 64 and _is_uniform_line(plate_f[ty1 - 1, tx0:tx1]):
+                ty1 -= 1
+            else:
+                break
+        tw, th = tx1 - tx0, ty1 - ty0
+        if tw < 90 or th < 64:
+            continue
+        sub_t = plate[ty0:ty1, tx0:tx1]
+        if float(cv2.cvtColor(sub_t, cv2.COLOR_RGB2GRAY).std()) < 16.0:
+            continue
+        if float(_content(sub_t).mean()) < 0.42:
+            continue
+        q = (sub_t[::2, ::2].astype(np.uint16) // 16)
+        packed = (q[..., 0] << 8) | (q[..., 1] << 4) | q[..., 2]
+        if len(np.unique(packed)) < 18:
+            continue
+        tbox = [tx0, ty0, tw, th]
+        t_area = float(tw * th)
+        if any(_intersection_area(tbox, pb) > 0.15 * t_area for pb in protected_boxes):
+            continue
+        if any(
+            _intersection_area(tbox, s['bbox']) > 0.15 * min(t_area, max(1.0, float(s['bbox'][2] * s['bbox'][3])))
+            for s in existing_seeds
+        ):
+            continue
+        if any(
+            _intersection_area(tbox, s['bbox']) > 0.15 * min(t_area, float(s['bbox'][2] * s['bbox'][3]))
+            for s in extra
+        ):
+            continue
+        extra.append({
+            'id': f'plate-photo-{len(extra) + 1}',
+            'kind': 'layout:image',
+            'bbox': tbox,
+            'text': '',
+            'plate_photo': True,
+        })
+    return extra
+
+
 def plan_region_crops(
     graph: SceneGraph,
     plate: np.ndarray,
@@ -482,6 +685,10 @@ def plan_region_crops(
     ]
     protected_boxes = [b for b in protected_boxes if b[2] > 0 and b[3] > 0]
 
+    for pseed in _discover_plate_photo_seeds(plate, graph, protected_boxes, active_seeds):
+        if pseed['id'] not in skip:
+            active_seeds.append(pseed)
+
     crops: list[dict] = []
     report: list[dict] = []
     for seed in active_seeds:
@@ -490,6 +697,10 @@ def plan_region_crops(
             box = _clip(seed['picture_frame'], size)
             cuts = False
             fixed_frame = True
+        elif seed.get('plate_photo'):
+            box = sb
+            cuts = False
+            fixed_frame = False
         else:
             box, cuts = grow_seed(content, seed['bbox'], size)
             fixed_frame = False
@@ -506,6 +717,7 @@ def plan_region_crops(
             'seed_boxes': [sb],
             'cuts': cuts,
             'fixed_frame': fixed_frame,
+            'plate_photo': bool(seed.get('plate_photo')),
         })
 
     changed = True
@@ -513,7 +725,7 @@ def plan_region_crops(
         changed = False
         # Absorb only unrecoverable text seeds when partially overlapped; never swallow protected texts.
         for crop in crops:
-            if crop.get('fixed_frame'):
+            if crop.get('fixed_frame') or crop.get('plate_photo'):
                 continue
             for t in absorbable_texts:
                 tb = _clip(t['bbox'], size)
@@ -534,9 +746,9 @@ def plan_region_crops(
         merged: list[dict] = []
         for crop in crops:
             target = None
-            if not crop.get('fixed_frame'):
+            if not crop.get('fixed_frame') and not crop.get('plate_photo'):
                 for m in merged:
-                    if m.get('fixed_frame') or not _intersects(m['box'], crop['box'], gap=2):
+                    if m.get('fixed_frame') or m.get('plate_photo') or not _intersects(m['box'], crop['box'], gap=2):
                         continue
                     cand = _union(m['box'], crop['box'])
                     if cand[2] * cand[3] <= max_area and not any(_intersects(cand, pb) for pb in protected_boxes):
@@ -575,6 +787,9 @@ def plan_region_crops(
         row = {'seed_ids': crop['seed_ids'], 'bbox': crop['box']}
         if w < 2 or h < 2:
             report.append({**row, 'state': 'SKIPPED', 'reason': 'EMPTY'})
+            continue
+        if (w < 14 or h < 14) and not crop.get('fixed_frame'):
+            report.append({**row, 'state': 'SKIPPED', 'reason': 'TINY_SLIVER_BANNED'})
             continue
         if w * h > max_area:
             report.append({**row, 'state': 'SKIPPED', 'reason': 'TOO_LARGE_FOR_SMALL_FIRST_CROP'})
@@ -884,8 +1099,15 @@ def _try_transparent_upgrade(
     """Attempt transparent RGBA upgrade for eligible MOVABLE crops; return (tight_rgba, tight_offset_wh, method, ratio) or None."""
     from .. import matting
 
-    delta = np.abs(pixels.astype(np.float32) - backing.astype(np.float32)).max(2)
-    delta[fg_local] = 0.0
+    px_f = pixels.astype(np.float32)
+    bg_f = backing.astype(np.float32)
+    bg_tol = max(6.0, float(error) * 2.0)
+    # Never punch alpha=0 rectangular holes where foreground pixels sit over a distinct
+    # underlying colored pad (appearance[fg_local] holds clean lower_comp pad fill).
+    fg_bg_only = fg_local & (np.abs(px_f - bg_f).max(2) <= bg_tol)
+
+    delta = np.abs(px_f - bg_f).max(2)
+    delta[fg_bg_only] = 0.0
     core = delta > max(12.0, float(error) * 3.0)
     if int(core.sum()) < 6:
         return None
@@ -901,11 +1123,11 @@ def _try_transparent_upgrade(
     # 1) Try source-background color unmix (tighter edge floor suppresses faint sky/JPEG haze).
     edge_thresh = max(4.5, float(error) * 1.8)
     edge_mask = (cv2.dilate(core.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & (delta > edge_thresh)
-    edge_mask[fg_local] = False
+    edge_mask[fg_bg_only] = False
     if edge_mask.any():
         try:
             rgba = _extract_rgba(pixels, backing, edge_mask)
-            rgba[fg_local] = 0
+            rgba[fg_bg_only] = 0
             # Suppress negligible outer haze (alpha < 14 outside core) without hurting AA transitions
             low_haze = (~core) & (rgba[..., 3] < 14)
             rgba[low_haze] = 0
@@ -927,9 +1149,9 @@ def _try_transparent_upgrade(
     if not is_framed_kind and matting.available():
         try:
             alpha = matting.predict_alpha(pixels)
-            alpha[fg_local] = 0.0
+            alpha[fg_bg_only] = 0.0
             rgba = matting.unmix(pixels, backing, alpha)
-            rgba[fg_local] = 0
+            rgba[fg_bg_only] = 0
             vis = rgba[..., 3] > 0
             if not vis.any():
                 return None
@@ -1045,6 +1267,7 @@ def stage_region_crops(
     seq = 1
     movable_mask = np.zeros(plate.shape[:2], bool)
     upgraded_mask = np.zeros(plate.shape[:2], bool)
+    decomposed_pad_mask = np.zeros(plate.shape[:2], bool)
 
     for idx_c, crop in enumerate(crops):
         if any(sid in skip for sid in crop['seed_ids']):
@@ -1130,6 +1353,47 @@ def stage_region_crops(
             ]
             isolated = not any(_intersects(crop_box_cur, [float(v) for v in ob]) for ob in other_crops if ob)
 
+        if decomposed_pad_mask[y:y + h, x:x + w].mean() >= 0.50:
+            report.append({
+                'id': rid,
+                'state': 'SKIPPED',
+                'bbox': [x, y, w, h],
+                'seed_ids': crop['seed_ids'],
+                'reason': 'BADGE_PAD_DEFERRED_TO_CONTAINER_STAGE',
+            })
+            continue
+        # Exclude the 2px boundary band of lower_covered (plus outer 2px border) so curved ellipse/roundRect
+        # AA rims do not trigger false positives while unrecovered interior strokes remain visible in rem_bulk.
+        cov_sub = lower_covered[y:y + h, x:x + w]
+        cov_u8 = cov_sub.astype(np.uint8)
+        k5 = np.ones((5, 5), dtype=np.uint8)
+        aa_band = cv2.dilate(cov_u8, k5) != cv2.erode(cov_u8, k5)
+        valid_m = ~aa_band
+        if min(w, h) >= 24:
+            valid_m[:2, :] = False
+            valid_m[-2:, :] = False
+            valid_m[:, :2] = False
+            valid_m[:, -2:] = False
+        rem_full = np.abs(
+            appearance[y:y + h, x:x + w].astype(np.float32)
+            - lower_comp[y:y + h, x:x + w].astype(np.float32)
+        ).max(2)
+        rem_bulk = rem_full[valid_m]
+        if (
+            cov_sub.mean() >= 0.35
+            and rem_bulk.size >= 16
+            and float((rem_bulk > 14.0).mean()) < 0.03
+            and int((rem_bulk > 22.0).sum()) < 16
+        ):
+            report.append({
+                'id': rid,
+                'state': 'SKIPPED',
+                'bbox': [x, y, w, h],
+                'seed_ids': crop['seed_ids'],
+                'reason': 'ALREADY_REPRESENTED_BY_COMMITTED_LAYERS',
+            })
+            continue
+
         pixels = appearance[y:y + h, x:x + w].copy()
         safety, backing_meta, backing = 'MOVE_UNSAFE', {'reason': 'not attempted'}, None
         flush_photo_used = False
@@ -1157,7 +1421,7 @@ def stage_region_crops(
                 except ValueError as exc:
                     backing_meta = {'reason': f'backing unavailable: {exc}'}
 
-            if safety != 'MOVABLE' and not crop.get('fixed_frame') and w >= 90 and h >= 70 and (set(crop.get('kinds', ())) & {'layout:image', 'asset', 'layout'}):
+            if safety != 'MOVABLE' and not crop.get('fixed_frame') and w >= 90 and h >= 70 and (set(crop.get('kinds', ())) & {'layout:image', 'asset', 'layout', 'photo'}):
                 flush = _detect_flush_card_photo(appearance, lower_comp, [x, y, w, h], fit_protected)
                 if flush is not None:
                     f_box, f_backing, f_err = flush
@@ -1196,6 +1460,15 @@ def stage_region_crops(
                 'reason': 'MOVE_UNSAFE_DISABLED',
             })
             continue
+        if (w < 14 or h < 14) and not crop.get('fixed_frame'):
+            report.append({
+                'id': rid,
+                'state': 'SKIPPED',
+                'bbox': [x, y, w, h],
+                'seed_ids': crop['seed_ids'],
+                'reason': 'TINY_SLIVER_BANNED',
+            })
+            continue
 
         png = output / f'{rid}.png'
         upgraded = None
@@ -1216,6 +1489,7 @@ def stage_region_crops(
                     sub_rgba, (stx, sty, stw, sth), sub_method, sub_ratio = sub_up
                     backing[iy0:iy0 + ih, ix0:ix0 + iw] = inner_backing
                     upgraded = (sub_rgba, [ix0 + stx, iy0 + sty, stw, sth], sub_method, sub_ratio)
+                    decomposed_pad_mask[y:y + h, x:x + w] = True
             if upgraded is None:
                 upgraded = _try_transparent_upgrade(
                     pixels, backing, float(backing_meta['ring_error']), foreground[y:y + h, x:x + w], crop.get('kinds', []),
@@ -1233,12 +1507,16 @@ def stage_region_crops(
             backing_sub = np.clip(np.rint(backing[ty0:ty0 + th, tx0:tx0 + tw]), 0, 255).astype(np.uint8)
             proof = output / f'{rid}-owner.npz'
             np.savez_compressed(proof, mask=owner_mask, restore_bbox=[tx, ty, tw, th], backing_patch=backing_sub)
+            is_container_pad = bool((contained_fg[ty:ty + th, tx:tx + tw] & (tight_rgba[..., 3] >= 128)).any())
             lower_comp[ty:ty + th, tx:tx + tw][clean_local] = backing_sub[clean_local]
             plate_write = clean_local & ~lower_covered[ty:ty + th, tx:tx + tw]
             plate[ty:ty + th, tx:tx + tw][plate_write] = backing_sub[plate_write]
+            if is_container_pad:
+                lower_covered[ty:ty + th, tx:tx + tw] |= (tight_rgba[..., 3] >= 200)
             upgraded_mask |= owner_mask
             record = {
                 'id': rid, 'kind': 'asset', 'region_crop': False, 'move_safety': 'MOVABLE',
+                **({'container_layer': True} if is_container_pad else {}),
                 'bbox': [tx, ty, tw, th], 'restore_bbox': [tx, ty, tw, th], 'seed_ids': crop['seed_ids'],
                 'payload': {
                     'method': upgrade_method, 'upgraded_from_region_crop': True,
@@ -1257,6 +1535,7 @@ def stage_region_crops(
             staged.append(rid)
             report.append({
                 'id': rid, 'state': 'STAGED', 'move_safety': 'MOVABLE', 'region_crop': False,
+                **({'container_layer': True} if is_container_pad else {}),
                 'upgraded_to_transparent_asset': True, 'transparent_upgrade_method': upgrade_method,
                 'tight_transparent_ratio': ratio, 'bbox': [tx, ty, tw, th],
                 'seed_ids': crop['seed_ids'], **backing_meta,

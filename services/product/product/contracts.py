@@ -39,6 +39,8 @@ class Text(Strict):
     align: Literal['left', 'center', 'right'] = 'left'
     line_spacing_px: float = Field(default=0, ge=0, le=600)
     spans: list[Span] = Field(default_factory=list, max_length=200)
+    bullet_char: str | None = Field(default=None, min_length=1, max_length=4)
+    bullet_color: str | None = Field(default=None, pattern=r'^[0-9A-Fa-f]{6}$')
 
 
 class GradientStop(Strict):
@@ -103,7 +105,8 @@ class Shape(Strict):
     geometry: Literal['rect','roundRect','ellipse','line','chevron','pentagon',
                       'rightArrow','leftArrow','upArrow','downArrow',
                       'straightConnector1','bentConnector3','curvedConnector3',
-                      'trapezoid','parallelogram','hexagon','diamond','triangle','custom']
+                      'trapezoid','parallelogram','hexagon','diamond','triangle',
+                      'homePlate','snip1Rect','round2SameRect','round2DiagRect','custom']
     fill: str = Field(pattern=r'^(none|[0-9A-Fa-f]{6})$')
     fill_opacity: float | None = Field(default=None, ge=0.0, le=1.0)
     line_color: str = Field(default='FFFFFF', pattern=r'^[0-9A-Fa-f]{6}$')
@@ -113,6 +116,7 @@ class Shape(Strict):
     head_end: Literal['none', 'triangle', 'stealth', 'oval'] | None = None
     tail_end: Literal['none', 'triangle', 'stealth', 'oval'] | None = None
     corner_radius_px: float | None = Field(default=None,ge=0)
+    adj_px: float | None = Field(default=None,ge=0)
     fill_gradient: Gradient | None = None
     shadow: Shadow | None = None
     custom_paths: list[CustomPath] | None = Field(default=None, min_length=1, max_length=64)

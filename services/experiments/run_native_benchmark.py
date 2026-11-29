@@ -45,7 +45,7 @@ def _office_bridge_running(url: str) -> bool:
 
 
 @contextmanager
-def _ensure_bridge(profile: dict):
+def _ensure_bridge(profile: dict, *, start_office_worker: bool = True):
     procs: list[subprocess.Popen] = []
     try:
         if not _port_open('127.0.0.1', 18772):
@@ -65,7 +65,7 @@ def _ensure_bridge(profile: dict):
                     break
                 time.sleep(0.3)
 
-        if not _office_bridge_running(profile['url']):
+        if start_office_worker and not _office_bridge_running(profile['url']):
             env = os.environ.copy()
             env['PYTHONPATH'] = f"{ROOT / 'services/product'};{ROOT / 'ppt-rebuild/src'}"
             env['IMAGE2PPT_OFFICE_WORKER_TOKEN'] = profile['office_token']
@@ -92,17 +92,21 @@ def _ensure_bridge(profile: dict):
                     pass
 
 
-def run_group(client, group, output, *, baseline_only, steps, seconds, probe, variant, agent_model='deepseek-flash', agent_provider=None):
+def run_group(client, group, output, *, baseline_only, steps, seconds, probe, variant, agent_model='deepseek-flash', agent_provider=None, tool_profile='planner', office_mode='auto', deck_key=None, skip_office_item_checks=False):
     output.mkdir(parents=True, exist_ok=True)
     sources = [row['sha256'] for row, _ in group]
     for row, path in group:
         if digest(path) != row['sha256']:
             raise ValueError(f'Frozen input changed: {path}')
     params = dict(agent_model=agent_model, baseline_only=baseline_only, native_variant=variant, agent_steps=steps,
-                  runtime_seconds=seconds, model_calls=32, office_validations=60, tool_profile='all',
+                  runtime_seconds=seconds, model_calls=32, office_validations=60, tool_profile=tool_profile,
                   agent_thinking=False)
+    if skip_office_item_checks:
+        params['goal'] = 'Restore these images as an editable PPTX. [skip-office-item-checks]'
     if agent_provider:
         params['agent_provider'] = agent_provider
+    if office_mode in ('local', 'remote'):
+        params['office_mode'] = office_mode
     receipt = output/'admission.json'
     if receipt.exists():
         admission = json.loads(receipt.read_text(encoding='utf8'))
@@ -112,10 +116,20 @@ def run_group(client, group, output, *, baseline_only, steps, seconds, probe, va
             raise ValueError('Prior upload response unknown; reconcile server job before resuming')
     else:
         admission = {'sources':sources,'params':params,'started':time.time(),'job_id':None}
+        if deck_key:
+            admission['deck_key'] = deck_key
         write(receipt, admission)
         with ExitStack() as stack:
             files = [('files',(p.name,stack.enter_context(p.open('rb')),'image/png')) for _,p in group]
             reply = client.post('/api/v1/jobs',params=params,files=files)
+            if reply.status_code == 422 and ('office_mode' in params or params.get('tool_profile') == 'planner'):
+                for _, (_, fh, _) in files:
+                    fh.seek(0)
+                fallback_params = dict(params)
+                fallback_params.pop('office_mode', None)
+                if fallback_params.get('tool_profile') == 'planner':
+                    fallback_params['tool_profile'] = 'all'
+                reply = client.post('/api/v1/jobs',params=fallback_params,files=files)
             reply.raise_for_status()
             admission['job_id'] = reply.json()['id']
             write(receipt, admission)
@@ -234,9 +248,13 @@ def main():
     parser.add_argument('--pages',nargs='+')
     parser.add_argument('--agent-provider',default=None)
     parser.add_argument('--agent-model',default='deepseek-flash')
+    parser.add_argument('--tool-profile',choices=['planner','all'],default='planner')
     parser.add_argument('--variant',choices=['combined','shape-only','joint-only'],default='combined')
     parser.add_argument('--baseline-only',action='store_true')
     parser.add_argument('--probe-office',action='store_true')
+    parser.add_argument('--office-mode',choices=['auto','local','remote'],default='auto')
+    parser.add_argument('--deck-context',action='store_true')
+    parser.add_argument('--skip-office-item-checks',action='store_true')
     parser.add_argument('--steps',type=int,default=192)
     parser.add_argument('--seconds',type=int,default=10800)
     args=parser.parse_args()
@@ -266,15 +284,24 @@ def main():
     if urlsplit(url).hostname not in ('127.0.0.1','localhost','::1'):
         raise ValueError('Use the project SSH loopback tunnel')
     headers={'Authorization':'Bearer '+profile['business_token']}
+    deck_key = None
+    if args.deck_context:
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        from register_deck_context import register_deck_context
+        reg_res = register_deck_context(args.manifest, args.project_root, args.input_root)
+        deck_key = reg_res.get('deck_key')
+        print(f'deck_context registered: deck_key={deck_key}', flush=True)
     records=[]
-    with _ensure_bridge(profile):
+    with _ensure_bridge(profile, start_office_worker=(args.office_mode != 'local')):
         with httpx.Client(base_url=url,headers=headers,timeout=90,trust_env=False) as client:
             for i in range(0,len(group),2):
                 part=group[i:i+2]
                 name='-'.join(r['id'] for r,_ in part)
                 records.append(run_group(client,part,args.output/name,baseline_only=args.baseline_only,
                                          steps=args.steps,seconds=args.seconds,probe=args.probe_office,variant=args.variant,
-                                         agent_model=args.agent_model,agent_provider=args.agent_provider))
+                                         agent_model=args.agent_model,agent_provider=args.agent_provider,
+                                         tool_profile=args.tool_profile,office_mode=args.office_mode,
+                                         deck_key=deck_key,skip_office_item_checks=args.skip_office_item_checks))
     write(args.output/'benchmark-summary.json',records)
     from native_results import write_table
     write_table(args.output.glob('*/comparison.json'), args.output/'page-comparison.csv')

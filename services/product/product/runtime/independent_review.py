@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Literal
 import uuid
 
+import numpy as np
+from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..contracts import intersection
@@ -46,6 +48,8 @@ class VLMIndependentAuditReply(BaseModel):
 def compute_inventory_and_form_metrics(
     sc: dict,
     inventory: dict | None,
+    *,
+    ui_boxes: list[list[float]] | None = None,
 ) -> dict:
     """Measure production inventory coverage separately from frozen reference recall."""
     elements = [e for e in (inventory or {}).get('elements', []) if e.get('category') != 'background_scenery']
@@ -56,10 +60,15 @@ def compute_inventory_and_form_metrics(
         'card_shape': ('shape',), 'ribbon_shape': ('shape',), 'badge_shape': ('shape',),
         'divider': ('shape',), 'chart': ('chart',), 'table': ('table',),
         'photo': ('asset', 'opaque_picture'), 'logo': ('asset', 'opaque_picture'),
-        'icon': ('asset', 'shape'),
+        'icon': ('asset', 'shape'), 'embedded_ui': ('opaque_picture', 'asset'),
     }
     pairs = []
     detected = set()
+    delivered_ui = [
+        obj for obj in objects
+        if obj.get('class') in ('opaque_picture', 'asset') and len(obj.get('bbox', [])) == 4
+        and any(intersection(obj['bbox'], ub) >= 0.60 * max(1.0, float(ub[2]) * float(ub[3])) for ub in (ui_boxes or ()))
+    ]
     for i, el in enumerate(elements):
         for j, obj in enumerate(objects):
             if obj.get('class') in ('plate', 'background', 'duplicate_picture'):
@@ -82,6 +91,21 @@ def compute_inventory_and_form_metrics(
         if i not in assigned and j not in used:
             assigned[i] = objects[j]['name']
             used.add(j)
+    # Elements enclosed inside a delivered embedded_ui picture module are legitimately represented by that module.
+    for i, el in enumerate(elements):
+        if i in assigned or el.get('category') == 'title':
+            continue
+        eb = el.get('bbox') or []
+        if len(eb) != 4:
+            continue
+        ea = max(1.0, float(eb[2]) * float(eb[3]))
+        host_ui = next(
+            (u for u in delivered_ui if intersection(eb, u['bbox']) >= 0.70 * ea),
+            None,
+        )
+        if host_ui is not None:
+            detected.add(i)
+            assigned[i] = host_ui['name']
     rows = [{**el, 'detected': i in detected, 'correct_form': i in assigned,
              'office_object': assigned.get(i), 'specified_edit': 'UNKNOWN'} for i, el in enumerate(elements)]
     titles = [r for r in rows if r['category'] == 'title']
@@ -196,6 +220,7 @@ def run_delivery_audit(
     tol = load_tolerance_config()
     fid_tol = tol.get('fidelity', {})
     sc_tol = tol.get('scorecard_gate', {})
+    ev_tol = tol.get('exploded_view_gate', {})
 
     composition = service.composition(current)
     pptx_path = Path(composition['artifacts']['pptx'])
@@ -206,6 +231,10 @@ def run_delivery_audit(
     page_audits: list[dict] = []
     all_critical: list[dict] = []
     all_warnings: list[str] = []
+
+    from .provider import has_independent_vlm_reviewer
+    has_rev = has_independent_vlm_reviewer(state.job)
+    effective_vlm = bool(use_vlm) and has_rev
 
     for idx, page_row in enumerate(current['pages'], 1):
         src_path = Path(service.source(state, idx))
@@ -225,12 +254,65 @@ def run_delivery_audit(
         if inv_file and Path(inv_file).is_file():
             inv_data = json.loads(Path(inv_file).read_text('utf8'))
 
+        ui_boxes = [
+            list(el['bbox']) for el in (inv_data or {}).get('elements', [])
+            if el.get('category') == 'embedded_ui' and len(el.get('bbox', [])) == 4
+        ]
+        ui_boxes.extend(
+            list(ub) for ub in (current.get('scene_relations', {}).get(str(idx), {}) or {}).get('embedded_ui_frames', [])
+            if isinstance(ub, list) and len(ub) == 4
+        )
+        if page_row.get('ir'):
+            ui_f = Path(page_row['ir']).parent / 'embedded-ui-frames.json'
+            if ui_f.is_file():
+                try:
+                    for ub in json.loads(ui_f.read_text('utf8')):
+                        if isinstance(ub, list) and len(ub) == 4:
+                            ui_boxes.append(ub)
+                except Exception:
+                    pass
+
+        scenery_boxes: list[list[float]] = [
+            list(el['bbox']) for el in (inv_data or {}).get('elements', [])
+            if el.get('category') == 'background_scenery' and el.get('source') == 'vlm'
+            and len(el.get('bbox', [])) == 4
+        ]
+        page_role = (inv_data or {}).get('page_role')
+        if not scenery_boxes and page_role in ('cover', 'section'):
+            scenery_boxes = [
+                list(el['bbox']) for el in (inv_data or {}).get('elements', [])
+                if el.get('category') == 'background_scenery' and len(el.get('bbox', [])) == 4
+            ]
+        with Image.open(src_path) as sim:
+            w_s, h_s = sim.size
+            src_std = float(np.array(sim.convert('RGB'), dtype=np.float32).std()) if page_role in ('cover', 'section') else 0.0
+        slide_area = float(max(1, w_s * h_s))
+        vlm_struct_boxes = [
+            list(el['bbox']) for el in (inv_data or {}).get('elements', [])
+            if el.get('source') == 'vlm' and el.get('category') in ('card_shape', 'table', 'chart')
+            and len(el.get('bbox', [])) == 4
+            and (float(el['bbox'][2]) * float(el['bbox'][3])) < 0.65 * slide_area
+        ]
+        if page_role in ('cover', 'section') and src_std >= 18.0:
+            ocr_line_count = len([ln for ln in (ocr_data or {}).get('lines', []) if len(ln.get('bbox', [])) == 4])
+            if ocr_line_count <= 10 and len(vlm_struct_boxes) <= 2:
+                scenery_area = sum(max(0.0, float(b[2])) * max(0.0, float(b[3])) for b in scenery_boxes)
+                if scenery_area < 0.50 * slide_area:
+                    scenery_boxes.append([0.0, 0.0, float(w_s), float(h_s)])
+        protect_boxes: list[list[float]] | None = None
+        if scenery_boxes:
+            protect_boxes = [
+                list(ln['bbox']) for ln in (ocr_data or {}).get('lines', []) if len(ln.get('bbox', [])) == 4
+            ]
+            protect_boxes.extend(vlm_struct_boxes)
+
         sc = scorecard.score_page(
-            src_path, pptx_path, render_path=render_path, ocr=ocr_data, slide=idx
+            src_path, pptx_path, render_path=render_path, ocr=ocr_data, slide=idx, ui_boxes=ui_boxes,
+            scenery_mask_boxes=scenery_boxes or None, protect_boxes=protect_boxes,
         )
         owner_png = directory / f'owner-preview-{idx:02d}.png'
         scorecard.save_owner_preview(src_path, pptx_path, owner_png, slide=idx)
-        inv_metrics = compute_inventory_and_form_metrics(sc, inv_data)
+        inv_metrics = compute_inventory_and_form_metrics(sc, inv_data, ui_boxes=ui_boxes)
         sc['inventory'] = inv_metrics
         sc_file = directory / f'scorecard-{idx:02d}.json'
         scorecard.write_json(sc_file, sc)
@@ -258,6 +340,52 @@ def run_delivery_audit(
                 f'page {idx}: {plate_frac:.1%} structured content still in source-plate (target <= {sc_tol.get("target_raster_plate_content_fraction", 0.15):.0%})'
             )
 
+        # Hard 2.5D exploded-view & recall integrity gates
+        ev_info = sc.get('exploded_view') or {}
+        if int(ev_info.get('text_punch_hole_count', 0)) > int(ev_tol.get('max_text_punch_hole_objects', 0)):
+            all_critical.append({
+                'page': idx,
+                'category': 'text_punch_hole',
+                'description': f"Container PNG(s) punched alpha=0 text holes: {ev_info.get('text_punch_hole_names', [])[:6]}",
+            })
+        if int(ev_info.get('ghost_png_count', 0)) > 0:
+            all_critical.append({
+                'page': idx,
+                'category': 'ghost_png',
+                'description': f"Ghost >=94% transparent PNG(s) detected: {ev_info.get('ghost_png_names', [])[:6]}",
+            })
+        if int(ev_info.get('nogrp_lock_count', 0)) > int(ev_tol.get('max_nogrp_locks', 0)):
+            all_critical.append({
+                'page': idx,
+                'category': 'nogrp_lock',
+                'description': f"OOXML noGrp='1' locks present ({ev_info.get('nogrp_lock_count')})",
+            })
+        text_sc = sc.get('text') or {}
+        non_logo_cnt = int(text_sc.get('non_logo_ocr_lines') or 0)
+        if non_logo_cnt > 0:
+            unmatched_non_logo_outside_ui = [
+                u for u in text_sc.get('unmatched', [])
+                if not u.get('is_logo') and not u.get('in_embedded_ui') and not any(
+                    intersection(u.get('bbox', [0, 0, 0, 0]), ub) >= 0.70 * max(1.0, float(u['bbox'][2]) * float(u['bbox'][3]))
+                    for ub in ui_boxes if len(u.get('bbox', [])) == 4
+                )
+            ]
+            eff_recall = float(max(0, non_logo_cnt - len(unmatched_non_logo_outside_ui))) / float(non_logo_cnt)
+            min_recall = float(ev_tol.get('min_non_logo_line_recall', 0.95))
+            if eff_recall < min_recall:
+                all_critical.append({
+                    'page': idx,
+                    'category': 'low_non_logo_text_recall',
+                    'description': f'Non-logo OCR recall outside embedded UI fell to {eff_recall:.2%} (< {min_recall:.0%})',
+                })
+        max_plate_hard = float(fid_tol.get('max_succeeded_raster_plate_content_fraction', 0.35))
+        if non_logo_cnt > 4 and plate_frac > max_plate_hard:
+            all_critical.append({
+                'page': idx,
+                'category': 'excessive_raster_plate',
+                'description': f'Structured plate content {plate_frac:.1%} exceeds hard limit {max_plate_hard:.0%}',
+            })
+
         compact_sc = {
             'page': idx,
             'object_counts': sc.get('object_counts'),
@@ -277,7 +405,7 @@ def run_delivery_audit(
                        if r['role'] == 'edit_panel' and Path(state.evidence(r['id'])[0]).parent.name == f'panels-{idx:02d}']
         vlm_verdict = (
             _stateless_vlm_audit(state, src_path, render_path, owner_png, compact_sc, deck_path=pptx_path, edit_panels=edit_panels)
-            if (use_vlm and render_path is not None) else {
+            if (effective_vlm and render_path is not None) else {
                 'status': 'SKIPPED', 'passed': False, 'critical_defects': [], 'minor_deviations': [], 'summary': '',
             }
         )
@@ -297,11 +425,27 @@ def run_delivery_audit(
             'vlm_audit': vlm_verdict,
         })
 
-    audit_passed = bool(page_audits) and not all_critical and all(p['vlm_audit']['passed'] for p in page_audits)
+    deterministic_passed = bool(page_audits) and not all_critical
+    vlm_verified = bool(effective_vlm) and all(
+        p['vlm_audit'].get('status') in ('READY', 'CACHED') for p in page_audits
+    )
+    if vlm_verified:
+        vlm_unverified_reason = None
+    elif not use_vlm:
+        vlm_unverified_reason = 'vlm_disabled'
+    elif not has_rev:
+        vlm_unverified_reason = 'no_vision_model'
+    else:
+        statuses = [p['vlm_audit'].get('status') for p in page_audits if p['vlm_audit'].get('status') not in ('READY', 'CACHED')]
+        vlm_unverified_reason = statuses[0] if statuses else 'vlm_unavailable'
+    audit_passed = deterministic_passed and (all(p['vlm_audit']['passed'] for p in page_audits) if effective_vlm else True)
     report = {
         'schema': 'IndependentDeliveryAudit/1',
         'tolerance_profile': tol.get('profile'),
         'composition_sha256': key(composition),
+        'deterministic_passed': deterministic_passed,
+        'vlm_verified': vlm_verified,
+        'vlm_unverified_reason': vlm_unverified_reason,
         'passed': audit_passed,
         'critical_defects': all_critical,
         'warnings': all_warnings,

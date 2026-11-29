@@ -117,9 +117,10 @@ def questions(state, current, page, failures, directory):
     return blocks
 
 
-AGENT_TOOLS = {'review_numbered_text','get_job_context','get_progress','get_evidence','prepare_page_evidence',
-               'inspect_scene','plan_marked_page','batch_reconstruct_page','crop_region',
-               'commit_candidate','compile_pptx','validate_office','record_visual_review','finalize_job'}
+AGENT_TOOLS = {'review_numbered_text', 'get_job_context', 'get_progress', 'get_evidence', 'prepare_page_evidence',
+               'parse_page_structure', 'inspect_scene', 'plan_marked_page', 'batch_reconstruct_page', 'crop_region',
+               'commit_candidate', 'compile_pptx', 'validate_office', 'compose_delivery', 'audit_delivery',
+               'record_visual_review', 'finalize_job'}
 
 
 def scoped_ids(state, current, page, block, object_ids):
@@ -212,12 +213,21 @@ def compact(tool,result):
     if tool=='crop_region':
         return {**{k:result[k] for k in ('page','status','candidate_id','object_id','object_ids') if k in result},
                 'report':result.get('report', [])[:20]}
-    if tool=='validate_office':
+    if tool == 'validate_office':
         audit = result.get('scorecard_audit', {})
-        return {**{k:result[k] for k in ('status','required_evidence','failure','pptx_sha256') if k in result},
-                'audit_passed': audit.get('passed'), 'defects': audit.get('critical_defects',[])[:30],
-                'missing_objects': [{'page':p['page'],'items':p['summary'].get('missing_inventory_items',[])[:30]}
-                                    for p in audit.get('pages',[])]}
+        return {**{k: result[k] for k in ('status', 'required_evidence', 'failure', 'pptx_sha256') if k in result},
+                'audit_passed': audit.get('passed'), 'defects': audit.get('critical_defects', [])[:30],
+                'missing_objects': [{'page': p['page'], 'items': p['summary'].get('missing_inventory_items', [])[:30]}
+                                    for p in audit.get('pages', [])]}
+    if tool == 'audit_delivery':
+        return {
+            'passed': result.get('passed'),
+            'office_status': result.get('office_status'),
+            'critical_defects': result.get('critical_defects', [])[:20],
+            'warnings': result.get('warnings', [])[:10],
+            'required_evidence': result.get('required_evidence', []),
+            'pages': [{'page': p['page'], 'summary': p.get('summary')} for p in result.get('pages', [])],
+        }
     if tool in ('finalize_job','commit_candidate'):
         return {k:result[k] for k in ('status','reason','candidate_id','committed_count','office_pass','completion') if k in result}
     return result
@@ -234,7 +244,9 @@ def context(state,request):
                       'evidence':{k:v for k,v in c['host_evidence'][str(i)].items() if k.endswith('_status')},
                       'issue_blocks':[{k:v for k,v in b.items() if k!='marks'} for b in blocks],
                       'source':state.register(state.job/'inputs'/request['sources'][i-1],'source')['id']})
-    return {'version':c['version'],'pages':pages,'tool_catalog':sorted(AGENT_TOOLS),'goal':request.get('goal'),
+    from .mcp_server import PLANNER_MCP_TOOLS
+    exposed_tools = sorted(AGENT_TOOLS & PLANNER_MCP_TOOLS) if request.get('experiment_profile') is None and request.get('tool_profile') != 'basic' else sorted(AGENT_TOOLS)
+    return {'version':c['version'],'pages':pages,'tool_catalog':exposed_tools,'goal':request.get('goal'),
             'baseline':{'origin':'deterministic-baseline','pptx_sha256':base['pptx_sha256'],
                         'office_status':base['office_status'],'pages':summary(base)},
             'remaining_seconds':state.remaining_seconds()}

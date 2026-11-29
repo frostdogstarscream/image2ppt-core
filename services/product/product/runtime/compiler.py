@@ -13,8 +13,11 @@ def compile_local(irs, output, texts):
     # The first-party finalizer requires final files within the compiler root.
     # External job roots are supported by copying the unchanged verified package.
     scratch=ROOT/'outputs/oc'/uuid4().hex[:12]
-    artifacts=compile_pages(irs,scratch,texts)
-    shutil.copytree(scratch,output)
+    try:
+        artifacts=compile_pages(irs,scratch,texts)
+        shutil.copytree(scratch,output)
+    finally:
+        shutil.rmtree(scratch,ignore_errors=True)
     def relocate(value):
         if isinstance(value,dict):return {k:relocate(v) for k,v in value.items()}
         if isinstance(value,list):return [relocate(v) for v in value]

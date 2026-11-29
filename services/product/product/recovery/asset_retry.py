@@ -16,6 +16,22 @@ from ..parallel_regions import regions
 from ..parallel_store import key
 
 
+def check_rgba_asset_quality(rgba: np.ndarray) -> str | None:
+    """Reject ghost or washed-out semi-transparent RGBA crops matching scorecard gates."""
+    if rgba.ndim != 3 or rgba.shape[2] < 4:
+        return 'asset crop missing alpha channel'
+    ah, aw = rgba.shape[:2]
+    a_arr = rgba[..., 3]
+    if float((a_arr < 8).mean()) >= 0.94:
+        return 'ghost asset crop (>=94% near-transparent)'
+    if (
+        aw >= 20 and ah >= 20 and float((a_arr >= 8).mean()) >= 0.25
+        and (float((a_arr >= 200).sum()) / float(max(1, int((a_arr > 0).sum())))) < 0.10
+    ):
+        return 'washed-out asset crop (<10% opaque core)'
+    return None
+
+
 def effective_asset_inputs(graph, baseline_directory, object_id=None, *, background_context=False, evidence=None):
     """Return (work_source, protected, staged_text_mask) from hash-bound baseline evidence."""
     baseline=Path(baseline_directory).resolve()
@@ -176,6 +192,26 @@ def complete_source_halo(obj, seed_rgba, source, protected, surface):
     supplemental=extract_rgba(crop,backing,additions)
     result=seed_rgba.copy()
     result[y:y+height,x:x+width][additions]=supplemental[additions]
+    res_alpha=result[y:y+height,x:x+width,3]
+    max_a=int(res_alpha.max()) if res_alpha.size else 0
+    if max_a>=140 and int((res_alpha>=250).sum())==0:
+        core_thresh=max(150,int(round(0.75*max_a)))
+        core_m=res_alpha>=core_thresh
+        if int(core_m.sum())>=25:
+            er_m=cv2.erode(core_m.astype(np.uint8),np.ones((3,3),np.uint8),borderType=cv2.BORDER_CONSTANT,borderValue=0)>0
+            if int(er_m.sum())>=6:
+                core_m=er_m
+        elif int((res_alpha>=int(round(0.88*max_a))).sum())>=4:
+            core_m=res_alpha>=int(round(0.88*max_a))
+        if core_m.any():
+            a_f=res_alpha[core_m][:,None].astype(np.float32)/255.0
+            fg_rgb=result[y:y+height,x:x+width,:3][core_m].astype(np.float32)
+            bg_rgb=backing[core_m].astype(np.float32)
+            solid_rgb=np.clip(np.rint(a_f*fg_rgb+(1.0-a_f)*bg_rgb),0,255).astype(np.uint8)
+            sub_res=result[y:y+height,x:x+width]
+            sub_res[core_m,:3]=solid_rgb
+            sub_res[core_m,3]=255
+            result[y:y+height,x:x+width]=sub_res
     report={'schema':'SourceHaloSegmentation/1','source_pixels_sha256':array_sha(source),
         'seed_rgba_sha256':array_sha(seed_rgba),'protected_sha256':array_sha(protected),
         'result_rgba_sha256':array_sha(result),'scope_bbox':[x,y,width,height],
@@ -398,6 +434,9 @@ def retry_asset_extraction(graph,object_id,source_file,layer_directory,baseline_
             p95=float(np.percentile(np.abs(recomposed-work_source[by:by+bh,bx:bx+bw]).max(2)[visible],95))
             attempt.update(background_error=float(error),source_recomposition_p95=p95)
             if not np.isfinite(error) or error>6 or p95>24:raise ValueError('existing background/recomposition gates failed')
+            quality_err = check_rgba_asset_quality(crop)
+            if quality_err is not None:
+                raise ValueError(quality_err)
             Image.fromarray(crop).save(folder/'asset.png')
             Image.fromarray(raw_source).save(folder/'source.png')
             Image.fromarray(work_source[y:y+height,x:x+width]).save(folder/'source_crop.png')

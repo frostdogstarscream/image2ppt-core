@@ -1,0 +1,898 @@
+"""Stage 3 deterministic clean-canvas background synthesis: master-template transfer,
+stroke-halo scenic text erase, and full source CC + radial drop-shadow footprint erase."""
+from __future__ import annotations
+
+from collections.abc import Sequence
+import json
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from ..materialize import digest
+from .contracts import CVAnchorPack, NativeSlideBlueprint
+from .cv_anchors import delta_e_cie2000, expand_logo_bbox_cc, rgb_to_lab
+
+
+def _mask_bbox(mask: np.ndarray, box: Sequence[float], pad: int = 0) -> None:
+    h, w = mask.shape[:2]
+    x0 = max(0, int(math.floor(float(box[0]))) - pad)
+    y0 = max(0, int(math.floor(float(box[1]))) - pad)
+    x1 = min(w, int(math.ceil(float(box[0]) + float(box[2]))) + pad)
+    y1 = min(h, int(math.ceil(float(box[1]) + float(box[3]))) + pad)
+    if x1 > x0 and y1 > y0:
+        mask[y0:y1, x0:x1] = True
+
+
+def _union_box(a: Sequence[float], b: Sequence[float] | None) -> list[float]:
+    ax0, ay0, aw, ah = [float(v) for v in a[:4]]
+    if b is None or len(b) != 4:
+        return [ax0, ay0, aw, ah]
+    bx0, by0, bw, bh = [float(v) for v in b[:4]]
+    x0 = min(ax0, bx0)
+    y0 = min(ay0, by0)
+    x1 = max(ax0 + aw, bx0 + bw)
+    y1 = max(ay0 + ah, by0 + bh)
+    return [x0, y0, max(1.0, x1 - x0), max(1.0, y1 - y0)]
+
+
+def _inter_area(a: Sequence[float], b: Sequence[float]) -> float:
+    ix0 = max(float(a[0]), float(b[0]))
+    iy0 = max(float(a[1]), float(b[1]))
+    ix1 = min(float(a[0]) + float(a[2]), float(b[0]) + float(b[2]))
+    iy1 = min(float(a[1]) + float(a[3]), float(b[1]) + float(b[3]))
+    return max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+
+
+def _lookup_mask(
+    key: str | None,
+    masks: dict[str, np.ndarray] | None,
+    ink_masks: dict[str, np.ndarray] | None,
+    shape_hw: tuple[int, int],
+) -> np.ndarray | None:
+    if not key:
+        return None
+    for store in (ink_masks, masks):
+        if isinstance(store, dict) and key in store:
+            arr = store[key]
+            if isinstance(arr, np.ndarray) and arr.shape[:2] == shape_hw:
+                return arr.astype(bool) if arr.ndim == 2 else None
+    return None
+
+
+def _resolve_master_plate(
+    master_plate: np.ndarray | None,
+    masks: dict[str, np.ndarray] | None,
+    anchor_pack: CVAnchorPack | None,
+    shape_hw: tuple[int, int],
+) -> np.ndarray | None:
+    h, w = shape_hw
+    if isinstance(master_plate, np.ndarray) and master_plate.shape == (h, w, 3):
+        return master_plate.astype(np.uint8)
+    if isinstance(masks, dict):
+        mp = masks.get('master_plate')
+        if isinstance(mp, np.ndarray) and mp.shape == (h, w, 3):
+            return mp.astype(np.uint8)
+        if anchor_pack is not None and anchor_pack.master_plate_ref:
+            mp2 = masks.get(anchor_pack.master_plate_ref)
+            if isinstance(mp2, np.ndarray) and mp2.shape == (h, w, 3):
+                return mp2.astype(np.uint8)
+    if anchor_pack is not None and anchor_pack.master_plate_ref:
+        p = Path(anchor_pack.master_plate_ref)
+        if p.is_file():
+            with Image.open(p) as im:
+                arr = np.asarray(im.convert('RGB'))
+            if arr.shape == (h, w, 3):
+                return arr
+    return None
+
+
+def _resolve_static_master_mask(
+    masks: dict[str, np.ndarray] | None,
+    anchor_pack: CVAnchorPack | None,
+    shape_hw: tuple[int, int],
+) -> np.ndarray | None:
+    h, w = shape_hw
+    if isinstance(masks, dict):
+        sm = masks.get('static_master_mask')
+        if isinstance(sm, np.ndarray) and sm.shape == (h, w):
+            return sm.astype(bool)
+        if anchor_pack is not None and anchor_pack.static_master_mask_ref:
+            sm2 = masks.get(anchor_pack.static_master_mask_ref)
+            if isinstance(sm2, np.ndarray) and sm2.shape == (h, w):
+                return sm2.astype(bool)
+    if anchor_pack is not None and anchor_pack.static_master_mask_ref:
+        p = Path(anchor_pack.static_master_mask_ref)
+        if p.is_file():
+            with Image.open(p) as im:
+                arr = np.asarray(im.convert('L'))
+            if arr.shape == (h, w):
+                return arr >= 128
+    return None
+
+
+def _fit_local_exterior_plane(
+    src_rgb: np.ndarray,
+    src_lab: np.ndarray,
+    ubox: Sequence[float],
+    win_bounds: tuple[int, int, int, int],
+    excl_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit a smooth 2D linear RGB & Lab background model over `win_bounds` from exterior `[ubox - 48, ubox + 48]`."""
+    h, w = src_rgb.shape[:2]
+    wx0, wy0, wx1, wy1 = win_bounds
+    wh, ww = wy1 - wy0, wx1 - wx0
+
+    bx0 = max(0, int(math.floor(float(ubox[0]))) - 48)
+    by0 = max(0, int(math.floor(float(ubox[1]))) - 48)
+    bx1 = min(w, int(math.ceil(float(ubox[0]) + float(ubox[2]))) + 48)
+    by1 = min(h, int(math.ceil(float(ubox[1]) + float(ubox[3]))) + 48)
+
+    ring = np.ones((by1 - by0, bx1 - bx0), dtype=bool)
+    ix0 = max(0, int(math.floor(float(ubox[0]))) - 6 - bx0)
+    iy0 = max(0, int(math.floor(float(ubox[1]))) - 6 - by0)
+    ix1 = min(bx1 - bx0, int(math.ceil(float(ubox[0]) + float(ubox[2]))) + 6 - bx0)
+    iy1 = min(by1 - by0, int(math.ceil(float(ubox[1]) + float(ubox[3]))) + 6 - by0)
+    if ix1 > ix0 and iy1 > iy0:
+        ring[iy0:iy1, ix0:ix1] = False
+
+    ring_clean = ring & (~excl_mask[by0:by1, bx0:bx1])
+    if int(ring_clean.sum()) < 24:
+        ring_clean = ring
+    ry, rx = np.nonzero(ring_clean)
+    if len(ry) < 8:
+        bdr = np.concatenate([
+            src_rgb[wy0:min(wy1, wy0 + 2), wx0:wx1].reshape(-1, 3),
+            src_rgb[max(wy0, wy1 - 2):wy1, wx0:wx1].reshape(-1, 3),
+        ], axis=0).astype(np.float32)
+        med = np.median(bdr, axis=0) if len(bdr) else np.array([255.0, 255.0, 255.0], dtype=np.float32)
+        bg_rgb = np.broadcast_to(med, (wh, ww, 3)).copy()
+        return bg_rgb, rgb_to_lab(bg_rgb)
+
+    pts_rgb = src_rgb[by0:by1, bx0:bx1][ry, rx].astype(np.float32)
+    pts_lab = src_lab[by0:by1, bx0:bx1][ry, rx]
+    med_lab = np.median(pts_lab, axis=0)
+    de_inlier = delta_e_cie2000(pts_lab, med_lab)
+    keep = de_inlier <= max(8.0, float(np.percentile(de_inlier, 75)) * 1.35)
+    if int(keep.sum()) >= 16:
+        ry, rx, pts_rgb = ry[keep], rx[keep], pts_rgb[keep]
+
+    abs_y = (ry + by0 - wy0).astype(np.float32) / max(1.0, float(wh)) - 0.5
+    abs_x = (rx + bx0 - wx0).astype(np.float32) / max(1.0, float(ww)) - 0.5
+    A = np.column_stack([np.ones_like(abs_x), abs_x, abs_y])
+    coefs, *_ = np.linalg.lstsq(A, pts_rgb, rcond=None)
+    gy, gx = np.mgrid[0:wh, 0:ww]
+    gy_n = gy.astype(np.float32) / max(1.0, float(wh)) - 0.5
+    gx_n = gx.astype(np.float32) / max(1.0, float(ww)) - 0.5
+    bg_rgb = np.clip(coefs[0] + gx_n[..., None] * coefs[1] + gy_n[..., None] * coefs[2], 0.0, 255.0)
+    return bg_rgb, rgb_to_lab(bg_rgb)
+
+
+def _expand_footprint_and_shadow(
+    src_rgb: np.ndarray,
+    src_lab: np.ndarray,
+    ubox: Sequence[float],
+    excl_other_seeds: np.ndarray,
+    *,
+    grow_x: int = 40,
+    grow_y: int = 36,
+    shadow_sweep_px: int = 28,
+    base_pad: int = 10,
+    static_guard: np.ndarray | None = None,
+    master_plate: np.ndarray | None = None,
+) -> np.ndarray:
+    """Grow full source foreground footprint (`DeltaE2000 >= 4.5`) from `ubox` plus a `+28px`
+    monotonic radial drop-shadow sweep."""
+    h, w = src_rgb.shape[:2]
+    ux0, uy0, uw, uh = [float(v) for v in ubox[:4]]
+    ux1, uy1 = ux0 + uw, uy0 + uh
+
+    margin_x = max(grow_x, shadow_sweep_px + 8)
+    margin_y = max(grow_y, shadow_sweep_px + 8)
+    wx0 = max(0, int(math.floor(ux0)) - margin_x)
+    wy0 = max(0, int(math.floor(uy0)) - margin_y)
+    wx1 = min(w, int(math.ceil(ux1)) + margin_x)
+    wy1 = min(h, int(math.ceil(uy1)) + margin_y)
+    if wx1 <= wx0 + 2 or wy1 <= wy0 + 2:
+        out = np.zeros((h, w), dtype=bool)
+        _mask_bbox(out, ubox, pad=base_pad)
+        return out
+
+    wh, ww = wy1 - wy0, wx1 - wx0
+    bg_rgb, bg_lab = _fit_local_exterior_plane(src_rgb, src_lab, ubox, (wx0, wy0, wx1, wy1), excl_other_seeds)
+    win_rgb = src_rgb[wy0:wy1, wx0:wx1].astype(np.float32)
+    win_lab = src_lab[wy0:wy1, wx0:wx1]
+
+    de_ext = delta_e_cie2000(win_lab, bg_lab)
+    l2_ext = np.linalg.norm(win_rgb - bg_rgb, axis=2)
+
+    sx0 = max(0, int(math.floor(ux0)) - wx0)
+    sy0 = max(0, int(math.floor(uy0)) - wy0)
+    sx1 = min(ww, int(math.ceil(ux1)) - wx0)
+    sy1 = min(wh, int(math.ceil(uy1)) - wy0)
+
+    seed_core = np.zeros((wh, ww), dtype=bool)
+    seed_core[max(0, sy0):min(wh, sy1), max(0, sx0):min(ww, sx1)] = True
+
+    # Sample object's own color distribution inside seed_core to prevent flooding into unrelated wide scenery
+    obj_fg_in = seed_core & ((de_ext >= 4.5) | (l2_ext >= 12.0))
+    has_obj_color = int(obj_fg_in.sum()) >= 16
+    if has_obj_color:
+        obj_pts = win_lab[obj_fg_in]
+        q_lo = np.percentile(obj_pts, 20, axis=0)
+        q_hi = np.percentile(obj_pts, 80, axis=0)
+        obj_med = np.median(obj_pts, axis=0)
+        de_to_obj = np.minimum(
+            delta_e_cie2000(win_lab, obj_med),
+            np.minimum(delta_e_cie2000(win_lab, q_lo), delta_e_cie2000(win_lab, q_hi)),
+        )
+    else:
+        de_to_obj = np.zeros((wh, ww), dtype=np.float32)
+
+    near_seed = np.zeros((wh, ww), dtype=bool)
+    near_seed[
+        max(0, sy0 - 20):min(wh, sy1 + 20),
+        max(0, sx0 - 20):min(ww, sx1 + 20),
+    ] = True
+
+    grow_box = np.zeros((wh, ww), dtype=bool)
+    grow_box[
+        max(0, sy0 - grow_y):min(wh, sy1 + grow_y),
+        max(0, sx0 - grow_x):min(ww, sx1 + grow_x),
+    ] = True
+
+    fg_cand = grow_box & ((de_ext >= 4.5) | (l2_ext >= 12.0))
+    if has_obj_color:
+        fg_cand &= (near_seed | (de_to_obj <= 26.0))
+
+    if static_guard is not None and master_plate is not None:
+        mp_win = master_plate[wy0:wy1, wx0:wx1].astype(np.float32)
+        already_clean_master = static_guard[wy0:wy1, wx0:wx1] & (np.abs(win_rgb - mp_win).max(axis=2) <= 4.5) & (~seed_core)
+        fg_cand &= (~already_clean_master)
+    elif static_guard is not None:
+        # Without master_plate, only grow beyond near_seed into static_guard if color matches object
+        fg_cand &= (~(static_guard[wy0:wy1, wx0:wx1] & (~near_seed) & (de_to_obj > 18.0)))
+
+    fg_closed = cv2.morphologyEx(fg_cand.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) > 0
+    n_cc, lbl, _, _ = cv2.connectedComponentsWithStats(fg_closed.astype(np.uint8), 8)
+    footprint = seed_core.copy()
+    seed_dil = cv2.dilate(seed_core.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    for cid in range(1, n_cc):
+        comp = lbl == cid
+        if (comp & seed_dil).any():
+            footprint |= comp
+
+    # Dilate solid footprint by base_pad to cover anti-aliased borders and rounded arcs cleanly
+    if base_pad > 0:
+        k_base = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * base_pad + 1, 2 * base_pad + 1))
+        footprint_padded = cv2.dilate(footprint.astype(np.uint8), k_base) > 0
+    else:
+        footprint_padded = footprint.copy()
+
+    # +28px monotonic radial drop-shadow sweep around object footprint
+    shadow_mask = np.zeros((wh, ww), dtype=bool)
+    if shadow_sweep_px > 0 and (~footprint).any():
+        dist_out = cv2.distanceTransform((~footprint).astype(np.uint8), cv2.DIST_L2, 5)
+        in_sweep = (dist_out > 0.0) & (dist_out <= float(shadow_sweep_px))
+        if int(in_sweep.sum()) >= 16:
+            r_inner = (dist_out > 0.0) & (dist_out <= 9.0)
+            r_outer = (dist_out > 18.0) & (dist_out <= float(shadow_sweep_px) + 6.0)
+            med_in = float(np.median(l2_ext[r_inner])) if int(r_inner.sum()) >= 8 else 0.0
+            med_out = float(np.median(l2_ext[r_outer])) if int(r_outer.sum()) >= 8 else 0.0
+            gray_w = cv2.cvtColor(src_rgb[wy0:wy1, wx0:wx1], cv2.COLOR_RGB2GRAY)
+            gx_s = cv2.Sobel(gray_w, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+            gy_s = cv2.Sobel(gray_w, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+            grad_mag = np.hypot(gx_s, gy_s)
+            soft_shadow_px = (
+                in_sweep
+                & ((l2_ext >= 4.0) | (de_ext >= 2.4))
+                & (l2_ext <= 46.0)
+                & (grad_mag <= 14.0)
+            )
+            if med_in >= med_out + 1.2 or int((soft_shadow_px & r_inner).sum()) >= 12:
+                # Keep connected soft-shadow halos attached to footprint_padded
+                sh_seed = cv2.dilate(footprint.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+                n_s, lbl_s, _, _ = cv2.connectedComponentsWithStats(soft_shadow_px.astype(np.uint8), 8)
+                for sid in range(1, n_s):
+                    scomp = lbl_s == sid
+                    if (scomp & sh_seed).any():
+                        shadow_mask |= scomp
+                if shadow_mask.any():
+                    shadow_mask = cv2.dilate(shadow_mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+
+    local_erase = footprint_padded | shadow_mask
+    if static_guard is not None and master_plate is not None:
+        mp_win = master_plate[wy0:wy1, wx0:wx1].astype(np.float32)
+        clean_master = static_guard[wy0:wy1, wx0:wx1] & (np.abs(win_rgb - mp_win).max(axis=2) <= 3.5) & (~seed_core)
+        local_erase &= (~clean_master)
+
+    out = np.zeros((h, w), dtype=bool)
+    out[wy0:wy1, wx0:wx1] = local_erase
+    return out
+
+
+def _compute_scenic_text_halo_mask(
+    src_rgb: np.ndarray,
+    src_lab: np.ndarray,
+    tbox: Sequence[float],
+    h_line: float,
+    existing_stroke_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Erase exact glyph stroke CCs dilated by `max(6, round(0.18 * h_line))` px instead of rectangular slabs."""
+    h, w = src_rgb.shape[:2]
+    r_halo = max(6, min(28, int(round(0.18 * max(8.0, float(h_line))))))
+    pad_s = max(8, r_halo)
+    wx0 = max(0, int(math.floor(float(tbox[0]))) - pad_s)
+    wy0 = max(0, int(math.floor(float(tbox[1]))) - pad_s)
+    wx1 = min(w, int(math.ceil(float(tbox[0]) + float(tbox[2]))) + pad_s)
+    wy1 = min(h, int(math.ceil(float(tbox[1]) + float(tbox[3]))) + pad_s)
+    out = np.zeros((h, w), dtype=bool)
+    if wx1 <= wx0 + 2 or wy1 <= wy0 + 2:
+        return out
+
+    tx0 = max(wx0, int(math.floor(float(tbox[0]))) - 4)
+    ty0 = max(wy0, int(math.floor(float(tbox[1]))) - 4)
+    tx1 = min(wx1, int(math.ceil(float(tbox[0]) + float(tbox[2]))) + 4)
+    ty1 = min(wy1, int(math.ceil(float(tbox[1]) + float(tbox[3]))) + 4)
+
+    stroke_local = np.zeros((wy1 - wy0, wx1 - wx0), dtype=bool)
+    if existing_stroke_mask is not None and existing_stroke_mask[ty0:ty1, tx0:tx1].any():
+        stroke_local[ty0 - wy0:ty1 - wy0, tx0 - wx0:tx1 - wx0] = existing_stroke_mask[ty0:ty1, tx0:tx1]
+
+    # Supplement with local Lab/Otsu stroke detection against surrounding background field so faint
+    # calligraphy tips or explicit_text-only blocks are 100% captured without slabbing clean sky
+    excl_t = np.zeros((h, w), dtype=bool)
+    excl_t[ty0:ty1, tx0:tx1] = True
+    _, bg_lab = _fit_local_exterior_plane(src_rgb, src_lab, tbox, (wx0, wy0, wx1, wy1), excl_t)
+    sub_lab = src_lab[ty0:ty1, tx0:tx1]
+    sub_bg = bg_lab[ty0 - wy0:ty1 - wy0, tx0 - wx0:tx1 - wx0]
+    de_t = delta_e_cie2000(sub_lab, sub_bg)
+    if de_t.size > 0:
+        max_de = float(de_t.max())
+        if max_de >= 6.5:
+            scaled = np.clip(np.rint(de_t * (255.0 / max(1.0, max_de))), 0, 255).astype(np.uint8)
+            otsu_v, _ = cv2.threshold(scaled, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            thr_de = max(6.0, min(14.0, float(otsu_v) * max_de / 255.0 * 0.65))
+            stroke_local[ty0 - wy0:ty1 - wy0, tx0 - wx0:tx1 - wx0] |= (de_t >= thr_de)
+
+    if not stroke_local.any():
+        # Blank synthetic canvas fallback: nothing contrasts with background
+        return out
+
+    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_halo + 1, 2 * r_halo + 1))
+    dilated = cv2.dilate(stroke_local.astype(np.uint8), kern) > 0
+    out[wy0:wy1, wx0:wx1] = dilated
+    return out
+
+
+def _blend_donor_component(
+    out: np.ndarray,
+    donor: np.ndarray,
+    comp: np.ndarray,
+    ring: np.ndarray,
+    bbox: tuple[int, int, int, int],
+) -> np.ndarray:
+    """Blend `donor` into `out` over `comp` using ring exposure offset + seamless/feathered blending."""
+    h, w = out.shape[:2]
+    x0, y0, bw, bh = bbox
+    ring_diff = out[ring].astype(np.float32) - donor[ring].astype(np.float32)
+    med_off = np.clip(np.median(ring_diff, axis=0), -10.0, 10.0) if len(ring_diff) else np.zeros(3, dtype=np.float32)
+
+    px0, py0 = max(0, x0 - 8), max(0, y0 - 8)
+    px1, py1 = min(w, x0 + bw + 8), min(h, y0 + bh + 8)
+    donor_adj = np.clip(np.rint(donor[py0:py1, px0:px1].astype(np.float32) + med_off[None, None, :]), 0, 255).astype(np.uint8)
+    comp_sub = comp[py0:py1, px0:px1]
+
+    # Try OpenCV Poisson seamlessClone when ROI is strictly interior and non-degenerate
+    if (
+        bw >= 16 and bh >= 16
+        and px0 >= 2 and py0 >= 2 and px1 <= w - 2 and py1 <= h - 2
+        and not comp_sub[0, :].any() and not comp_sub[-1, :].any()
+        and not comp_sub[:, 0].any() and not comp_sub[:, -1].any()
+    ):
+        mask_u8 = cv2.dilate(comp_sub.astype(np.uint8), np.ones((3, 3), np.uint8)) * 255
+        if not mask_u8[0, :].any() and not mask_u8[-1, :].any() and not mask_u8[:, 0].any() and not mask_u8[:, -1].any():
+            try:
+                ys_m, xs_m = np.nonzero(mask_u8 > 0)
+                center = (int((xs_m.min() + xs_m.max()) // 2), int((ys_m.min() + ys_m.max()) // 2))
+                cloned = cv2.seamlessClone(donor_adj, out[py0:py1, px0:px1], mask_u8, center, cv2.NORMAL_CLONE)
+                # Guard against Poisson drift if boundary ring touched any residual gradient
+                drift = float(np.abs(cloned[comp_sub].astype(np.float32) - donor_adj[comp_sub].astype(np.float32)).mean())
+                if drift <= 9.0:
+                    res = out.copy()
+                    res[py0:py1, px0:px1][comp_sub] = cloned[comp_sub]
+                    return res
+            except cv2.error:
+                pass
+
+    # Feathered alpha blend across boundary seam
+    res = out.copy()
+    dil3 = cv2.dilate(comp_sub.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.float32)
+    alpha = cv2.GaussianBlur(dil3, (7, 7), 1.6)[..., None]
+    blended = np.clip(
+        np.rint(donor_adj.astype(np.float32) * alpha + res[py0:py1, px0:px1].astype(np.float32) * (1.0 - alpha)),
+        0,
+        255,
+    ).astype(np.uint8)
+    upd = dil3 > 0
+    res[py0:py1, px0:px1][upd] = blended[upd]
+    return res
+
+
+def _try_donor_fill(
+    work: np.ndarray,
+    mask: np.ndarray,
+    donor_images: list[np.ndarray],
+    *,
+    master_plate: np.ndarray | None = None,
+    master_valid_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Transfer clean master-plate or sibling donor patches where boundary rings match (`L1 <= 6.0`)
+    WITHOUT rejecting textured/dark-grid/scenic master templates on Laplacian or std."""
+    if (master_plate is None and not donor_images) or not mask.any():
+        return work, mask
+    h, w = work.shape[:2]
+    out = work.copy()
+    rem = mask.copy()
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(rem.astype(np.uint8), 8)
+    k15 = np.ones((15, 15), dtype=np.uint8)
+
+    valid_donors = [d for d in donor_images if isinstance(d, np.ndarray) and d.shape[:2] == (h, w)]
+
+    for idx in range(1, num_labels):
+        comp = labels == idx
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        if area < 24:
+            continue
+        x0, y0, bw, bh, _ = [int(v) for v in stats[idx]]
+        ring = (cv2.dilate(comp.astype(np.uint8), k15) > 0) & (~rem)
+        ry, rx = np.nonzero(ring)
+        if len(ry) < 20:
+            continue
+        ring_src = out[ry, rx].astype(np.float32)
+
+        # 1. Cross-slide temporal median MasterCleanPlate (already foreground-free; zero texture cap)
+        if master_plate is not None and master_plate.shape == (h, w, 3):
+            mp_cov_ok = True
+            if master_valid_mask is not None and master_valid_mask.shape == (h, w):
+                mp_cov_ok = float(master_valid_mask[comp].mean()) >= 0.90
+            if mp_cov_ok:
+                mp_ring = master_plate[ry, rx].astype(np.float32)
+                off = np.clip(np.median(ring_src - mp_ring, axis=0), -10.0, 10.0)
+                mp_mae = float(np.abs((mp_ring + off[None, :]) - ring_src).mean())
+                if mp_mae <= 6.0:
+                    out = _blend_donor_component(out, master_plate, comp, ring, (x0, y0, bw, bh))
+                    rem[comp] = False
+                    continue
+
+        # 2. Sibling slide donors (`boundary L1 <= 6.0`)
+        matching: list[tuple[float, np.ndarray]] = []
+        for donor in valid_donors:
+            d_ring = donor[ry, rx].astype(np.float32)
+            off = np.clip(np.median(ring_src - d_ring, axis=0), -10.0, 10.0)
+            mae = float(np.abs((d_ring + off[None, :]) - ring_src).mean())
+            if mae <= 6.0:
+                matching.append((mae, donor))
+        if not matching:
+            continue
+        matching.sort(key=lambda item: item[0])
+
+        # Multi-donor consensus: if >=2 siblings agree inside `comp`, interior texture/grid is true master chrome
+        chosen_donor: np.ndarray | None = None
+        if len(matching) >= 2:
+            comp_sub = comp[y0:y0 + bh, x0:x0 + bw]
+            d0 = matching[0][1][y0:y0 + bh, x0:x0 + bw].astype(np.float32)
+            for _, cand_d in matching[1:5]:
+                dc = cand_d[y0:y0 + bh, x0:x0 + bw].astype(np.float32)
+                off_dc = np.median(d0[comp_sub] - dc[comp_sub], axis=0)
+                agree_p90 = float(np.percentile(np.abs((dc[comp_sub] + off_dc[None, :]) - d0[comp_sub]).mean(axis=1), 90))
+                if agree_p90 <= 6.0:
+                    med_patch = np.clip(np.rint(0.5 * (d0 + dc + off_dc[None, None, :])), 0, 255).astype(np.uint8)
+                    full_d = matching[0][1].copy()
+                    full_d[y0:y0 + bh, x0:x0 + bw] = med_patch
+                    chosen_donor = full_d
+                    break
+
+        # Single-donor check: allow dark-grid / textured plates whose interior gradient matches the boundary ring,
+        # while rejecting isolated high-contrast sibling text/cards/lines/pins absent from the ring
+        if chosen_donor is None:
+            cand_d = matching[0][1]
+            rx0_p, ry0_p = max(0, x0 - 12), max(0, y0 - 12)
+            rx1_p, ry1_p = min(w, x0 + bw + 12), min(h, y0 + bh + 12)
+            gray_roi = cv2.cvtColor(cand_d[ry0_p:ry1_p, rx0_p:rx1_p], cv2.COLOR_RGB2GRAY)
+            gx_d = cv2.Sobel(gray_roi, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+            gy_d = cv2.Sobel(gray_roi, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+            gmag = np.hypot(gx_d, gy_d)
+            c_roi = comp[ry0_p:ry1_p, rx0_p:rx1_p]
+            r_roi = ring[ry0_p:ry1_p, rx0_p:rx1_p]
+            g_in_p95 = float(np.percentile(gmag[c_roi], 95)) if c_roi.any() else 0.0
+            g_in_p99 = float(np.percentile(gmag[c_roi], 99)) if c_roi.any() else 0.0
+            g_ring_p95 = float(np.percentile(gmag[r_roi], 95)) if r_roi.any() else 0.0
+            ring_med_rgb = np.median(cand_d[ry, rx].astype(np.float32), axis=0)
+            in_dists = np.linalg.norm(cand_d[comp].astype(np.float32) - ring_med_rgb, axis=1)
+            in_dev_p90 = float(np.percentile(in_dists, 90))
+            in_dev_p99 = float(np.percentile(in_dists, 99))
+            ring_dev_p90 = float(np.percentile(np.linalg.norm(cand_d[ry, rx].astype(np.float32) - ring_med_rgb, axis=1), 90))
+            outlier_m = np.zeros((ry1_p - ry0_p, rx1_p - rx0_p), dtype=np.uint8)
+            outlier_m[c_roi] = (np.linalg.norm(cand_d[ry0_p:ry1_p, rx0_p:rx1_p][c_roi].astype(np.float32) - ring_med_rgb, axis=1) > max(18.0, 2.5 * ring_dev_p90 + 8.0)).astype(np.uint8)
+            n_out, _, st_out, _ = cv2.connectedComponentsWithStats(outlier_m, 8)
+            max_out_cc = max((int(st_out[k_o, 4]) for k_o in range(1, n_out)), default=0)
+            if (
+                g_in_p95 <= max(8.5, 2.2 * g_ring_p95 + 4.5)
+                and g_in_p99 <= max(14.0, 2.5 * g_ring_p95 + 6.0)
+                and in_dev_p90 <= max(14.0, 2.2 * ring_dev_p90 + 6.0)
+                and in_dev_p99 <= max(24.0, 2.6 * ring_dev_p90 + 10.0)
+                and max_out_cc < 16
+            ):
+                chosen_donor = cand_d
+
+        if chosen_donor is not None:
+            out = _blend_donor_component(out, chosen_donor, comp, ring, (x0, y0, bw, bh))
+            rem[comp] = False
+
+    return out, rem
+
+
+def _try_layerd_base_fill(
+    work: np.ndarray,
+    mask: np.ndarray,
+    layer_dir: Path | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Use LayerD `z=0` bottom background layer where unmasked boundary pixels match faithfully."""
+    if layer_dir is None or not mask.any():
+        return work, mask
+    mf = Path(layer_dir) / 'manifest.json'
+    if not mf.is_file():
+        return work, mask
+    meta = json.loads(mf.read_text('utf-8'))
+    layers = sorted(meta.get('layers', []), key=lambda r: int(r.get('z', 0)))
+    if not layers:
+        return work, mask
+    base_file = Path(layer_dir) / layers[0]['file']
+    if not base_file.is_file():
+        return work, mask
+    with Image.open(base_file) as im:
+        base_rgba = np.asarray(im.convert('RGBA'))
+    if base_rgba.shape[:2] != work.shape[:2] or float((base_rgba[..., 3] >= 240).mean()) < 0.70:
+        return work, mask
+    base_rgb = base_rgba[..., :3]
+    out = work.copy()
+    rem = mask.copy()
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(rem.astype(np.uint8), 8)
+    k15 = np.ones((15, 15), dtype=np.uint8)
+    for idx in range(1, num_labels):
+        comp = labels == idx
+        ring = (cv2.dilate(comp.astype(np.uint8), k15) > 0) & (~rem)
+        if int(ring.sum()) < 20:
+            continue
+        x0, y0, bw, bh, _ = [int(v) for v in stats[idx]]
+        mae = float(np.abs(base_rgb[ring].astype(np.float32) - out[ring].astype(np.float32)).mean())
+        if mae <= 6.0 and bool((base_rgba[comp, 3] >= 240).all()):
+            out = _blend_donor_component(out, base_rgb, comp, ring, (x0, y0, bw, bh))
+            rem[comp] = False
+    return out, rem
+
+
+def _smooth_fill_components(
+    work_rgb: np.ndarray,
+    fill_mask: np.ndarray,
+    excl_ring_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Polynomial/smooth prefill ONLY when outer ring is genuinely flat (`grad_p95 <= 3.5` AND
+    opposite sides agree `<= 6.0` RGB). Never freezes `rem[inner]=False` across sky/linear gradients."""
+    if not fill_mask.any():
+        return work_rgb, fill_mask
+    h, w = work_rgb.shape[:2]
+    work = work_rgb.astype(np.float32).copy()
+    rem = fill_mask.copy()
+    k15 = np.ones((15, 15), dtype=np.uint8)
+
+    gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
+    gx_full = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+    gy_full = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    grad_full = np.hypot(gx_full, gy_full)
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fill_mask.astype(np.uint8), 8)
+    for idx in range(1, num_labels):
+        x0, y0, bw, bh, area = [int(v) for v in stats[idx]]
+        if area < 16:
+            continue
+        comp = labels == idx
+        pad_r = 24 if max(bw, bh) >= 120 else 12
+        rx0, ry0 = max(0, x0 - pad_r), max(0, y0 - pad_r)
+        rx1, ry1 = min(w, x0 + bw + pad_r), min(h, y0 + bh + pad_r)
+        sub_comp = comp[ry0:ry1, rx0:rx1]
+        sub_excl = excl_ring_mask[ry0:ry1, rx0:rx1]
+        ring = (~sub_excl) & (~sub_comp)
+        ry, rx = np.nonzero(ring)
+        if len(ry) < 24:
+            continue
+
+        # 1. Flatness gate: outer ring spatial gradient p95 <= 3.5
+        ring_grad_p95 = float(np.percentile(grad_full[ry0:ry1, rx0:rx1][ring], 95))
+        if ring_grad_p95 > 3.5:
+            continue
+
+        sub_px = work[ry0:ry1, rx0:rx1]
+        vals = sub_px[ry, rx]
+        med = np.median(vals, axis=0)
+        keep = np.linalg.norm(vals - med, axis=1) <= 18.0
+        if int(keep.sum()) < 24:
+            continue
+        ry_c, rx_c, vals_c = ry[keep], rx[keep], vals[keep]
+
+        # 2. Opposite-side agreement gate (<= 6.0 RGB across top/bottom and left/right)
+        rh, rw = ry1 - ry0, rx1 - rx0
+        cy_rel = (y0 + 0.5 * bh) - ry0
+        cx_rel = (x0 + 0.5 * bw) - rx0
+        top_pts = vals_c[ry_c < cy_rel]
+        bot_pts = vals_c[ry_c >= cy_rel]
+        left_pts = vals_c[rx_c < cx_rel]
+        right_pts = vals_c[rx_c >= cx_rel]
+
+        max_opp_diff = 0.0
+        if len(top_pts) >= 6 and len(bot_pts) >= 6:
+            max_opp_diff = max(max_opp_diff, float(np.abs(np.median(top_pts, axis=0) - np.median(bot_pts, axis=0)).max()))
+        if len(left_pts) >= 6 and len(right_pts) >= 6:
+            max_opp_diff = max(max_opp_diff, float(np.abs(np.median(left_pts, axis=0) - np.median(right_pts, axis=0)).max()))
+        if max_opp_diff > 6.0 or float(vals_c.std(axis=0).max()) > 5.0:
+            continue
+
+        ny = (ry_c.astype(np.float32) / max(1, rh)) - 0.5
+        nx = (rx_c.astype(np.float32) / max(1, rw)) - 0.5
+        A = np.column_stack([np.ones_like(nx), nx, ny])
+        coefs, *_ = np.linalg.lstsq(A, vals_c, rcond=None)
+        gy, gx = np.mgrid[0:rh, 0:rw]
+        gy_n = (gy.astype(np.float32) / max(1, rh)) - 0.5
+        gx_n = (gx.astype(np.float32) / max(1, rw)) - 0.5
+        pred = coefs[0] + gx_n[..., None] * coefs[1] + gy_n[..., None] * coefs[2]
+        sub_px[sub_comp] = np.clip(pred[sub_comp], 0.0, 255.0)
+
+        # Settle deep interiors ONLY on strictly uniform solid flats (never across sky/linear gradients)
+        if area >= 6000 and ring_grad_p95 <= 1.5 and max_opp_diff <= 2.5 and float(vals_c.std(axis=0).max()) <= 2.5:
+            inner = cv2.erode(comp.astype(np.uint8), k15) > 0
+            rem[inner] = False
+
+    return np.clip(np.rint(work), 0, 255).astype(np.uint8), rem
+
+
+def build_clean_background(
+    src_rgb: np.ndarray,
+    blueprint: NativeSlideBlueprint,
+    shape_styles: dict[str, dict],
+    ocr_lines: list[dict],
+    work_dir: str | Path,
+    *,
+    donor_paths: tuple[str | Path, ...] = (),
+    layer_dir: str | Path | None = None,
+    lama_client=None,
+    anchor_pack: CVAnchorPack | None = None,
+    masks: dict[str, np.ndarray] | None = None,
+    ink_masks: dict[str, np.ndarray] | None = None,
+    master_plate: np.ndarray | None = None,
+    source_bboxes: dict[str, list[float]] | None = None,
+    extra_erase_mask: np.ndarray | None = None,
+    confirmed_asset_ids: set[str] | None = None,
+    suppressed_shape_ids: set[str] | None = None,
+    out_filename: str = 'bg-clean.png',
+) -> dict:
+    """Build native background color or clean deterministic background PNG without UI/text."""
+    bg = blueprint.background
+    h, w = src_rgb.shape[:2]
+    out_root = Path(work_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    has_extra_erase = isinstance(extra_erase_mask, np.ndarray) and extra_erase_mask.shape == (h, w) and bool(extra_erase_mask.any())
+    if bg.mode != 'scenery_cleanplate' and not bg.scenery_keep_bboxes and not has_extra_erase:
+        return {
+            'mode': bg.mode,
+            'color': bg.primary_color.upper(),
+            'asset_id': None,
+            'asset_path': None,
+            'sha256': None,
+        }
+
+    src_lab = rgb_to_lab(src_rgb)
+    resolved_master = _resolve_master_plate(master_plate, masks, anchor_pack, (h, w))
+    master_valid = _lookup_mask('master_valid_mask', masks, ink_masks, (h, w))
+    static_master = _resolve_static_master_mask(masks, anchor_pack, (h, w))
+
+    # Map CV anchor & solver source bboxes for pre-shrunk footprint union
+    anchor_by_id = {a.id: a for a in (anchor_pack.anchors if anchor_pack is not None else [])}
+    clean_ocr_by_id = {ln.id: ln for ln in (anchor_pack.ocr_lines if anchor_pack is not None else [])}
+    raw_ocr_by_id = {str(ln.get('id', '')): ln for ln in (ocr_lines or []) if isinstance(ln, dict) and ln.get('id')}
+    src_boxes: dict[str, list[float]] = {k: list(v) for k, v in (source_bboxes or {}).items() if isinstance(v, (list, tuple)) and len(v) == 4}
+
+    def _get_source_union_box(obj_id: str, layout_box: Sequence[float], anchor_id: str | None = None, merge_ids: Sequence[str] = ()) -> list[float]:
+        ub = list(float(v) for v in layout_box[:4])
+        if obj_id in src_boxes:
+            ub = _union_box(ub, src_boxes[obj_id])
+        if anchor_id and anchor_id in anchor_by_id:
+            ub = _union_box(ub, anchor_by_id[anchor_id].source_bbox)
+        for mid in (merge_ids or ()):
+            if mid in anchor_by_id:
+                ub = _union_box(ub, anchor_by_id[mid].source_bbox)
+        return ub
+
+    # Build rough foreground seed union so local background estimators ignore sibling objects
+    all_seed_union = np.zeros((h, w), dtype=bool)
+    shape_u_boxes: dict[str, list[float]] = {}
+    asset_u_boxes: dict[str, list[float]] = {}
+    for s in blueprint.shapes:
+        ub = _get_source_union_box(s.id, s.bbox, getattr(s, 'anchor_id', None), getattr(s, 'merge_anchor_ids', ()))
+        shape_u_boxes[s.id] = ub
+        _mask_bbox(all_seed_union, ub, pad=8)
+    for a in blueprint.visual_assets:
+        ub = _get_source_union_box(a.id, a.bbox, getattr(a, 'anchor_id', None), getattr(a, 'merge_anchor_ids', ()))
+        if a.asset_kind == 'logo':
+            if anchor_pack is not None and anchor_pack.theme.master_logo_bbox and ub[1] <= 0.18 * h and ub[0] >= 0.55 * w:
+                ub = _union_box(ub, anchor_pack.theme.master_logo_bbox)
+            ub = _union_box(ub, expand_logo_bbox_cc(src_rgb, ub))
+        asset_u_boxes[a.id] = ub
+        _mask_bbox(all_seed_union, ub, pad=8)
+    for tb in blueprint.text_blocks:
+        if not getattr(tb, 'intrinsic', False):
+            _mask_bbox(all_seed_union, tb.bbox, pad=6)
+
+    # Fallback static scenery guard when no CVAnchorPack static_master_mask was provided
+    if static_master is None and bg.scenery_keep_bboxes:
+        fallback_keep = np.zeros((h, w), dtype=bool)
+        for kb in bg.scenery_keep_bboxes:
+            if isinstance(kb, (list, tuple)) and len(kb) == 4:
+                _mask_bbox(fallback_keep, kb, pad=0)
+        fallback_keep &= (~all_seed_union)
+        if fallback_keep.any():
+            static_master = fallback_keep
+
+    erase_mask = np.zeros((h, w), dtype=bool)
+
+    # 1. Erase ONLY confirmed extracted visual assets (NEVER erase unextracted icons/spheres/photos!)
+    for a in blueprint.visual_assets:
+        if confirmed_asset_ids is not None and a.id not in confirmed_asset_ids and f'svec-{a.id}' not in confirmed_asset_ids:
+            continue
+        ub = asset_u_boxes[a.id]
+        other_seeds = all_seed_union.copy()
+        _mask_bbox(other_seeds, ub, pad=0)
+        if a.asset_kind == 'logo':
+            erase_mask |= _expand_footprint_and_shadow(
+                src_rgb, src_lab, ub, all_seed_union,
+                grow_x=80, grow_y=24, shadow_sweep_px=16, base_pad=10,
+                static_guard=static_master, master_plate=resolved_master,
+            )
+        else:
+            erase_mask |= _expand_footprint_and_shadow(
+                src_rgb, src_lab, ub, all_seed_union,
+                grow_x=28, grow_y=24, shadow_sweep_px=24, base_pad=12,
+                static_guard=static_master, master_plate=resolved_master,
+            )
+
+    # 2. Erase emitted native/suppressed shapes (including semi_transparent cards/pills at y >= 0.84*h) with CC + 28px shadow sweep
+    erased_shape_boxes: list[list[float]] = []
+    sup_shapes = suppressed_shape_ids or set()
+    for s in blueprint.shapes:
+        # Note: suppressed childless badges (`solid_badge_fallback`) had their owning PNG in `confirmed_asset_ids` -> safe to erase!
+        ub = shape_u_boxes[s.id]
+        erased_shape_boxes.append(ub)
+        is_pill_or_badge = s.role in ('header_pill', 'banner', 'section_tag', 'circle_badge', 'arrow_tag', 'connector_arrow', 'subcard', 'dropdown_box')
+        gx = 76 if is_pill_or_badge else 36
+        gy = 52 if is_pill_or_badge else 32
+        b_pad = 16 if s.role in ('card', 'outer_group_frame', 'section_tag', 'connector_arrow') else 12
+        erase_mask |= _expand_footprint_and_shadow(
+            src_rgb, src_lab, ub, all_seed_union,
+            grow_x=gx, grow_y=gy, shadow_sweep_px=28, base_pad=b_pad,
+            static_guard=static_master, master_plate=resolved_master,
+        )
+        if s.geometry == 'ellipse' and s.bbox[2] >= 400.0:
+            aura = [ub[0] - 96.0, ub[1] - 22.0, ub[2] + 192.0, ub[3] + 62.0]
+            _mask_bbox(erase_mask, aura, pad=0)
+
+    # Erase horizontal header band across table header pills + adjacent card columns (wipes fade-left bar)
+    hpills = [s for s in blueprint.shapes if s.role == 'header_pill']
+    cards = [s for s in blueprint.shapes if s.role in ('card', 'subcard') and s.bbox[2] >= 120.0]
+    if len(hpills) >= 2 and cards:
+        hp_y = sorted(hpills, key=lambda p: p.bbox[1])
+        same_band = [p for p in hp_y if abs(p.bbox[1] - hp_y[0].bbox[1]) <= 14.0]
+        if len(same_band) >= 2:
+            tx0 = min([shape_u_boxes[c.id][0] for c in cards] + [shape_u_boxes[p.id][0] for p in same_band]) - 10.0
+            tx1 = max([shape_u_boxes[c.id][0] + shape_u_boxes[c.id][2] for c in cards] + [shape_u_boxes[p.id][0] + shape_u_boxes[p.id][2] for p in same_band]) + 10.0
+            ty0 = min(shape_u_boxes[p.id][1] for p in same_band) - 8.0
+            ty1 = max(shape_u_boxes[p.id][1] + shape_u_boxes[p.id][3] for p in same_band) + 8.0
+            _mask_bbox(erase_mask, [tx0, ty0, tx1 - tx0, ty1 - ty0], pad=0)
+
+    # 3. Stroke-Halo Erase for Scenic/Unparented Text (preserves >80% inter-stroke sky gradient!)
+    if anchor_pack is not None:
+        for sb_b in anchor_pack.stripped_bullet_boxes:
+            if len(sb_b) == 4:
+                _mask_bbox(erase_mask, sb_b, pad=6)
+
+    shape_ids_set = {s.id for s in blueprint.shapes}
+    for tb in blueprint.text_blocks:
+        if getattr(tb, 'intrinsic', False):
+            continue
+        t_ub = _get_source_union_box(tb.id, tb.bbox)
+        t_area = max(1.0, t_ub[2] * t_ub[3])
+        is_inside_erased_shape = (
+            (tb.parent_id is not None and tb.parent_id in shape_ids_set)
+            or any(_inter_area(t_ub, sb) >= 0.80 * t_area for sb in erased_shape_boxes)
+        )
+        if is_inside_erased_shape:
+            # Parent container's full interior is already erased; add tight margin for any overhanging stroke
+            _mask_bbox(erase_mask, t_ub, pad=6)
+            continue
+
+        # Unparented scenic/background text: erase exact glyph stroke CCs + max(6, round(0.18 * h_line)) halo
+        handled_by_ocr = False
+        for oid in (tb.ocr_ids or []):
+            s_oid = str(oid)
+            m_ink = _lookup_mask(f'ink:{s_oid}', masks, ink_masks, (h, w))
+            if m_ink is None:
+                m_ink = _lookup_mask(s_oid, masks, ink_masks, (h, w))
+            if s_oid in clean_ocr_by_id:
+                ln_box = clean_ocr_by_id[s_oid].clean_bbox
+                raw_box = clean_ocr_by_id[s_oid].raw_bbox
+                scan_box = _union_box(ln_box, raw_box)
+            elif s_oid in raw_ocr_by_id and raw_ocr_by_id[s_oid].get('bbox'):
+                scan_box = [float(v) for v in raw_ocr_by_id[s_oid]['bbox'][:4]]
+                ln_box = scan_box
+            else:
+                scan_box = t_ub
+                ln_box = t_ub
+            erase_mask |= _compute_scenic_text_halo_mask(src_rgb, src_lab, scan_box, float(ln_box[3]), m_ink)
+            handled_by_ocr = True
+
+        if not handled_by_ocr:
+            n_lines = max(1, str(tb.explicit_text or '').count('\n') + 1)
+            est_h_line = float(t_ub[3]) / float(n_lines)
+            erase_mask |= _compute_scenic_text_halo_mask(src_rgb, src_lab, t_ub, est_h_line, None)
+
+    if has_extra_erase:
+        erase_mask |= extra_erase_mask.astype(bool)
+
+    # 4. Hierarchical Infill:
+    # (1) master_plate / sibling donors -> (2) LayerD z=0 -> (3) flat-ring smooth prefill -> (4) Big-LaMa / Telea
+    work = src_rgb.copy()
+    donors: list[np.ndarray] = []
+    for dp in donor_paths:
+        p = Path(dp)
+        if not p.is_file():
+            continue
+        with Image.open(p) as im:
+            if im.size == (w, h):
+                donors.append(np.asarray(im.convert('RGB')))
+
+    work, rem_mask = _try_donor_fill(
+        work,
+        erase_mask,
+        donors,
+        master_plate=resolved_master,
+        master_valid_mask=master_valid,
+    )
+
+    if layer_dir is not None:
+        work, rem_mask = _try_layerd_base_fill(work, rem_mask, Path(layer_dir))
+
+    work, rem_mask = _smooth_fill_components(work, rem_mask, erase_mask)
+
+    if rem_mask.any():
+        if lama_client is not None:
+            dil = cv2.dilate(rem_mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            if static_master is not None:
+                dil &= (erase_mask | (~static_master))
+            inpainted = lama_client(work.copy(), dil)
+            work[dil] = inpainted[dil]
+        else:
+            work = cv2.inpaint(work, rem_mask.astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
+
+    rel_out = Path(out_filename)
+    bg_file = out_root / rel_out
+    bg_file.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(work).save(bg_file, optimize=True, compress_level=9)
+    return {
+        'mode': 'scenery_cleanplate',
+        'color': bg.primary_color.upper(),
+        'asset_id': 'bg-clean',
+        'asset_path': rel_out.as_posix(),
+        'sha256': digest(bg_file),
+    }

@@ -40,7 +40,7 @@ export function validateIR(ir) {
     expect(IR_NODE_TYPES.includes(node?.type), `${node?.id} 不支持的节点类型 ${node?.type}。`);
     const common='id type bbox z evidence_ids';
     const byType={text:'text font bold color align wrap line_spacing_pt runs paragraphs text_override_reason source_text_bbox insets vertical_anchor',
-      shape:'geometry fill fill_opacity line corner_radius_px fill_gradient shadow custom_paths',
+      shape:'geometry fill fill_opacity line corner_radius_px adj_px fill_gradient shadow custom_paths',
       image:'asset_id corner_radius_px clip_geometry crop',
       table:'rows font column_tracks header_row banded_rows row_heights merges cell_styles borders',
       chart:'chart_type title font categories series has_legend legend_position show_data_labels value_format bar_direction bar_grouping'};
@@ -60,7 +60,7 @@ export function validateIR(ir) {
         expect(array(node.paragraphs) && node.paragraphs.length>0 && node.paragraphs.length<=100,`${node.id} paragraphs 必须为 1—100 段。`);
         expect(node.runs===undefined,`${node.id} paragraphs 与 runs 不能同时使用。`);
         for(const paragraph of node.paragraphs) {
-          fields(paragraph,'text font bold color align line_spacing_pt space_before_pt space_after_pt left_indent_px runs','paragraph');
+          fields(paragraph,'text font bold color align line_spacing_pt space_before_pt space_after_pt left_indent_px bullet runs','paragraph');
           expect(typeof paragraph.text==='string' && paragraph.text.length>0 && !paragraph.text.includes('\n'),`${node.id} paragraph.text 必须为单行文字。`);
           fields(paragraph.font,'latin ea size_pt','paragraph.font');
           expect(['latin','ea'].every(k=>typeof paragraph.font[k]==='string' && paragraph.font[k].trim()) && Number.isFinite(paragraph.font.size_pt) && paragraph.font.size_pt>0 && paragraph.font.size_pt<=400,`${node.id} paragraph.font 无效。`);
@@ -68,6 +68,12 @@ export function validateIR(ir) {
           expect(paragraph.align===undefined || ['left','center','right'].includes(paragraph.align),`${node.id} paragraph.align 无效。`);
           for(const key of ['space_before_pt','space_after_pt','left_indent_px']) if(paragraph[key]!==undefined) expect(Number.isFinite(paragraph[key]) && paragraph[key]>=0 && paragraph[key]<=40000,`${node.id} paragraph.${key} 无效。`);
           if(paragraph.line_spacing_pt!==undefined) expect(Number.isFinite(paragraph.line_spacing_pt) && paragraph.line_spacing_pt>0 && paragraph.line_spacing_pt<=40000,`${node.id} paragraph.line_spacing_pt 无效。`);
+          if(paragraph.bullet!==undefined) {
+            fields(paragraph.bullet,'char color size_pct','paragraph.bullet');
+            expect(typeof paragraph.bullet.char==='string' && paragraph.bullet.char.trim().length>=1 && paragraph.bullet.char.length<=4,`${node.id} paragraph.bullet.char 无效。`);
+            if(paragraph.bullet.color!==undefined) expect(color(paragraph.bullet.color),`${node.id} paragraph.bullet.color 无效。`);
+            if(paragraph.bullet.size_pct!==undefined) expect(Number.isFinite(paragraph.bullet.size_pct) && paragraph.bullet.size_pct>=25 && paragraph.bullet.size_pct<=400,`${node.id} paragraph.bullet.size_pct 无效。`);
+          }
           if(paragraph.runs!==undefined) {
             expect(array(paragraph.runs) && paragraph.runs.length>0 && paragraph.runs.map(r=>r.text).join('')===paragraph.text,`${node.id} paragraph.runs 与文字不符。`);
             for(const run of paragraph.runs) {
@@ -175,6 +181,7 @@ export function validateIR(ir) {
         if (node.line.tail_end!==undefined) expect(['none','triangle','stealth','oval'].includes(node.line.tail_end), `${node.id} line.tail_end 无效。`);
       }
       if (node.corner_radius_px!==undefined) expect(Number.isFinite(node.corner_radius_px) && node.corner_radius_px>=0 && node.corner_radius_px<=Math.min(node.bbox[2],node.bbox[3])/2, `${node.id} 圆角半径无效。`);
+      if (node.adj_px!==undefined) expect(Number.isFinite(node.adj_px) && node.adj_px>=0 && node.adj_px<=Math.max(node.bbox[2],node.bbox[3]), `${node.id} adj_px 无效。`);
       if (node.fill_gradient) {
         const g=node.fill_gradient;
         expect(Number.isFinite(g.angle_deg) && array(g.stops) && g.stops.length>=2 && g.stops.length<=8, `${node.id} 渐变无效。`);
@@ -320,14 +327,22 @@ export function validateIR(ir) {
   expect(!unresolved.length || ir.review_status==='needs_review', '有未处理证据时必须 needs_review。');
   expect(owners.size===evidence.size, '存在未分配输出的源内容。');
   const ordered=[...ir.nodes].sort((a,b)=>a.z-b.z), grouped=new Set();
+  const nodeIndex=new Map(ordered.map((n,i)=>[n.id,i]));
+  const groupLeaves=new Map();
   for (const group of ir.groups) {
     expect(array(group.member_ids) && group.member_ids.length>=2, `${group.id} 至少需要两个成员。`);
-    const indexes=group.member_ids.map(id=>ordered.findIndex(n=>n.id===id));
-    expect(indexes.every(i=>i>=0), `${group.id} 成员不存在。`);
     expect(new Set(group.member_ids).size===group.member_ids.length, `${group.id} 成员重复。`);
-    const sorted=[...indexes].sort((a,b)=>a-b);
+    const leaves=[];
+    for (const id of group.member_ids) {
+      expect(nodeIndex.has(id) || groupLeaves.has(id), `${group.id} 成员不存在。`);
+      expect(!grouped.has(id), `${id} 属于多个分组。`);
+      grouped.add(id);
+      if (nodeIndex.has(id)) leaves.push(nodeIndex.get(id));
+      else leaves.push(...groupLeaves.get(id));
+    }
+    const sorted=[...leaves].sort((a,b)=>a-b);
     expect(sorted.at(-1)-sorted[0]+1===sorted.length, `${group.id} 成员在 z 顺序中不连续，不能保持原遮挡顺序。`);
-    for (const id of group.member_ids) { expect(!grouped.has(id), `${id} 属于多个分组。`); grouped.add(id); }
+    groupLeaves.set(group.id, leaves);
   }
   return {ordered, assets, owners, warnings: [
     ...ir.review_notes,

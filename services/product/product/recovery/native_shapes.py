@@ -229,7 +229,7 @@ def estimate_canvas_field(
 def _split_two_tone_ribbon(plate: np.ndarray, box: list[int]) -> list[tuple[str, list[int]]]:
     """Keep clean two-tone pentagon/chevron ribbons intact for atomic pair fitting; split flat two-part bars."""
     x, y, w, h = box
-    if w < 110 or h < 22 or h > 96 or w < 1.8 * h:
+    if w < 110 or h < 22 or h > 180 or w < 1.8 * h:
         return [('box', box)]
     crop = plate[y:y + h, x:x + w].astype(np.float32)
     iy0, iy1 = max(2, h // 6), min(h - 2, h - h // 6)
@@ -258,9 +258,15 @@ def _split_two_tone_ribbon(plate: np.ndarray, box: list[int]) -> list[tuple[str,
     # Verify each half is internally uniform (do not split textured/erased boxes)
     l_half = band[:, max(4, split_local // 4):max(5, split_local - 3), :]
     r_half = band[:, min(w - 5, split_local + 3):max(split_local + 6, w - max(18, h // 2)), :]
-    if l_half.size and float(np.percentile(np.abs(l_half - left_med).max(axis=2), 85)) > 12.0:
+    l_uniform = not l_half.size or float(np.percentile(np.abs(l_half - left_med).max(axis=2), 85)) <= 12.0
+    r_uniform = not r_half.size or float(np.percentile(np.abs(r_half - right_med).max(axis=2), 85)) <= 12.0
+    if not l_uniform:
         return [('box', box)]
-    if r_half.size and float(np.percentile(np.abs(r_half - right_med).max(axis=2), 85)) > 12.0:
+    if not r_uniform:
+        # Wide multi-cell row (e.g. P04 matrix row) with a uniform high-contrast left row-head cap:
+        # emit the uniform left cap independently so it upgrades cleanly to a native shape.
+        if w >= 480 and 50 <= split_local <= 260 and float(np.abs(left_med - right_med).max()) >= 28.0:
+            return [('box', [x, y, split_local, h]), ('box', [x + split_local, y, w - split_local, h])]
         return [('box', box)]
     # Keep pentagon/chevron ribbons intact so `try_fit_two_tone_ribbon_pair` emits both layers atomically
     par_ref = np.median(crop[:, -2:, :].reshape(-1, 3), axis=0)
@@ -322,7 +328,7 @@ def try_fit_two_tone_ribbon_pair(
 ) -> list[dict] | None:
     """Fit a two-tone right-pointing ribbon into disjoint side-by-side shapes `(left_cap, right_body)`."""
     x, y, w, h = box
-    if w < 110 or h < 22 or h > 96 or w < 1.8 * h:
+    if w < 110 or h < 22 or h > 180 or w < 1.8 * h:
         return None
     crop = work_plate[y:y + h, x:x + w].astype(np.float64)
     parent_f = parent_patch.astype(np.float64) if parent_patch.ndim == 3 else np.broadcast_to(
@@ -331,9 +337,10 @@ def try_fit_two_tone_ribbon_pair(
     preset = _detect_preset_geometry(crop, parent_f, direct_children_mask_local)
     if preset is None:
         return None
-    geometry, _, ext_mask, _, shoulder_x = preset
-    if geometry not in ('custom', 'pentagon', 'chevron') or shoulder_x is None:
+    geometry, _, ext_mask, _, tip_w = preset
+    if geometry not in ('custom', 'homePlate', 'pentagon', 'chevron') or tip_w is None:
         return None
+    shoulder_x = float(w) - float(tip_w)
     iy0, iy1 = max(2, h // 6), min(h - 2, h - h // 6)
     if iy1 - iy0 < 8:
         return None
@@ -435,7 +442,7 @@ def try_fit_two_tone_ribbon_pair(
             )
     cap_geom = 'custom' if (r_tl >= 3.0 or r_bl >= 3.0) else 'rect'
     cap_paths = _build_left_cap_custom_path(float(split_local), float(h), r_tl, r_bl) if cap_geom == 'custom' else None
-    body_paths = _build_homeplate_custom_path(float(w - split_local), float(h), float(shoulder_x) - float(split_local), 0.0, 0.0)
+    body_tip_w = max(4.0, float(w) - float(shoulder_x))
 
     erase_mask = ((~ext_mask) | direct_children_mask_local) & (~sky_ext)
     return [
@@ -449,13 +456,14 @@ def try_fit_two_tone_ribbon_pair(
             'line_color': hex_rgb(l_rgb),
             'line_width_pt': 0.0,
             'corner_radius_px': None,
+            'adj_px': None,
             'bbox_offset_local': [0.0, 0.0, float(split_local), float(h)],
             'erase_mask_local': erase_mask[:, :split_local],
             'full_erase_mask_local': erase_mask,
         },
         {
-            'geometry': 'custom',
-            'custom_paths': body_paths,
+            'geometry': 'homePlate',
+            'custom_paths': None,
             'fill': hex_rgb(r_rgb),
             'fill_rgb': r_rgb,
             'fill_gradient': r_grad,
@@ -463,6 +471,7 @@ def try_fit_two_tone_ribbon_pair(
             'line_color': hex_rgb(r_rgb),
             'line_width_pt': 0.0,
             'corner_radius_px': None,
+            'adj_px': body_tip_w,
             'bbox_offset_local': [float(split_local), 0.0, float(w - split_local), float(h)],
             'erase_mask_local': erase_mask[:, split_local:],
         },
@@ -542,31 +551,71 @@ def discover_bordered_cards(
     h_long = cv2.morphologyEx(h_edge, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (52, 1)))
     v_long = cv2.morphologyEx(v_edge, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 38)))
 
+    def _extract_chambers(wall_mask: np.ndarray, seen: list[list[int]], *, light_only: bool = False) -> list[tuple[str, list[int]]]:
+        inv = (wall_mask == 0).astype('uint8')
+        n_c, _, stats_c, _ = cv2.connectedComponentsWithStats(inv, 4)
+        out: list[tuple[str, list[int]]] = []
+        page_area = float(w * h)
+        for cid in range(1, n_c):
+            bx, by, bw, bh, area = [int(v) for v in stats_c[cid]]
+            if bx <= 2 or by <= 2 or bx + bw >= w - 2 or by + bh >= h - 2:
+                continue
+            if light_only:
+                if bw < 130 or bh < 60:
+                    continue
+                if float(np.median(gray[by:by + bh, bx:bx + bw])) < 205.0:
+                    continue
+            elif bw < 110 or bh < 26:
+                continue
+            rect_area = float(bw * bh)
+            if rect_area > 0.68 * page_area or area < 0.72 * rect_area:
+                continue
+            rx = max(0, bx - 2)
+            ry = max(0, by - 2)
+            rw = min(w - rx, bw + 4)
+            rh = min(h - ry, bh + 4)
+            if any(abs(rx - sx) <= 5 and abs(ry - sy) <= 5 and abs(rw - sw) <= 10 and abs(rh - sh) <= 10 for sx, sy, sw, sh in seen):
+                continue
+            seen.append([rx, ry, rw, rh])
+            out.append(('box', [rx, ry, rw, rh]))
+        return out
+
+    seen_boxes: list[list[int]] = []
     # Bridge rounded corners (up to 18px radius) so closed card perimeters form sealed loops!
     wall = cv2.dilate(h_long | v_long, np.ones((3, 3), np.uint8))
     wall = cv2.morphologyEx(wall, cv2.MORPH_CLOSE, np.ones((21, 21), np.uint8))
+    raw_chambers = _extract_chambers(wall, seen_boxes)
+    results = [item for item in raw_chambers if item[1][3] >= 44]
 
-    # Flood-fill from outer border; enclosed interior chambers are candidate card interiors
-    inv = (wall == 0).astype('uint8')
-    n_c, _, stats_c, _ = cv2.connectedComponentsWithStats(inv, 4)
-    results: list[tuple[str, list[int]]] = []
-    page_area = float(w * h)
-    for cid in range(1, n_c):
-        bx, by, bw, bh, area = [int(v) for v in stats_c[cid]]
-        if bx <= 2 or by <= 2 or bx + bw >= w - 2 or by + bh >= h - 2:
-            continue
-        if bw < 110 or bh < 44:
-            continue
-        rect_area = float(bw * bh)
-        if rect_area > 0.68 * page_area or area < 0.72 * rect_area:
-            continue
-        # Expand minimally (2px) to include outer border stroke without overlapping flush ribbons
-        rx = max(0, bx - 2)
-        ry = max(0, by - 2)
-        rw = min(w - rx, bw + 4)
-        rh = min(h - ry, bh + 4)
-        results.append(('box', [rx, ry, rw, rh]))
-    return results
+    # Faint-border / soft-shadow pass via 1D-smoothed directional gradient projection
+    gx_proj = (cv2.boxFilter(gx, -1, (1, 25)) > 0.55) & (~scenery_guard)
+    gy_proj = (cv2.boxFilter(gy, -1, (25, 1)) > 0.55) & (~scenery_guard)
+    h_faint = cv2.morphologyEx(gy_proj.astype('uint8'), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (68, 1)))
+    v_faint = cv2.morphologyEx(gx_proj.astype('uint8'), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 52)))
+    wall_faint = cv2.dilate(h_faint | v_faint, np.ones((3, 3), np.uint8))
+    wall_faint = cv2.morphologyEx(wall_faint, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
+    faint_chambers = _extract_chambers(wall_faint, seen_boxes, light_only=True)
+    raw_chambers.extend(faint_chambers)
+    results.extend(faint_chambers)
+
+    # Merge vertically stacked sub-chambers of two-zone cards (e.g. top header strip + lower card body)
+    all_chambers = [b for _, b in raw_chambers]
+    for i_b, b1 in enumerate(all_chambers):
+        for j_b in range(i_b + 1, len(all_chambers)):
+            b2 = all_chambers[j_b]
+            top_b, bot_b = (b1, b2) if b1[1] <= b2[1] else (b2, b1)
+            if abs(top_b[0] - bot_b[0]) <= 8 and abs(top_b[2] - bot_b[2]) <= 12:
+                gap_y = bot_b[1] - (top_b[1] + top_b[3])
+                if -4 <= gap_y <= 14:
+                    ux0 = min(top_b[0], bot_b[0])
+                    uy0 = min(top_b[1], bot_b[1])
+                    ux1 = max(top_b[0] + top_b[2], bot_b[0] + bot_b[2])
+                    uy1 = max(top_b[1] + top_b[3], bot_b[1] + bot_b[3])
+                    uw, uh = ux1 - ux0, uy1 - uy0
+                    if uh <= 0.68 * h and not any(abs(ux0 - sx) <= 6 and abs(uy0 - sy) <= 6 and abs(uw - sw) <= 10 and abs(uh - sh) <= 10 for sx, sy, sw, sh in seen_boxes):
+                        seen_boxes.append([ux0, uy0, uw, uh])
+                        results.append(('box', [ux0, uy0, uw, uh]))
+    return [item for item in results if item[1][3] >= 44]
 
 
 def _segment_max_err(px: np.ndarray, c0: np.ndarray, c1: np.ndarray) -> np.ndarray:
@@ -653,8 +702,17 @@ def _detect_preset_geometry(
             tr_bg = int((~fg_closed[:h // 2, w - tip_w:]).sum())
             br_bg = int((~fg_closed[h - h // 2:, w - tip_w:]).sum())
             mid_fg = bool(fg_closed[h // 2, max(0, w - 5):w].any())
+            q1_cols = np.flatnonzero(fg_closed[h // 4, :])
+            mid_cols = np.flatnonzero(fg_closed[h // 2, :])
+            q3_cols = np.flatnonzero(fg_closed[(3 * h) // 4, :])
+            has_diag_taper = (
+                len(q1_cols) > 0 and len(mid_cols) > 0 and len(q3_cols) > 0
+                and (int(mid_cols[-1]) - int(q1_cols[-1])) >= max(6, int(0.18 * tip_w))
+                and (int(mid_cols[-1]) - int(q3_cols[-1])) >= max(6, int(0.18 * tip_w))
+            )
             tri_area = 0.5 * (h / 2.0) * tip_w
             if (mid_fg
+                    and has_diag_taper
                     and tr_bg >= max(14, int(0.08 * tri_area))
                     and br_bg >= max(14, int(0.08 * tri_area))
                     and abs(tr_bg - br_bg) <= max(24, int(0.58 * max(tr_bg, br_bg)))):
@@ -685,7 +743,8 @@ def _detect_preset_geometry(
                             chev_in = pent_in & (xx >= min_x - 0.5)
                             iou_c = int((chev_in & fg_closed).sum()) / float(max(1, int((chev_in | fg_closed).sum())))
                             if iou_c >= 0.84:
-                                return 'chevron', None, ~chev_in, None, float(shoulder_x)
+                                tip_w_c = max(4.0, float(w) - float(shoulder_x))
+                                return 'chevron', None, ~chev_in, None, tip_w_c
                         cs_l = min(14, max(4, h // 4), max(4, shoulder_x // 3))
                         left_sample_mask = (~direct_children_mask_local)[2:max(3, h - 2), 4:max(5, min(w // 2, 40))]
                         left_sample_px = crop[2:max(3, h - 2), 4:max(5, min(w // 2, 40))][left_sample_mask]
@@ -705,12 +764,72 @@ def _detect_preset_geometry(
                         pent_in &= ~sky_ext_p
                         iou_p = int((pent_in & fg_eff).sum()) / float(max(1, int((pent_in | fg_eff).sum())))
                         if iou_p >= 0.85:
-                            custom_paths = _build_homeplate_custom_path(
-                                float(w), float(h), float(shoulder_x), r_tl, r_bl
-                            )
-                            return 'custom', None, ~pent_in, custom_paths, float(shoulder_x)
+                            tip_w_p = max(4.0, float(w) - float(shoulder_x))
+                            return 'homePlate', None, ~pent_in, None, tip_w_p
 
     return None
+
+
+def _fit_multistop_1d_gradient(
+    crop: np.ndarray,
+    fit_mask: np.ndarray,
+    tol_p95: float,
+) -> tuple[np.ndarray, float, Gradient] | None:
+    """Fallback 4-stop 1D horizontal or vertical linear gradient for multi-stop banners."""
+    h, w = crop.shape[:2]
+    if int(fit_mask.sum()) < 36:
+        return None
+    rgb = crop.astype(np.float64)
+    offsets = [0, 33333, 66667, 100000]
+    fracs = np.array([o / 100000.0 for o in offsets], dtype=np.float64)
+    best: tuple[float, np.ndarray, Gradient] | None = None
+
+    for axis_len, angle_deg, is_horiz in ((w, 0.0, True), (h, 90.0, False)):
+        if axis_len < 16:
+            continue
+        prof = np.zeros((axis_len, 3), dtype=np.float64)
+        valid = np.zeros(axis_len, dtype=bool)
+        for idx in range(axis_len):
+            col_m = fit_mask[:, idx] if is_horiz else fit_mask[idx, :]
+            if col_m.any():
+                vals = rgb[col_m, idx] if is_horiz else rgb[idx, col_m]
+                prof[idx] = np.median(vals, axis=0)
+                valid[idx] = True
+        if int(valid.sum()) < max(8, axis_len // 3):
+            continue
+        vx = np.flatnonzero(valid).astype(np.float64)
+        ax_all = np.arange(axis_len, dtype=np.float64)
+        for ch in range(3):
+            prof[:, ch] = np.interp(ax_all, vx, prof[valid, ch])
+        win = max(1, axis_len // 16)
+        stop_cols = []
+        for f in fracs:
+            c_idx = int(round(f * (axis_len - 1)))
+            lo = max(0, c_idx - win // 2)
+            hi = min(axis_len, c_idx + win // 2 + 1)
+            stop_cols.append(np.median(prof[lo:hi], axis=0))
+        stop_arr = np.stack(stop_cols, axis=0)
+        if float(np.linalg.norm(stop_arr[-1] - stop_arr[0])) < 10.0 and float(np.linalg.norm(stop_arr.max(0) - stop_arr.min(0))) < 10.0:
+            continue
+        t_coord = ax_all / max(1.0, float(axis_len - 1))
+        line_pred = np.zeros((axis_len, 3), dtype=np.float64)
+        for ch in range(3):
+            line_pred[:, ch] = np.interp(t_coord, fracs, stop_arr[:, ch])
+        pred = np.broadcast_to(
+            line_pred[None, :, :] if is_horiz else line_pred[:, None, :],
+            (h, w, 3),
+        ).copy()
+        p95 = float(np.percentile(np.abs(pred - rgb).max(2)[fit_mask], 95))
+        if p95 <= tol_p95 and (best is None or p95 < best[0]):
+            grad = Gradient(
+                angle_deg=angle_deg,
+                stops=[GradientStop(offset=off, color=hex_rgb(col)) for off, col in zip(offsets, stop_arr)],
+            )
+            best = (p95, pred, grad)
+
+    if best is None:
+        return None
+    return best[1], best[0], best[2]
 
 
 def _fit_linear_gradient(
@@ -732,7 +851,7 @@ def _fit_linear_gradient(
     coeff = None
     for _ in range(5):
         if int(keep.sum()) < 30:
-            return None
+            return _fit_multistop_1d_gradient(crop, fit_mask, tol_p95)
         coeff = np.linalg.lstsq(design[keep], rgb[keep], rcond=None)[0]
         err = np.abs(design @ coeff - rgb).max(2)
         med = float(np.median(err[keep]))
@@ -742,12 +861,16 @@ def _fit_linear_gradient(
             break
         keep = nxt
     if coeff is None:
-        return None
+        return _fit_multistop_1d_gradient(crop, fit_mask, tol_p95)
     pred = np.clip(design @ coeff, 0.0, 255.0)
     full_err = np.abs(pred - rgb).max(2)
     p95 = float(np.percentile(full_err[fit_mask], 95))
     if p95 > tol_p95:
-        return None
+        return _fit_multistop_1d_gradient(crop, fit_mask, tol_p95)
+    if p95 > 9.0:
+        ms_res = _fit_multistop_1d_gradient(crop, fit_mask, tol_p95)
+        if ms_res is not None and ms_res[1] <= p95 - 1.0:
+            return ms_res
 
     gx = coeff[1]  # RGB delta across full width (nx: 0 -> 1)
     gy = coeff[2]  # RGB delta across full height (ny: 0 -> 1)
@@ -822,6 +945,45 @@ def try_fit_native_shape_v2(
     )
     parent_med = np.median(parent_f.reshape(-1, 3), axis=0)
 
+    if cand_kind == 'bullet' and 5 <= w <= 16 and 5 <= h <= 16 and not direct_children_mask_local.any():
+        fg = np.abs(crop - parent_f).max(2) > 18.0
+        ys_f, xs_f = np.nonzero(fg)
+        if len(xs_f) >= 12:
+            fy0, fy1 = int(ys_f.min()), int(ys_f.max()) + 1
+            fx0, fx1 = int(xs_f.min()), int(xs_f.max()) + 1
+            fth, ftw = fy1 - fy0, fx1 - fx0
+            if ftw >= 5 and fth >= 5 and 0.65 <= (ftw / float(fth)) <= 1.55:
+                fg_t = fg[fy0:fy1, fx0:fx1]
+                corners_bg = sum(not bool(fg_t[r_c, c_c]) for r_c in (0, -1) for c_c in (0, -1))
+                if corners_bg >= 3:
+                    yy, xx = np.mgrid[:fth, :ftw]
+                    cy, cx = (fth - 1) / 2.0, (ftw - 1) / 2.0
+                    ry, rx = max(1.5, fth / 2.0), max(1.5, ftw / 2.0)
+                    ell_t = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 <= 1.0
+                    union = int((fg_t | ell_t).sum())
+                    inter = int((fg_t & ell_t).sum())
+                    if union > 0 and (inter / float(union)) >= 0.72:
+                        ell_full = np.zeros((h, w), dtype=bool)
+                        ell_full[fy0:fy1, fx0:fx1] = ell_t
+                        core_px = crop[fg & ell_full]
+                        med_rgb = np.rint(np.median(core_px, axis=0)).astype(int)
+                        contrast = float(np.linalg.norm(med_rgb.astype(np.float64) - parent_med))
+                        p90 = float(np.percentile(np.abs(core_px - med_rgb.astype(np.float64)).max(1), 90))
+                        if contrast >= 30.0 and p90 <= 18.0:
+                            pred_fill = np.broadcast_to(med_rgb.astype(np.float64), (h, w, 3)).copy()
+                            return {
+                                'geometry': 'ellipse',
+                                'fill': hex_rgb(med_rgb),
+                                'fill_rgb': med_rgb,
+                                'fill_gradient': None,
+                                'pred_fill': pred_fill,
+                                'line_color': hex_rgb(med_rgb),
+                                'line_width_pt': 0.0,
+                                'corner_radius_px': None,
+                                'erase_mask_local': (fg | ell_full) & (np.abs(crop - parent_f).max(2) > 6.0),
+                            }
+        return None
+
     # Thin horizontal/vertical straight arrow connector (`straightConnector1` with `head_end`/`tail_end='triangle'`)
     def _try_fit_arrow_connector() -> dict | None:
         if cand_kind not in ('box', 'line') or direct_children_mask_local.any():
@@ -891,17 +1053,18 @@ def try_fit_native_shape_v2(
         return arrow_fit
 
     # Thin divider rules & short vertical/horizontal title accent bars (`line` / thin `rect` bar)
-    is_short_accent = (3 <= min(w, h) <= 14 and 14 <= max(w, h) <= 48 and max(w, h) >= 1.9 * min(w, h))
-    is_thin_divider = (min(w, h) <= 6 and max(w, h) >= 32)
+    is_short_accent = (2 <= min(w, h) <= 14 and 14 <= max(w, h) <= 48 and max(w, h) >= 1.9 * min(w, h))
+    is_thin_divider = (min(w, h) <= 14 and max(w, h) >= 28 and max(w, h) >= 4.0 * max(1, min(w, h)))
     if cand_kind == 'line' or is_short_accent or is_thin_divider:
-        if not is_short_accent and (min(w, h) < 2 or max(w, h) < 32):
+        if not is_short_accent and (min(w, h) < 2 or max(w, h) < 28):
             return None
         unclaimed = ~direct_children_mask_local
         if int(unclaimed.sum()) < 16:
             return None
         fg_thresh = 18.0 if is_short_accent else (10.0 if is_thin_divider else 6.0)
         fg = np.abs(crop - parent_f).max(2) > fg_thresh
-        if float(fg.mean()) < (0.40 if is_short_accent else (0.30 if is_thin_divider else 0.45)):
+        min_cov = 0.40 if is_short_accent else (0.14 if is_thin_divider else 0.45)
+        if float(fg.mean()) < min_cov:
             return None
         if is_short_accent or is_thin_divider:
             # High-contrast compact accent bar or thin divider rule (e.g. header vertical divider)
@@ -911,20 +1074,28 @@ def try_fit_native_shape_v2(
             if len(core_px) < 8:
                 return None
             med_rgb = np.rint(np.median(core_px, axis=0)).astype(int)
-            min_contrast = 24.0 if is_short_accent else 18.0
+            min_contrast = 24.0 if is_short_accent else 14.0
             if float(np.abs(med_rgb.astype(np.float64) - parent_med).max()) < min_contrast:
                 return None
-            if float(np.percentile(np.abs(core_px - med_rgb.astype(np.float64)).max(1), 90)) > 22.0:
+            if float(np.percentile(np.abs(core_px - med_rgb.astype(np.float64)).max(1), 90)) > 25.0:
                 return None
             pred_fill = np.broadcast_to(med_rgb.astype(np.float64), (h, w, 3)).copy()
             grad_obj = None
+            boff_div = None
+            if is_thin_divider:
+                yy_d, xx_d = np.nonzero(fg)
+                dx0, dy0 = int(xx_d.min()), int(yy_d.min())
+                dw0, dh0 = int(xx_d.max() - dx0 + 1), int(yy_d.max() - dy0 + 1)
+                if dw0 >= 2 and dh0 >= 2 and (dw0 < w or dh0 < h):
+                    boff_div = [float(dx0), float(dy0), float(dw0), float(dh0)]
         else:
             grad_res = _fit_linear_gradient(crop, fg & unclaimed, grad_tol)
             if grad_res is None:
                 return None
             pred_fill, _, grad_obj = grad_res
             med_rgb = np.rint(np.median(pred_fill[fg], axis=0)).astype(int)
-        return {
+            boff_div = None
+        res_div = {
             'geometry': 'rect',
             'fill': hex_rgb(med_rgb),
             'fill_rgb': med_rgb,
@@ -935,6 +1106,9 @@ def try_fit_native_shape_v2(
             'corner_radius_px': None,
             'erase_mask_local': fg | direct_children_mask_local,
         }
+        if boff_div is not None:
+            res_div['bbox_offset_local'] = boff_div
+        return res_div
 
     if w < 24 or h < 18:
         return None
@@ -942,10 +1116,11 @@ def try_fit_native_shape_v2(
     # 1. Check preset geometry (`ellipse`, `chevron`, or right-pointing `homePlate`/`custom`) vs `rect`/`roundRect`
     preset = _detect_preset_geometry(crop, parent_f, direct_children_mask_local)
     if preset is not None:
-        geometry, corner_r, ext_corner_mask, custom_paths, _ = preset
+        geometry, corner_r, ext_corner_mask, custom_paths, adj_px = preset
         corner_bg_counts = [0, 0, 0, 0]
     else:
         custom_paths = None
+        adj_px = None
         if w < 36 or h < 20:
             return None
         ix = min(12, max(3, w // 8))
@@ -964,9 +1139,44 @@ def try_fit_native_shape_v2(
             crop, parent_f, cs, dilate_barrier=same_fill, child_mask=direct_children_mask_local
         )
         if max(corner_bg_counts) > int(0.85 * cs * cs) and max(corner_bg_counts) > 140:
-            ext_corner_mask, corner_bg_counts = _corner_ext_mask(
-                crop, parent_f, cs, dilate_barrier=True, thresh=2.5, child_mask=direct_children_mask_local
-            )
+            if (sum(v <= int(0.65 * cs * cs) for v in corner_bg_counts) >= 2
+                    and float(parent_med.mean()) >= 238.0
+                    and float(np.percentile(np.abs(inner[inner_unclaimed] - fill_med0).max(1), 95)) <= 6.5):
+                ext_corner_mask, corner_bg_counts = _corner_ext_mask(
+                    crop, parent_f, cs, dilate_barrier=True, thresh=1.5, child_mask=direct_children_mask_local
+                )
+            else:
+                ext_corner_mask, corner_bg_counts = _corner_ext_mask(
+                    crop, parent_f, cs, dilate_barrier=True, thresh=2.5, child_mask=direct_children_mask_local
+                )
+        flood_idxs = [idx for idx, v in enumerate(corner_bg_counts) if v > int(0.85 * cs * cs) and v > 140]
+        if len(flood_idxs) == 1 and sum(v <= int(0.65 * cs * cs) for v in corner_bg_counts) >= 3:
+            fidx = flood_idxs[0]
+            non_flood_round = [v for idx, v in enumerate(corner_bg_counts) if idx != fidx and v >= 8]
+            r_sym = float(min(max(4, min(w, h) // 2 - 1), cs, round(math.sqrt(max(0.0, float(np.median(non_flood_round))) / 0.2146)))) if non_flood_round else 0.0
+            q_specs = [
+                (0, 0, r_sym, r_sym),
+                (0, w - cs, r_sym, cs - 1.0 - r_sym),
+                (h - cs, 0, cs - 1.0 - r_sym, r_sym),
+                (h - cs, w - cs, cs - 1.0 - r_sym, cs - 1.0 - r_sym),
+            ]
+            qy0, qx0, qcy, qcx = q_specs[fidx]
+            ext_corner_mask[qy0:qy0 + cs, qx0:qx0 + cs] = False
+            if r_sym >= 4.0:
+                qyy, qxx = np.mgrid[:cs, :cs]
+                arc_out = np.zeros((cs, cs), dtype=bool)
+                if fidx == 0:
+                    arc_out = (qyy < r_sym) & (qxx < r_sym) & (((qxx - qcx) ** 2 + (qyy - qcy) ** 2) > (r_sym + 0.5) ** 2)
+                elif fidx == 1:
+                    arc_out = (qyy < r_sym) & (qxx > qcx) & (((qxx - qcx) ** 2 + (qyy - qcy) ** 2) > (r_sym + 0.5) ** 2)
+                elif fidx == 2:
+                    arc_out = (qyy > qcy) & (qxx < r_sym) & (((qxx - qcx) ** 2 + (qyy - qcy) ** 2) > (r_sym + 0.5) ** 2)
+                else:
+                    arc_out = (qyy > qcy) & (qxx > qcx) & (((qxx - qcx) ** 2 + (qyy - qcy) ** 2) > (r_sym + 0.5) ** 2)
+                ext_corner_mask[qy0:qy0 + cs, qx0:qx0 + cs] = arc_out
+                corner_bg_counts[fidx] = int(arc_out.sum())
+            else:
+                corner_bg_counts[fidx] = 0
         if max(corner_bg_counts) > int(0.85 * cs * cs) and max(corner_bg_counts) > 140:
             return None
         # Reject diagonal-opposite chamfered polygons or single-cut asymmetric corners,
@@ -1054,7 +1264,7 @@ def try_fit_native_shape_v2(
         # Verify child backing patches agree reasonably with predicted shape fill
         if direct_child_patches and grad_obj is None:
             all_child_px = np.concatenate(direct_child_patches, axis=0)
-            if float(np.percentile(np.abs(all_child_px - best_rgb.astype(float)).max(1), 90)) > 16.0:
+            if float(np.percentile(np.abs(all_child_px - best_rgb.astype(float)).max(1), 75)) > 18.0:
                 continue
 
         # 4. Detect optional 1px border stroke on rectangular/rounded shapes
@@ -1087,8 +1297,14 @@ def try_fit_native_shape_v2(
                 )
                 edge_contrasts.append(float(np.median(peak_d)))
                 edge_colors.append(np.median(peak_px, axis=0))
-            border_min_c = 1.8 if (w >= 110 and h >= 42 and fit_p95 <= 7.5) else 4.5
+            border_min_c = (
+                1.2 if (w >= 140 and h >= 80 and fit_p95 <= 6.0)
+                else (1.8 if (w >= 110 and h >= 42 and fit_p95 <= 7.5) else 4.5)
+            )
             has_border = sum(c >= border_min_c for c in edge_contrasts) >= 3
+            if has_border and grad_obj is not None and len(edge_colors) >= 3:
+                if float(np.ptp(np.stack(edge_colors, axis=0), axis=0).max()) > 36.0:
+                    has_border = False
         else:
             edge_colors = []
 
@@ -1102,7 +1318,18 @@ def try_fit_native_shape_v2(
             line_rgb = np.array([int(line_hex[i:i + 2], 16) for i in (0, 2, 4)], dtype=np.float64)
         else:
             # Borderless shape must visibly contrast with parent background!
-            min_fill_c = 2.0 if (w >= 110 and h >= 42 and fit_p95 <= 7.5) else 6.0
+            if float(parent_med.min()) >= 242.0 and w >= 110 and h >= 42 and fit_p95 <= 7.5:
+                min_fill_c = 2.0
+            elif float(best_rgb.min()) >= 244.0 and float(parent_med.mean()) >= 230.0 and w >= 140 and h >= 80 and fit_p95 <= 6.0:
+                min_fill_c = 2.2
+            elif float(parent_med.mean()) >= 238.0 and float(parent_med.min()) >= 230.0 and w >= 110 and h >= 42 and fit_p95 <= 7.5:
+                min_fill_c = 4.5
+            elif float(parent_med.min()) < 230.0:
+                if y <= 2 and w >= 200 and fill_vs_parent < 22.0:
+                    continue
+                min_fill_c = 14.0
+            else:
+                min_fill_c = 6.0
             if fill_vs_parent < min_fill_c:
                 continue
             line_hex = hex_rgb(best_rgb)
@@ -1116,6 +1343,14 @@ def try_fit_native_shape_v2(
             continue
 
         proven_fill = (~ext_corner_mask) & (fill_diff <= max(13.0, (grad_tol if grad_obj else solid_tol) + 1.5))
+        if direct_children_mask_local.any():
+            child_aa_zone = (
+                cv2.dilate(direct_children_mask_local.astype('uint8'), np.ones((5, 5), np.uint8)) > 0
+            ) & (~direct_children_mask_local)
+            child_aa_rim = child_aa_zone & (~ext_corner_mask) & (fill_diff <= 24.0)
+            proven_fill = proven_fill | child_aa_rim
+        else:
+            child_aa_rim = np.zeros((h, w), dtype=bool)
         if has_border:
             line_b = np.broadcast_to(line_rgb, (h, w, 3))
             raw_b = np.broadcast_to(raw_line, (h, w, 3))
@@ -1132,7 +1367,9 @@ def try_fit_native_shape_v2(
         proven_border = perimeter_zone & (~ext_corner_mask) & (seg_err <= border_tol)
         # Allow 1px-thin high-contrast edge ringing overshoot strictly inside perimeter_zone
         if (not has_border) and fill_vs_parent >= 45.0:
-            proven_border |= perimeter_zone & (~ext_corner_mask) & (fill_diff <= border_tol + 6.0)
+            proven_border |= perimeter_zone & (~ext_corner_mask) & (
+                (seg_err <= border_tol + 12.0) | (fill_diff <= border_tol + 12.0)
+            )
 
         outer_rim = np.zeros((h, w), dtype=bool)
         outer_rim[:2, :] = True
@@ -1154,9 +1391,19 @@ def try_fit_native_shape_v2(
             else:
                 # HARD SAFETY INVARIANT: Never swallow any compact unmodeled icon/glyph component
                 # anywhere inside the interior OR outer margin band!
-                n_u, _, u_stats, _ = cv2.connectedComponentsWithStats(unexplained.astype('uint8'), 8)
+                n_u, lbl_u, u_stats, _ = cv2.connectedComponentsWithStats(unexplained.astype('uint8'), 8)
                 for uid in range(1, n_u):
-                    uw, uh, uarea = int(u_stats[uid][2]), int(u_stats[uid][3]), int(u_stats[uid][4])
+                    ux, uy, uw, uh, uarea = [int(v) for v in u_stats[uid][:5]]
+                    in_box_corner = (
+                        (ux < 8 or ux + uw > w - 8)
+                        and (uy < 8 or uy + uh > h - 8)
+                        and uw <= 8 and uh <= 8
+                    )
+                    if in_box_corner and uarea <= 12:
+                        continue
+                    in_perim_only = not bool(((lbl_u == uid) & (~perimeter_zone)).any())
+                    if in_perim_only and min(uw, uh) <= 2:
+                        continue
                     if (uw >= max_comp_side and uh >= max_comp_side) or uarea >= max_comp_area:
                         failed_safety = True
                         break
@@ -1164,8 +1411,8 @@ def try_fit_native_shape_v2(
             continue
 
         # Double-check interior anomalies (e.g. internal dashed dividers or small icons)
-        anom_thresh = max(14.5, (grad_tol if grad_obj else solid_tol) + 1.5)
-        strong_anom = (~ext_corner_mask) & (~direct_children_mask_local) & (~perimeter_zone) & (fill_diff > anom_thresh)
+        anom_thresh = max(22.0, grad_tol + 6.0) if grad_obj is not None else max(14.5, solid_tol + 1.5)
+        strong_anom = (~ext_corner_mask) & (~direct_children_mask_local) & (~child_aa_rim) & (~perimeter_zone) & (fill_diff > anom_thresh)
         if strong_anom.any():
             if int(strong_anom.sum()) >= 18:
                 continue
@@ -1189,9 +1436,193 @@ def try_fit_native_shape_v2(
             'line_color': line_hex,
             'line_width_pt': line_width_pt,
             'corner_radius_px': corner_r,
+            'adj_px': adj_px,
             'erase_mask_local': erase_mask_local,
         }
     return None
+
+
+def try_fit_two_zone_vertical_card(
+    work_plate: np.ndarray,
+    box: list[int],
+    parent_patch: np.ndarray,
+    direct_children_mask_local: np.ndarray,
+) -> list[dict] | None:
+    """Split a bordered/rounded card with a clean top header band into outer body + inner header shapes."""
+    x, y, w, h = [int(v) for v in box]
+    if w < 140 or h < 100:
+        return None
+    crop = work_plate[y:y + h, x:x + w].astype(np.float64)
+    parent_f = parent_patch.astype(np.float64) if parent_patch.ndim == 3 else np.broadcast_to(
+        np.asarray(parent_patch, dtype=np.float64), (h, w, 3)
+    )
+    row_lo = max(24, int(round(0.22 * h)))
+    row_hi = min(h - 32, int(round(0.55 * h)))
+    if row_hi <= row_lo + 4:
+        return None
+    x0_m, x1_m = min(12, w // 6), max(w - min(12, w // 6), w // 2 + 1)
+    row_meds = np.median(crop[:, x0_m:x1_m], axis=1)
+    steps = np.abs(row_meds[4:] - row_meds[:-4]).max(axis=1)
+    s_lo = max(0, row_lo - 2)
+    s_hi = min(len(steps), row_hi - 2)
+    if s_hi <= s_lo:
+        return None
+    cand_split = s_lo + int(np.argmax(steps[s_lo:s_hi])) + 2
+    if float(steps[cand_split - 2]) < 8.0:
+        return None
+    top_med = np.median(row_meds[4:max(5, cand_split - 3)], axis=0)
+    bot_med = np.median(row_meds[min(h - 5, cand_split + 4):h - 4], axis=0)
+    if float(np.abs(top_med - bot_med).max()) < 12.0:
+        return None
+    top_band_rows = row_meds[4:max(5, cand_split - 3)]
+    if len(top_band_rows) >= 2 and float(np.percentile(np.abs(top_band_rows - top_med).max(axis=1), 85)) > 10.0:
+        return None
+    split_y = cand_split
+    for ry in range(max(16, cand_split - 4), min(h - 24, cand_split + 5)):
+        d_top = float(np.abs(row_meds[ry] - top_med).max())
+        d_bot = float(np.abs(row_meds[ry] - bot_med).max())
+        if d_bot < d_top:
+            split_y = ry
+            break
+    if split_y < 24 or h - split_y < 32:
+        return None
+
+    par_top = parent_f[:split_y, :].copy()
+    par_top[-2:, :] = top_med
+    top_fit = try_fit_native_shape_v2(
+        work_plate, [x, y, w, split_y], par_top, [], direct_children_mask_local[:split_y, :], cand_kind='box'
+    )
+    if top_fit is None:
+        return None
+
+    par_bot = parent_f[split_y:, :].copy()
+    par_bot[:2, :] = top_med
+    bot_fit = try_fit_native_shape_v2(
+        work_plate, [x, y + split_y, w, h - split_y], par_bot, [], direct_children_mask_local[split_y:, :], cand_kind='box'
+    )
+    if bot_fit is not None:
+        r_vals = [float(r) for r in (top_fit.get('corner_radius_px'), bot_fit.get('corner_radius_px')) if r is not None]
+        outer_r = max(r_vals) if r_vals else None
+        outer_geom = 'roundRect' if (outer_r is not None and outer_r >= 4.0) else 'rect'
+        outer_fit = {
+            'geometry': outer_geom,
+            'custom_paths': None,
+            'fill': bot_fit['fill'],
+            'fill_rgb': bot_fit['fill_rgb'],
+            'fill_gradient': bot_fit['fill_gradient'],
+            'pred_fill': np.concatenate([top_fit['pred_fill'], bot_fit['pred_fill']], axis=0),
+            'line_color': bot_fit['line_color'] if bot_fit['line_width_pt'] > 0 else top_fit['line_color'],
+            'line_width_pt': bot_fit['line_width_pt'] if bot_fit['line_width_pt'] > 0 else top_fit['line_width_pt'],
+            'corner_radius_px': outer_r if outer_geom == 'roundRect' else None,
+            'bbox_offset_local': [0.0, 0.0, float(w), float(h)],
+            'full_erase_mask_local': np.concatenate([top_fit['erase_mask_local'], bot_fit['erase_mask_local']], axis=0),
+        }
+        header_fit = {
+            'geometry': outer_geom,
+            'custom_paths': None,
+            'fill': top_fit['fill'],
+            'fill_rgb': top_fit['fill_rgb'],
+            'fill_gradient': top_fit['fill_gradient'],
+            'pred_fill': top_fit['pred_fill'],
+            'line_color': top_fit['fill'],
+            'line_width_pt': 0.0,
+            'corner_radius_px': outer_r if outer_geom == 'roundRect' else None,
+            'bbox_offset_local': [0.0, 0.0, float(w), float(split_y)],
+            'full_erase_mask_local': outer_fit['full_erase_mask_local'],
+        }
+        return [outer_fit, header_fit]
+
+    # Try inset lower body panel inside solid outer card (e.g. light-blue outer roundRect + inset white inner roundRect)
+    lower = crop[split_y:, :, :]
+    h_l = lower.shape[0]
+    if w < 140 or h_l < 44:
+        return None
+    inner_bot_patch = lower[min(6, h_l // 6):max(min(8, h_l // 6) + 2, h_l - min(18, h_l // 4)), min(24, w // 6):max(w - min(24, w // 6), w // 2 + 1)]
+    if inner_bot_patch.size == 0:
+        return None
+    in_bot_med = np.median(inner_bot_patch.reshape(-1, 3), axis=0)
+    if float(np.abs(top_med - in_bot_med).max()) < 12.0:
+        return None
+    col_l_meds = np.median(lower[min(6, h_l // 6):max(min(8, h_l // 6) + 2, h_l - min(18, h_l // 4)), :], axis=0)
+    pad_l = None
+    saw_frame_l = False
+    for ci in range(0, min(28, w // 6)):
+        d_top = float(np.abs(col_l_meds[ci] - top_med).max())
+        d_bot = float(np.abs(col_l_meds[ci] - in_bot_med).max())
+        if d_top <= 14.0 and d_top < d_bot:
+            saw_frame_l = True
+        elif saw_frame_l and d_bot <= 9.0:
+            pad_l = ci
+            break
+    pad_r = None
+    saw_frame_r = False
+    for ci in range(0, min(28, w // 6)):
+        col_c = col_l_meds[w - 1 - ci]
+        d_top = float(np.abs(col_c - top_med).max())
+        d_bot = float(np.abs(col_c - in_bot_med).max())
+        if d_top <= 14.0 and d_top < d_bot:
+            saw_frame_r = True
+        elif saw_frame_r and d_bot <= 9.0:
+            pad_r = ci
+            break
+    if pad_l is None or pad_r is None or not (3 <= pad_l <= 24 and 3 <= pad_r <= 24):
+        return None
+    inner_w = w - pad_l - pad_r
+    if inner_w < 100:
+        return None
+    row_l_meds = np.median(lower[:, pad_l:w - pad_r], axis=1)
+    parent_med_bot = np.median(parent_f[split_y:].reshape(-1, 3), axis=0)
+    outer_h_l = h_l
+    while outer_h_l > 44 and float(np.abs(row_l_meds[outer_h_l - 1] - top_med).max()) > 16.0 and float(np.abs(row_l_meds[outer_h_l - 1] - parent_med_bot).max()) < float(np.abs(row_l_meds[outer_h_l - 1] - top_med).max()):
+        outer_h_l -= 1
+    bot_end_l = None
+    saw_frame_b = False
+    for ri in range(outer_h_l - 1, max(32, outer_h_l - 28), -1):
+        d_top = float(np.abs(row_l_meds[ri] - top_med).max())
+        d_bot = float(np.abs(row_l_meds[ri] - in_bot_med).max())
+        if d_top <= 16.0 and d_top < d_bot:
+            saw_frame_b = True
+        elif saw_frame_b and d_bot <= 9.0:
+            bot_end_l = ri + 1
+            break
+    if bot_end_l is None or bot_end_l < 36 or (outer_h_l - bot_end_l) < 3:
+        return None
+
+    inner_box = [x + pad_l, y + split_y, inner_w, bot_end_l]
+    par_in = np.broadcast_to(top_med, (bot_end_l, inner_w, 3)).copy()
+    inner_child = direct_children_mask_local[split_y:split_y + bot_end_l, pad_l:pad_l + inner_w]
+    inner_fit = try_fit_native_shape_v2(
+        work_plate, inner_box, par_in, [], inner_child, cand_kind='box'
+    )
+    if inner_fit is None:
+        return None
+
+    outer_h = split_y + outer_h_l
+    outer_child = direct_children_mask_local[:outer_h, :].copy()
+    outer_child[split_y:split_y + bot_end_l, pad_l:pad_l + inner_w] |= inner_fit['erase_mask_local']
+    outer_fit_res = try_fit_native_shape_v2(
+        work_plate, [x, y, w, outer_h], parent_f[:outer_h, :], [], outer_child, cand_kind='box'
+    )
+    if outer_fit_res is None:
+        return None
+
+    full_erase_loc = np.zeros((h, w), dtype=bool)
+    full_erase_loc[:outer_h, :] = outer_fit_res['erase_mask_local'] | outer_child
+    comb_pred = crop.copy()
+    comb_pred[:outer_h, :] = outer_fit_res['pred_fill']
+    comb_pred[split_y:split_y + bot_end_l, pad_l:pad_l + inner_w] = inner_fit['pred_fill']
+    outer_out = {
+        **outer_fit_res,
+        'pred_fill': comb_pred,
+        'bbox_offset_local': [0.0, 0.0, float(w), float(outer_h)],
+        'full_erase_mask_local': full_erase_loc,
+    }
+    inner_out = {
+        **inner_fit,
+        'bbox_offset_local': [float(pad_l), float(split_y), float(inner_w), float(bot_end_l)],
+        'full_erase_mask_local': full_erase_loc,
+    }
+    return [outer_out, inner_out]
 
 
 def soft_shadow_halo_mask(

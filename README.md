@@ -1,73 +1,41 @@
-# image2PPT Codex 原型
+# image2PPT
 
-现已增加 **image2ppt-core M1**：共享 Python 引擎、保存产物离线回放、不可变修订、阶段恢复、最终 PPTX 对象检查及直接编辑探针。入口是 `python -m image2ppt` / `image2ppt-core`。完整安装与调用说明见 [核心引擎说明](docs/core-m1.md)。SlideIR 仍为 0.1，旧 PowerShell 命令继续可用。
+**image2PPT** converts slide screenshots into **2.5D layered, natively editable PPTX** files backed by a deterministic Node/`@oai/artifact-tool` + OOXML compiler (`SlideIR/0.1`) and the automated OpenCode product mainline (`services/product/`).
 
-由 Codex 读取页面图片、理解结构并保存 SlideIR；固定工具将 SlideIR 编译为可编辑 PPTX，再重新导入最终文件生成预览。本项目的脚本不调用大模型 API。
+## 核心架构
 
-## 在 Codex 中使用
+1. **固定编译与 OOXML 协议层（`scripts/` + SlideIR）**
+   - 入口：`.\image2ppt.ps1`（PowerShell，**必须保留 UTF-8 BOM**）及 bash 转发脚本 `./image2ppt.sh`。
+   - 支持原生文本框（流式换行、`paragraph.bullet` 原生 `<a:buChar>`）、原生形状（`rect`、`roundRect`、`ellipse`、`line`、`arrow`、`chevron`、`homePlate`、`snip1Rect`、`round2SameRect`、`round2DiagRect`、`adj_px` 调节手柄、线性多段渐变与阴影）、原生图表/表格、透明贴图与**嵌套可拆解 `<p:grpSp>` 分组**（移除 `noGrp="1"` 锁定）。
+   - 协议规范见 [SlideIR 协议](skills/image2ppt/references/slideir.md)。
 
-在当前项目聊天中使用 `$image2ppt`，并提供一张清晰的幻灯片图片。如果新技能尚未出现在选择器中，可直接指定：
+2. **OpenCode 全自动 2.5D 主线（`services/product/`）**
+   - 详见 [OpenCode 运行手册](services/product/OPENCODE_RUNTIME.md) 与 [运行时技能](skills/image2ppt-runtime/SKILL.md)。
+   - **语义感知与排版规整**：Local OCR + 单字图标误识拦截 + VLM 字形核验纠偏（`parse_page_structure`） + 兄弟节点描边密度加粗投票 + 容器对称居中 + 长句/双行卡头合并。
+   - **全局兜底与 2.5D 无孔分层**：Pass 1 阻断的非 Logo/非内嵌大屏文本自动进入全局 Voronoi 洁净底板兜底（`parallel_candidate_stage`）；容器与插图严格隔离上层文字掩码（禁止文字打洞），`extract_rgba` 保留实心 `alpha=255` 内核与 1-2px 边缘反混合；同构行/列卡片样式统一并自动成组（嵌套 `<p:grpSp>`）。
+   - **独立质检门禁（`configs/fidelity_tolerance.json` + `scorecard.py`）**：强制检查真实 PowerPoint 移动/删除/重开残余，并在 `PageScorecard/1` 中统计 `exploded_view` 拆解炸开指标（零 `text_punch_hole`、零 `ghost_png`、零 `noGrp="1"`、非 Logo/非内嵌 UI 文本召回率 `>= 95%`）。
 
-> 使用 `D:\Code\image2PPT\skills\image2ppt\SKILL.md`，把我提供的图片还原为可编辑 PPT，保留原文、数字、颜色和布局；生成实际 PPTX 预览，并检查移动、改字和删除后的表现。
-
-专用技能负责忠实重建；不应用通用演示文稿的文案改写、默认字号和重新设计要求。
-
-## 在 Claude Code 中使用
-
-Claude Code 加载 `~/.claude/skills/image2ppt/`（由维护源 `skills/image2ppt-claude/` 部署）。它的 shell 是 bash，
-而 `.\image2ppt.ps1` 在 bash 下是语法错误（`syntax error near unexpected token`），因此命令请走转发脚本：
-
-```bash
-cd D:/Code/image2PPT
-./image2ppt.sh doctor
-./image2ppt.sh compile -InputPath runs/具体任务/slideir.json
-./image2ppt.sh compose -InputPath 'runs/<run02>/slideir.json,runs/<run03>/slideir.json' -OutputPath outputs/deck
-```
-
-两个 skill flavor 各自有独立维护源：Codex 版在 `skills/image2ppt/`，Claude Code 版在 `skills/image2ppt-claude/`。
-两者不能互相复制，也不要靠字符串替换从 Codex 版生成 Claude 版；改完维护源后重新导出（见 `exports/`）。
-另外 `image2ppt.ps1` 含非 ASCII 文本，必须保留 UTF-8 BOM，否则 Windows PowerShell 5.1 直接解析失败。
-
-## 最短工具命令
+## 快速命令
 
 ```powershell
-cd D:\Code\image2PPT
+# 核心编译器与协议校验
 .\image2ppt.ps1 doctor
 .\image2ppt.ps1 demo
-.\image2ppt.ps1 compile -InputPath '.\examples\synthetic\slideir.json'
-.\image2ppt.ps1 prepare -InputPath 'D:\路径\幻灯片.png'
-.\image2ppt.ps1 compile -InputPath 'D:\Code\image2PPT\runs\具体任务\slideir.json'
-.\image2ppt.ps1 perturb -InputPath 'D:\Code\image2PPT\runs\具体任务\slideir.json' -NodeId title -Action replace -Value '新的标题'
-.\image2ppt.ps1 compose -InputPath 'runs\任务A\slideir.json,runs\任务B\slideir.json' -OutputPath 'outputs\deck'
+node scripts/check_demo.mjs
 .\image2ppt.ps1 test
+
+# 产品单元测试（Windows 下需将 basetemp 放在工作区内）
+$env:PYTHONPATH="$PWD/services/product;$PWD/ppt-rebuild/src"
+pytest ppt-rebuild/tests services/product/tests -q --basetemp "$PWD/.build/pytest_tmp"
+
+# 同步代码到 4090 并提交基准/客户端任务
+python scripts/sync_to_4090.py
+python services/product/opencode_client.py --profile .runtime/opencode-client.dpapi submit input.png --goal "还原全原生可编辑PPTX"
 ```
 
-在 bash / Claude Code 中，把 `.\image2ppt.ps1` 换成 `./image2ppt.sh`，参数不变。
+在 bash / Claude Code 中，将 `.\image2ppt.ps1` 替换为 `./image2ppt.sh` 即可（参数一致）。
 
-`prepare` 只建立输入和待分析结构；之后由当前 Codex 聊天查看图片并填写 SlideIR。`demo` 使用固定合成样本验证工具链，结构来自测试夹具，不代表真实图片识别效果。
+## Skill 与评测规范
 
-已经验证的合成 PPT 与实际文件预览保存在 `outputs/smoke-20261014/`；可复用的输入和结构保存在 `examples/synthetic/`。
-
-最新的可独立复编译示例位于 `outputs/prototype-v0.1/`，包含源页面与资产副本。可运行 `compile -InputPath '.\outputs\prototype-v0.1\slideir.snapshot.json'` 生成新的输出版本。
-
-每次准备输入都创建一个新任务；每次编译创建新的输出版本，包含 `result.pptx`、`preview.png`、`slideir.snapshot.json` 和 `quality.json`。原始输入不覆盖。详细协议见 `skills/image2ppt/references/slideir.md`。
-
-输出版本附带源页面和图片资产，`slideir.snapshot.json` 可独立重新编译；原始未规范化输入仍保留在任务的 `source/original.*`。
-
-## 已支持的原型范围
-
-- 单页图片、方向校正、原件保存、分析副本、局部裁剪。
-- 原生文字、简单矩形/圆角矩形/椭圆/线条、图片模块和实际 PPT 分组。
-- 文本和资产内容归属校验、文件哈希、独立输出版本、PPTX 结构检查及实际文件重新导入预览。
-- 删除、移动和改写的扰动副本。测试不会覆盖原始 IR。
-
-PDF 解析、自动 OCR、自动擦字与背景修复、原生表格/图表、多页图片自动识别、网站/API 尚未实现。M1 支持固定清单的逐页回放回归，不负责自动识别整套图片。`compose` 可以把多个**已还原页**的 IR 组装成一个多页 deck（传入顺序即页序），但它是打包步骤，不代替逐页识别，也不修复还原得不好的页。复杂图表可以明确保留为图片；其中的数据不可编辑。复杂底图需要先提供经检查的清理资产，不能在原图文字上叠加可编辑文字冒充还原。
-
-## 运行环境
-
-使用 Codex 内置 Node/Python 与 Presentations 工具，PPT 引擎为 `@oai/artifact-tool`。本机默认 Node 包目录为空，因此本次从已经下载的 Codex 运行归档恢复到项目的 `.runtime/bundle`，未修改全局依赖。`doctor` 输出实际使用的路径和版本。
-
-项目编译器先尝试当前内置依赖，再尝试项目内恢复副本；其他机器需提供可用的同类环境。可通过 `IMAGE2PPT_NODE`、`IMAGE2PPT_PYTHON`、`IMAGE2PPT_NODE_MODULES` 覆盖运行路径，或设置不进入版本库的 `runtime.local.json`。这不是已验证的干净机器安装包。
-
-预览由 Artifact Tool 重新导入最终 PPTX 生成。它不等于 PowerPoint/WPS 渲染；目标软件打开、修改及人工验收独立记录。质量报告始终保留 `human_acceptance: false`，脚本成功不会自动宣布通过人工验收。
-
+- Codex 技能维护源：`skills/image2ppt/`（使用 `python exports/sync_codex_skill.py` 与 `--check` 同步至 `.agents/skills/image2ppt/`）；OpenCode 运行时技能：`skills/image2ppt-runtime/SKILL.md`；Claude Code 独立维护源：`skills/image2ppt-claude/`（禁止与 Codex 版互相覆盖或派生）。
+- 视觉完整性（`SSIM`、`MAE`、`ΔE2000 p95`）与原生可编辑完成度 / 拆解质检门禁 / 人工与 WPS 验收始终严格分开报告；自动化 `PASS` 不等同于人工或 WPS 最终验收。

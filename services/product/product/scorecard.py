@@ -208,6 +208,44 @@ def _picture_pixels(archive, rels, element, size_px):
     return np.asarray(rgba.resize((tw, th), Image.BILINEAR))
 
 
+def _shape_is_opaque_occluder(element) -> bool:
+    """Return True if a PPTX <p:sp> has an opaque fill (alpha >= 75%) capable of occluding lower layers."""
+    sp_pr = element.find('p:spPr', NS)
+    if sp_pr is not None:
+        if sp_pr.find('a:noFill', NS) is not None:
+            return False
+        sf = sp_pr.find('a:solidFill', NS)
+        if sf is not None:
+            for ch in sf:
+                al = ch.find('a:alpha', NS)
+                if al is not None:
+                    try:
+                        if int(al.get('val', '100000')) < 75000:
+                            return False
+                    except ValueError:
+                        pass
+            return True
+        gf = sp_pr.find('a:gradFill', NS)
+        if gf is not None:
+            alphas = []
+            for gs in gf.findall('.//a:gs', NS):
+                al = gs.find('.//a:alpha', NS)
+                if al is not None:
+                    try:
+                        alphas.append(int(al.get('val', '100000')))
+                    except ValueError:
+                        pass
+            if alphas and max(alphas) < 75000:
+                return False
+            return True
+    style = element.find('p:style', NS)
+    if style is not None:
+        fref = style.find('a:fillRef', NS)
+        if fref is not None and str(fref.get('idx', '0')) != '0':
+            return True
+    return False
+
+
 def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1) -> dict:
     """Return z-ordered objects and a per-pixel ownership class map at canvas size."""
     width, height = canvas
@@ -225,6 +263,17 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1) -> d
         owner_z = np.full((height, width), -1, np.int32)
         objects = []
         plate_rgb = None
+        nogrp_lock_count = sum(
+            1 for elem in tree.iter()
+            if elem.tag.split('}')[-1] in ('spLocks', 'picLocks', 'cxnSpLocks', 'grpSpLocks')
+            and elem.get('noGrp') == '1'
+        )
+        asset_alpha_boxes = []
+        text_boxes_z = []
+        text_records_z = []
+        opaque_shape_boxes_z = []
+        pic_alpha_records_z = []
+        pic_boxes_z = []
         for z, (element, kind, emu) in enumerate(_walk(tree, (1.0, 1.0, 0.0, 0.0))):
             x0 = int(round(emu[0] * kx)); y0 = int(round(emu[1] * ky))
             x1 = int(round((emu[0] + emu[2]) * kx)); y1 = int(round((emu[1] + emu[3]) * ky))
@@ -262,8 +311,24 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1) -> d
                             if same >= 0.9:
                                 cls = 'duplicate_picture'
                 record['transparent_fraction'] = round(transparent, 4)
+                if pixels is not None and cls == 'asset':
+                    record['zero_alpha_fraction'] = round(float((pixels[..., 3] < 8).mean()), 4)
+                    vis_cnt = int((pixels[..., 3] > 0).sum())
+                    record['opaque_core_fraction'] = round(
+                        float((pixels[..., 3] >= 200).sum()) / float(max(1, vis_cnt)), 4
+                    )
+                    asset_alpha_boxes.append((name, z, x0, y0, x1 - x0, y1 - y0, pixels[..., 3]))
+                if pixels is not None and name != 'source-plate' and cls != 'plate':
+                    pic_alpha_records_z.append((name, z, x0, y0, x1 - x0, y1 - y0, pixels[..., 3]))
+                if name != 'source-plate':
+                    pic_boxes_z.append((name, z, [x0, y0, x1 - x0, y1 - y0]))
             elif kind == 'text':
                 record['text'] = _text_of(element)
+                text_boxes_z.append((z, [x0, y0, x1 - x0, y1 - y0]))
+                text_records_z.append((name, z, [x0, y0, x1 - x0, y1 - y0]))
+            elif kind == 'shape':
+                if _shape_is_opaque_occluder(element):
+                    opaque_shape_boxes_z.append((name, z, [x0, y0, x1 - x0, y1 - y0]))
             elif kind == 'table':
                 record['cells'] = _table_fields(element,record)
             record['class'] = cls
@@ -277,7 +342,118 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1) -> d
                 region = alpha[cy0 - y0:cy1 - y0, cx0 - x0:cx1 - x0]
             owner[cy0:cy1, cx0:cx1][region] = CLASSES.index(cls)
             owner_z[cy0:cy1, cx0:cx1][region] = z
-    return {'slide_count': len(parts), 'objects': objects, 'owner': owner, 'owner_z': owner_z}
+
+    ghost_names = [nm for nm, _, _, _, _, _, a_arr in asset_alpha_boxes if float((a_arr < 8).mean()) >= 0.94]
+    washed_names = [
+        nm for nm, _, _, _, aw_a, ah_a, a_arr in asset_alpha_boxes
+        if aw_a >= 20 and ah_a >= 20 and float((a_arr >= 8).mean()) >= 0.25
+        and (float((a_arr >= 200).sum()) / float(max(1, int((a_arr > 0).sum())))) < 0.10
+    ]
+    punch_names = []
+    for nm, az, ax, ay, aw_a, ah_a, a_arr in asset_alpha_boxes:
+        if aw_a < 16 or ah_a < 16:
+            continue
+        matched_punch = False
+        if str(nm).startswith('a-c'):
+            for tz, tb in text_boxes_z:
+                if tz <= az or _overlap([ax, ay, aw_a, ah_a], tb) < 0.70 * max(1.0, float(tb[2]) * float(tb[3])):
+                    continue
+                in_x0 = max(0, int(round(tb[0] - ax)))
+                in_y0 = max(0, int(round(tb[1] - ay)))
+                in_x1 = min(aw_a, int(round(tb[0] + tb[2] - ax)))
+                in_y1 = min(ah_a, int(round(tb[1] + tb[3] - ay)))
+                if in_x1 <= in_x0 or in_y1 <= in_y0:
+                    continue
+                t_zero = float((a_arr[in_y0:in_y1, in_x0:in_x1] == 0).mean())
+                rx0, ry0 = max(0, in_x0 - 8), max(0, in_y0 - 8)
+                rx1, ry1 = min(aw_a, in_x1 + 8), min(ah_a, in_y1 + 8)
+                ring_m = np.zeros_like(a_arr, dtype=bool)
+                ring_m[ry0:ry1, rx0:rx1] = True
+                ring_m[in_y0:in_y1, in_x0:in_x1] = False
+                for _, tb2 in text_boxes_z:
+                    tx0 = max(0, int(round(tb2[0] - ax)))
+                    ty0 = max(0, int(round(tb2[1] - ay)))
+                    tx1 = min(aw_a, int(round(tb2[0] + tb2[2] - ax)))
+                    ty1 = min(ah_a, int(round(tb2[1] + tb2[3] - ay)))
+                    if tx1 > tx0 and ty1 > ty0:
+                        ring_m[ty0:ty1, tx0:tx1] = False
+                if int(ring_m.sum()) >= 40:
+                    surr_opaque = float((a_arr[ring_m] >= 200).mean())
+                    surr_zero = float((a_arr[ring_m] == 0).mean())
+                    if surr_opaque >= 0.70 and (t_zero - surr_zero) >= 0.25:
+                        punch_names.append(nm)
+                        matched_punch = True
+                        break
+        if matched_punch or aw_a < 24 or ah_a < 24:
+            continue
+        # Also catch any r-*/a-* asset punched with an alpha=0 hole around an enclosed foreground child.
+        child_boxes = [tb for _, tb in text_boxes_z] + [pb for pnm, _, pb in pic_boxes_z if pnm != nm]
+        for fb in child_boxes:
+            fx, fy, fw, fh = fb
+            if fw < 12 or fh < 12 or (fw * fh) > 0.75 * float(aw_a * ah_a):
+                continue
+            if not (fx >= ax + 2 and fy >= ay + 2 and fx + fw <= ax + aw_a - 2 and fy + fh <= ay + ah_a - 2):
+                continue
+            in_x0 = max(0, int(round(fx - ax)))
+            in_y0 = max(0, int(round(fy - ay)))
+            in_x1 = min(aw_a, int(round(fx + fw - ax)))
+            in_y1 = min(ah_a, int(round(fy + fh - ay)))
+            if in_x1 <= in_x0 + 4 or in_y1 <= in_y0 + 4:
+                continue
+            t_zero = float((a_arr[in_y0:in_y1, in_x0:in_x1] == 0).mean())
+            if t_zero < 0.85:
+                continue
+            rx0, ry0 = max(0, in_x0 - 8), max(0, in_y0 - 8)
+            rx1, ry1 = min(aw_a, in_x1 + 8), min(ah_a, in_y1 + 8)
+            ring_m = np.zeros_like(a_arr, dtype=bool)
+            ring_m[ry0:ry1, rx0:rx1] = True
+            ring_m[in_y0:in_y1, in_x0:in_x1] = False
+            if int(ring_m.sum()) >= 40:
+                surr_opaque = float((a_arr[ring_m] >= 200).mean())
+                surr_zero = float((a_arr[ring_m] == 0).mean())
+                if surr_opaque >= 0.65 and (t_zero - surr_zero) >= 0.45:
+                    punch_names.append(nm)
+                    break
+
+    occluded_text_names = []
+    for tname, tz, tb in text_records_z:
+        t_area = max(1.0, float(tb[2]) * float(tb[3]))
+        occluded = False
+        for sname, sz, sb in opaque_shape_boxes_z:
+            if sz <= tz:
+                continue
+            ov_st = _overlap(tb, sb)
+            if ov_st >= 0.18 * t_area and min(float(sb[2]), float(sb[3])) >= 12.0:
+                occluded = True
+                break
+        if not occluded:
+            for pname, pz, px, py, pw_p, ph_p, pa_arr in pic_alpha_records_z:
+                if pz <= tz or _overlap(tb, [px, py, pw_p, ph_p]) < 0.18 * t_area:
+                    continue
+                ox0 = max(0, int(round(tb[0] - px)))
+                oy0 = max(0, int(round(tb[1] - py)))
+                ox1 = min(pw_p, int(round(tb[0] + tb[2] - px)))
+                oy1 = min(ph_p, int(round(tb[1] + tb[3] - py)))
+                if ox1 > ox0 and oy1 > oy0:
+                    covered_px = int((pa_arr[oy0:oy1, ox0:ox1] >= 180).sum())
+                    if covered_px >= 0.20 * t_area:
+                        occluded = True
+                        break
+        if occluded:
+            occluded_text_names.append(tname)
+
+    exploded_view = {
+        'nogrp_lock_count': nogrp_lock_count,
+        'ghost_png_count': len(ghost_names),
+        'ghost_png_names': ghost_names,
+        'washed_out_asset_count': len(washed_names),
+        'washed_out_asset_names': washed_names,
+        'text_punch_hole_count': len(punch_names),
+        'text_punch_hole_names': punch_names,
+        'occluded_text_count': len(occluded_text_names),
+        'occluded_text_names': occluded_text_names,
+    }
+    return {'slide_count': len(parts), 'objects': objects, 'owner': owner, 'owner_z': owner_z, 'exploded_view': exploded_view}
 
 
 def content_mask(source: np.ndarray, std_threshold: float = 6.0) -> np.ndarray:
@@ -372,9 +548,18 @@ def _is_logo_ocr_line(ln: dict, lb: list[float], image_size: tuple[int, int] | N
 
 
 def text_metrics(objects: list[dict], ocr_lines: list[dict], min_score: float = 0.5, *,
-                 image_size: tuple[int, int] | None = None) -> dict:
+                 image_size: tuple[int, int] | None = None,
+                 ui_boxes: list[list[float]] | None = None) -> dict:
     """Match independent OCR lines to native text frames by spatial overlap and wording."""
     natives = _native_fields(objects)
+    compact_icon_boxes = [
+        o['bbox'] for o in objects
+        if o.get('class') in ('asset', 'image')
+        and len(o.get('bbox') or []) == 4
+        and float(o['bbox'][2]) <= 220.0
+        and float(o['bbox'][3]) <= 220.0
+        and not any(k in str(o.get('name') or '').lower() for k in ('source-plate', 'bg-clean', 'clean-plate', 'background'))
+    ]
     lines = [ln for ln in ocr_lines if _norm(ln.get('text')) and ln.get('score', 1.0) >= min_score]
     total_chars = sum(len(_norm(ln['text'])) for ln in lines)
     matched_chars = 0.0
@@ -383,36 +568,65 @@ def text_metrics(objects: list[dict], ocr_lines: list[dict], min_score: float = 
     non_logo_matched = 0
     non_logo_chars = 0
     non_logo_matched_chars = 0.0
+    short_total = 0
+    short_exact_matched = 0
+    truncated_short_texts = []
     ious = []
     rows = []
     for ln in lines:
         ref = _norm(ln['text'])
         lb = [float(v) for v in ln['bbox']]
         is_logo = _is_logo_ocr_line(ln, lb, image_size)
-        if not is_logo:
+        in_embedded_ui = bool(ui_boxes) and any(
+            _overlap(lb, ub) >= 0.70 * max(1.0, lb[2] * lb[3]) for ub in ui_boxes
+        )
+        in_icon_glyph = bool(compact_icon_boxes) and any(
+            _overlap(lb, ib) >= 0.55 * max(1.0, lb[2] * lb[3]) for ib in compact_icon_boxes
+        )
+        excluded_from_non_logo = is_logo or in_embedded_ui
+        if not excluded_from_non_logo:
             non_logo_total += 1
             non_logo_chars += len(ref)
+        ref_core = ref.strip('•·●▪◆▶➤|丨｜')
+        is_short_core = (
+            (not excluded_from_non_logo)
+            and not (in_icon_glyph and len(ref_core) <= 3)
+            and (2 <= len(ref_core) <= 6)
+            and any(c.isalnum() for c in ref_core)
+        )
+        if is_short_core:
+            short_total += 1
         best, best_ratio, best_iou = None, 0.0, 0.0
+        exact_short_hit = False
         for nat in natives:
             ov = _overlap(lb, nat['bbox'])
-            if ov <= 0.3 * lb[2] * lb[3]:
+            if ov <= 0.25 * lb[2] * lb[3]:
                 continue
             cand = _norm(nat['text'])
+            if is_short_core and ref_core in cand:
+                exact_short_hit = True
+            if ov <= 0.3 * lb[2] * lb[3]:
+                continue
             # Partial match: a merged paragraph frame contains this OCR line.
             matcher = SequenceMatcher(None, ref, cand, autojunk=False)
             ratio = sum(block.size for block in matcher.get_matching_blocks()) / max(1, len(ref))
             if ratio > best_ratio:
                 union = lb[2] * lb[3] + nat['bbox'][2] * nat['bbox'][3] - ov
                 best, best_ratio, best_iou = nat, ratio, ov / max(1.0, union)
+        if is_short_core:
+            if exact_short_hit:
+                short_exact_matched += 1
+            else:
+                truncated_short_texts.append({'ocr_text': ln['text'], 'matched_text': best['text'] if best else None, 'bbox': lb})
         if best is not None and best_ratio >= 0.5:
             matched_lines += 1
             matched_chars += best_ratio * len(ref)
             ious.append(best_iou)
-            if not is_logo:
+            if not excluded_from_non_logo:
                 non_logo_matched += 1
                 non_logo_matched_chars += best_ratio * len(ref)
         rows.append({'ocr_text': ln['text'], 'bbox': lb, 'matched_object': best['name'] if best else None,
-                     'char_ratio': round(best_ratio, 3), 'is_logo': is_logo})
+                     'char_ratio': round(best_ratio, 3), 'is_logo': is_logo, 'in_embedded_ui': in_embedded_ui})
     return {
         'reference': 'independent OCR lines (not a human inventory)',
         'ocr_lines': len(lines),
@@ -426,18 +640,55 @@ def text_metrics(objects: list[dict], ocr_lines: list[dict], min_score: float = 
         'non_logo_matched_lines': non_logo_matched,
         'non_logo_line_recall': round(non_logo_matched / non_logo_total, 4) if non_logo_total else None,
         'non_logo_char_recall': round(non_logo_matched_chars / non_logo_chars, 4) if non_logo_chars else None,
+        'short_text_count': short_total,
+        'short_text_exact_matched': short_exact_matched,
+        'short_text_exact_recall': round(short_exact_matched / short_total, 4) if short_total else None,
+        'truncated_short_texts': truncated_short_texts[:30],
         'mean_frame_iou': round(float(np.mean(ious)), 4) if ious else None,
-        'unmatched': [r for r in rows if r['matched_object'] is None][:50],
+        'unmatched': [r for r in rows if r['matched_object'] is None and not r['in_embedded_ui']][:50],
     }
 
 
 def score_page(source_path: str | Path, pptx_path: str | Path, *, render_path: str | Path | None = None,
-               ocr: dict | None = None, slide: int = 1, checks: dict | None = None) -> dict:
+               ocr: dict | None = None, slide: int = 1, checks: dict | None = None,
+               ui_boxes: list[list[float]] | None = None,
+               scenery_mask_boxes: list[list[float]] | None = None,
+               protect_boxes: list[list[float]] | None = None) -> dict:
     source = np.asarray(Image.open(source_path).convert('RGB'))
     height, width = source.shape[:2]
     inspected = inspect_pptx(pptx_path, (width, height), slide)
     owner = inspected['owner']
-    content = content_mask(source)
+    raw_content = content_mask(source)
+    content = raw_content
+    raw_plate_frac: float | None = None
+    scenery_excluded_frac: float | None = None
+    if scenery_mask_boxes:
+        scenery_m = np.zeros((height, width), dtype=bool)
+        for sb in scenery_mask_boxes:
+            if not sb or len(sb) != 4:
+                continue
+            sx0 = max(0, int(round(float(sb[0]))))
+            sy0 = max(0, int(round(float(sb[1]))))
+            sx1 = min(width, int(round(float(sb[0]) + float(sb[2]))))
+            sy1 = min(height, int(round(float(sb[1]) + float(sb[3]))))
+            if sx1 > sx0 and sy1 > sy0:
+                scenery_m[sy0:sy1, sx0:sx1] = True
+        protect_m = np.zeros((height, width), dtype=bool)
+        for pb in (protect_boxes or ()):
+            if not pb or len(pb) != 4:
+                continue
+            px0 = max(0, int(round(float(pb[0]))) - 4)
+            py0 = max(0, int(round(float(pb[1]))) - 4)
+            px1 = min(width, int(round(float(pb[0]) + float(pb[2]))) + 4)
+            py1 = min(height, int(round(float(pb[1]) + float(pb[3]))) + 4)
+            if px1 > px0 and py1 > py0:
+                protect_m[py0:py1, px0:px1] = True
+        effective_scenery = scenery_m & (~protect_m)
+        raw_total = float(max(1, raw_content.sum()))
+        plate_cls_idx = CLASSES.index('plate')
+        raw_plate_frac = round(float(((owner == plate_cls_idx) & raw_content).sum()) / raw_total, 4)
+        scenery_excluded_frac = round(float((raw_content & effective_scenery).sum()) / raw_total, 4)
+        content = raw_content & (~effective_scenery)
     total = float(width * height)
     content_total = float(max(1, content.sum()))
     area = {c: round(float((owner == i).sum()) / total, 4) for i, c in enumerate(CLASSES)}
@@ -472,6 +723,9 @@ def score_page(source_path: str | Path, pptx_path: str | Path, *, render_path: s
             'Measurements only: not human, WPS or publication acceptance.',
         ],
     }
+    if raw_plate_frac is not None:
+        result['raster_plate_content_fraction_raw'] = raw_plate_frac
+        result['scenery_excluded_content_fraction'] = scenery_excluded_frac
     result['movable_asset_fraction'] = None
     if checks is not None:
         digest = hashlib.sha256(Path(pptx_path).read_bytes()).hexdigest()
@@ -505,7 +759,8 @@ def score_page(source_path: str | Path, pptx_path: str | Path, *, render_path: s
         result.update(non_logo_reference_lines=count, non_logo_matched_lines=hits,
                       non_logo_native_line_recall=round(hits/count,4) if count else None)
     if ocr is not None:
-        result['text'] = text_metrics(inspected['objects'], ocr.get('lines', []), image_size=(width, height))
+        result['text'] = text_metrics(inspected['objects'], ocr.get('lines', []), image_size=(width, height), ui_boxes=ui_boxes)
+    result['exploded_view'] = inspected['exploded_view']
     result['objects'] = inspected['objects']
     return result
 

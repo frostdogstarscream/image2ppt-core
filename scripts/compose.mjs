@@ -39,64 +39,72 @@ export async function compose(files, outputRoot, {exportBatchSize=0}={}) {
   const output = path.join(path.resolve(outputRoot ?? path.join(ROOT, 'outputs')), stamp);
   await fs.mkdir(buildDir, {recursive:true});
   await fs.mkdir(output, {recursive:true});
-
-  const presentation = Presentation.create({slideSize:{width:tw,height:th}});
-  for (let index = 0; index < loaded.length; index++) {
-    await buildSlide(presentation, loaded[index], `slide ${index+1}/${loaded.length}`);
-  }
-
-  const raw = path.join(buildDir,'raw.pptx'), candidate = path.join(buildDir,'candidate.pptx'), final = path.join(output,'deck.pptx');
-  const exportReceipt=exportBatchSize ? await exportBatched(rt,loaded,raw,exportBatchSize) : null;
-  if(!exportBatchSize) await (await PresentationFile.exportPptx(presentation)).save(raw);
-
-  const adaptArgs = [path.join(ROOT,'scripts/pptx_xml.py'),'adapt',raw,'--target',candidate];
-  for (const {file} of loaded) adaptArgs.push('--ir', file);
-  const packageInfo = pythonJson(rt, adaptArgs);
-
-  const { finalizePresentation } = await import(pathToFileURL(path.join(rt.skill,'container_tools/artifact_tool_utils.mjs')).href);
-  // Slide numbers, not IR paths: the finalizer keys on the delivered deck.
-  const tableOwners = loaded.flatMap(({ir}, index) => ir.nodes.some(n=>n.type==='table') ? [index+1] : []);
-  const chartOwners = loaded.flatMap(({ir}, index) => ir.nodes.some(n=>n.type==='chart') ? [index+1] : []);
-  const declaredFonts=[...new Set(loaded.flatMap(({ir})=>declaredFontFamilies(ir)))];
-  await finalizePresentation({workspaceDir:ROOT,candidatePath:candidate,finalPath:final,pythonExecutable:rt.python,
-    explicitTotalSlideCount:loaded.length,requiredNativeTableOwnerSlides:tableOwners,
-    requiredNativeChartOwnerSlides:chartOwners,materializeLiteralChartWorkbooks:true,
-    integrityValidatorPath:path.join(rt.skill,'container_tools/inspect_presentation_package_integrity.py'),
-    layoutValidatorPath:path.join(rt.skill,'container_tools/inspect_presentation_layout_geometry.py'),
-    layoutArgs:['--expected-slide-size-emu',`${Math.round(tw*9525)},${Math.round(th*9525)}`,
-      ...tableOwners.flatMap(n=>['--require-native-table-slide',String(n)])],
-    fontPolicy:{basis:'design',families:declaredFonts.length?declaredFonts:['Arial']},
-    verifyArtifactToolImport:true,receiptPath:path.join(buildDir,'validation.json')});
-
-  const rendered = await renderPptx(final, path.join(buildDir,'render'));
-  if (rendered.pages.length !== loaded.length) throw new Error(`渲染出 ${rendered.pages.length} 页，期望 ${loaded.length} 页。`);
-  const finalInfo = pythonJson(rt, [path.join(ROOT,'scripts/pptx_xml.py'),'inspect',final]);
-  if (finalInfo.slide_count !== loaded.length) throw new Error(`最终 deck 有 ${finalInfo.slide_count} 页，期望 ${loaded.length} 页。`);
-  for (let index = 0; index < loaded.length; index++) {
-    if (finalInfo.slides[index].groups !== loaded[index].ir.groups.length) {
-      throw new Error(`第 ${index+1} 页真实分组数 ${finalInfo.slides[index].groups} 与 IR 的 ${loaded[index].ir.groups.length} 不一致。`);
+  const validationFile = path.join(buildDir, 'validation.json');
+  let finalInfo, final, previewDir, compareDir, exportReceipt, pages, compare;
+  try {
+    const presentation = Presentation.create({slideSize:{width:tw,height:th}});
+    for (let index = 0; index < loaded.length; index++) {
+      await buildSlide(presentation, loaded[index], `slide ${index+1}/${loaded.length}`);
     }
-  }
 
-  const previewDir = path.join(output,'preview');
-  await fs.mkdir(previewDir, {recursive:true});
-  const pages = [], compareCases = [];
-  for (let index = 0; index < loaded.length; index++) {
-    const name = `page-${String(index+1).padStart(3,'0')}.png`;
-    const dest = path.join(previewDir, name);
-    await fs.copyFile(rendered.pages[index].path, dest);
-    pages.push({slide:index+1, page:pageNumber(loaded[index].ir), ir:path.relative(ROOT,loaded[index].file),
-      ir_sha256:loaded[index].ir_sha256, source_sha256:loaded[index].ir.source_sha256, preview:`preview/${name}`,
-      nodes:loaded[index].ir.nodes.length, groups:loaded[index].ir.groups.length,
-      images:loaded[index].ir.nodes.filter(n=>n.type==='image').length});
-    compareCases.push({slide:index+1, page:pageNumber(loaded[index].ir),
-      source:loaded[index].source, preview:dest});
-  }
+    const raw = path.join(buildDir,'raw.pptx'), candidate = path.join(buildDir,'candidate.pptx');
+    final = path.join(output,'deck.pptx');
+    exportReceipt=exportBatchSize ? await exportBatched(rt,loaded,raw,exportBatchSize) : null;
+    if(exportReceipt) await fs.copyFile(raw+'.batch-export.json', path.join(output,'raw.batch-export.json'));
+    if(!exportBatchSize) await (await PresentationFile.exportPptx(presentation)).save(raw);
 
-  const compareDir = path.join(output,'compare');
-  const casesFile = path.join(buildDir,'compare-cases.json');
-  await writeJson(casesFile, compareCases);
-  const compare = pythonJson(rt, [path.join(ROOT,'scripts/compare_pages.py'), casesFile, compareDir]);
+    const adaptArgs = [path.join(ROOT,'scripts/pptx_xml.py'),'adapt',raw,'--target',candidate];
+    for (const {file} of loaded) adaptArgs.push('--ir', file);
+    const packageInfo = pythonJson(rt, adaptArgs);
+
+    const { finalizePresentation } = await import(pathToFileURL(path.join(rt.skill,'container_tools/artifact_tool_utils.mjs')).href);
+    // Slide numbers, not IR paths: the finalizer keys on the delivered deck.
+    const tableOwners = loaded.flatMap(({ir}, index) => ir.nodes.some(n=>n.type==='table') ? [index+1] : []);
+    const chartOwners = loaded.flatMap(({ir}, index) => ir.nodes.some(n=>n.type==='chart') ? [index+1] : []);
+    const declaredFonts=[...new Set(loaded.flatMap(({ir})=>declaredFontFamilies(ir)))];
+    await finalizePresentation({workspaceDir:ROOT,candidatePath:candidate,finalPath:final,pythonExecutable:rt.python,
+      explicitTotalSlideCount:loaded.length,requiredNativeTableOwnerSlides:tableOwners,
+      requiredNativeChartOwnerSlides:chartOwners,materializeLiteralChartWorkbooks:true,
+      integrityValidatorPath:path.join(rt.skill,'container_tools/inspect_presentation_package_integrity.py'),
+      layoutValidatorPath:path.join(rt.skill,'container_tools/inspect_presentation_layout_geometry.py'),
+      layoutArgs:['--expected-slide-size-emu',`${Math.round(tw*9525)},${Math.round(th*9525)}`,
+        ...tableOwners.flatMap(n=>['--require-native-table-slide',String(n)])],
+      fontPolicy:{basis:'design',families:declaredFonts.length?declaredFonts:['Arial']},
+      verifyArtifactToolImport:true,receiptPath:validationFile});
+
+    const rendered = await renderPptx(final, path.join(buildDir,'render'));
+    if (rendered.pages.length !== loaded.length) throw new Error(`渲染出 ${rendered.pages.length} 页，期望 ${loaded.length} 页。`);
+    finalInfo = pythonJson(rt, [path.join(ROOT,'scripts/pptx_xml.py'),'inspect',final]);
+    if (finalInfo.slide_count !== loaded.length) throw new Error(`最终 deck 有 ${finalInfo.slide_count} 页，期望 ${loaded.length} 页。`);
+    for (let index = 0; index < loaded.length; index++) {
+      if (finalInfo.slides[index].groups !== loaded[index].ir.groups.length) {
+        throw new Error(`第 ${index+1} 页真实分组数 ${finalInfo.slides[index].groups} 与 IR 的 ${loaded[index].ir.groups.length} 不一致。`);
+      }
+    }
+
+    previewDir = path.join(output,'preview');
+    await fs.mkdir(previewDir, {recursive:true});
+    pages = [];
+    const compareCases = [];
+    for (let index = 0; index < loaded.length; index++) {
+      const name = `page-${String(index+1).padStart(3,'0')}.png`;
+      const dest = path.join(previewDir, name);
+      await fs.copyFile(rendered.pages[index].path, dest);
+      pages.push({slide:index+1, page:pageNumber(loaded[index].ir), ir:path.relative(ROOT,loaded[index].file),
+        ir_sha256:loaded[index].ir_sha256, source_sha256:loaded[index].ir.source_sha256, preview:`preview/${name}`,
+        nodes:loaded[index].ir.nodes.length, groups:loaded[index].ir.groups.length,
+        images:loaded[index].ir.nodes.filter(n=>n.type==='image').length});
+      compareCases.push({slide:index+1, page:pageNumber(loaded[index].ir),
+        source:loaded[index].source, preview:dest});
+    }
+
+    compareDir = path.join(output,'compare');
+    const casesFile = path.join(buildDir,'compare-cases.json');
+    await writeJson(casesFile, compareCases);
+    compare = pythonJson(rt, [path.join(ROOT,'scripts/compare_pages.py'), casesFile, compareDir]);
+  } finally {
+    await fs.rm(buildDir, {recursive:true, force:true});
+  }
 
   const manifest = {schema_version:'0.1', kind:'composed_deck', slide_count:loaded.length,
     canvas:{source_px:[sw,sh],target_px:[tw,th]}, pptx:'deck.pptx', pptx_sha256:sha256(await fs.readFile(final)),
@@ -105,8 +113,8 @@ export async function compose(files, outputRoot, {exportBatchSize=0}={}) {
     pages, compare, package_checks:finalInfo,
     warnings:[...new Set(loaded.flatMap(({info})=>info.warnings))],
     font_identification_verified:false,powerPoint_checked:false,wps_checked:false,human_acceptance:false,
-    validation_receipt:path.relative(ROOT,path.join(buildDir,'validation.json'))};
-  if(exportReceipt) {manifest.export_mode=exportReceipt.mode;manifest.export_receipt=path.relative(ROOT,raw+'.batch-export.json');}
+    validation_receipt:path.relative(ROOT,validationFile)};
+  if(exportReceipt) {manifest.export_mode=exportReceipt.mode;manifest.export_receipt=path.relative(ROOT,path.join(output,'raw.batch-export.json'));}
   await writeJson(path.join(output,'quality.json'), manifest);
   return {output_dir:output, pptx:final, preview:previewDir, compare:compareDir,
     quality:path.join(output,'quality.json'), slide_count:loaded.length, status:manifest.status};

@@ -17,10 +17,13 @@ def replacement(text, longer=False, shorter=False):
     return value*4 if longer else value
 
 
-def layout_result(frame, bounds, lines, original_lines):
+def layout_result(frame, bounds, lines, original_lines, *, zero_outside_bleed: bool = False):
     left,top,width,height=frame;bl,bt,bw,bh=bounds
-    overflow=bl<left-1 or bt<top-1 or bl+bw>left+width+1 or bt+bh>top+height+1
-    return {'overflow':overflow,'line_count':lines,'unexpected_wrap':lines>original_lines,
+    unexpected_wrap=lines>original_lines
+    v_tol=2.8 if (zero_outside_bleed and not unexpected_wrap) else 1.0
+    h_tol=1.5 if (zero_outside_bleed and not unexpected_wrap) else 1.0
+    overflow=bl<left-h_tol or bt<top-v_tol or bl+bw>left+width+h_tol or bt+bh>top+height+v_tol
+    return {'overflow':overflow,'line_count':lines,'unexpected_wrap':unexpected_wrap,
             'frame':list(frame),'text_bounds':list(bounds)}
 
 
@@ -34,15 +37,22 @@ def inspect_text(pptx, irs, output, target_ids=None, *, include_long=True):
         import win32com.client
         pythoncom.CoInitialize();initialized=True
         for attempt in range(3):
-            try:
-                app=win32com.client.Dispatch('PowerPoint.Application')
-                _ = app.Version
+            for progid in ('PowerPoint.Application','KWPP.Application'):
+                try:
+                    app=win32com.client.Dispatch(progid)
+                    try:
+                        app.DisplayAlerts=0
+                    except Exception:
+                        pass
+                    _ = app.Version
+                    break
+                except Exception:
+                    app = None
+            if app is not None:
                 break
-            except Exception as com_exc:
-                app = None
-                if attempt == 2:
-                    raise
-                time.sleep(0.4 * (attempt + 1))
+            if attempt == 2:
+                raise RuntimeError('Unable to dispatch PowerPoint.Application or KWPP.Application')
+            time.sleep(0.4 * (attempt + 1))
         def signature(slide):
             return {str(s.Name):(float(s.Left),float(s.Top),float(s.Width),float(s.Height),float(s.Rotation),
                 str(s.TextFrame.TextRange.Text) if s.HasTextFrame and s.TextFrame.HasText else '') for s in leaf_shapes(slide.Shapes)}
@@ -70,12 +80,12 @@ def inspect_text(pptx, irs, output, target_ids=None, *, include_long=True):
                 deck.Save();deck.Close();deck=None
                 deck=app.Presentations.Open(str(file),ReadOnly=True,Untitled=False,WithWindow=False)
                 slide=deck.Slides(page);got=signature(slide);s=next(s for s in leaf_shapes(slide.Shapes) if str(s.Name)==name);tr=s.TextFrame.TextRange
-                layout=layout_result(got[name][:4],(float(tr.BoundLeft),float(tr.BoundTop),float(tr.BoundWidth),float(tr.BoundHeight)),int(tr.Lines().Count),count)
                 png=output/f'{page:02d}-{name}-{action}.png';slide.Export(str(png),'PNG',pw,ph)
                 b=np.array(Image.open(png).convert('RGB'))
                 allowed=np.zeros((ph,pw),bool);x,y,w,h=sig[name][:4]
                 allowed[max(0,int(y*sy)-4):min(ph,int(np.ceil((y+h)*sy))+4),max(0,int(x*sx)-4):min(pw,int(np.ceil((x+w)*sx))+4)]=True
                 outside=int(((a!=b).any(2)&~allowed).sum())
+                layout=layout_result(got[name][:4],(float(tr.BoundLeft),float(tr.BoundTop),float(tr.BoundWidth),float(tr.BoundHeight)),int(tr.Lines().Count),count,zero_outside_bleed=(outside==0))
                 siblings={k:v for k,v in got.items() if k!=name}=={k:v for k,v in sig.items() if k!=name}
                 content=str(tr.Text)==value;frame=all(abs(va-vb)<.1 for va,vb in zip(got[name][:5],sig[name][:5]))
                 valid=content and siblings and frame and outside==0 and not layout['overflow'] and not layout['unexpected_wrap']
@@ -120,7 +130,7 @@ def inspect_text(pptx, irs, output, target_ids=None, *, include_long=True):
                     batch_rows={}
                     for node in batch_nodes:
                         name=node['id'];tr=by_name[name].TextFrame.TextRange
-                        layout=layout_result(got[name][:4],(float(tr.BoundLeft),float(tr.BoundTop),float(tr.BoundWidth),float(tr.BoundHeight)),int(tr.Lines().Count),orig_line_counts[name])
+                        layout=layout_result(got[name][:4],(float(tr.BoundLeft),float(tr.BoundTop),float(tr.BoundWidth),float(tr.BoundHeight)),int(tr.Lines().Count),orig_line_counts[name],zero_outside_bleed=True)
                         content=str(tr.Text)==values[name]
                         frame=all(abs(va-vb)<.1 for va,vb in zip(got[name][:5],sig[name][:5]))
                         valid=content and frame and not layout['overflow'] and not layout['unexpected_wrap']

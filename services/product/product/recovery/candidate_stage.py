@@ -216,17 +216,17 @@ def stage_background(trial_directory, graph, baseline_directory, fonts, output, 
     box = [x-3, y-3, w+6, h+6]
     bx, by, bw, bh = box
     context_protected=peer_protection(text,graph,source,np.zeros(source.shape[:2],bool),purpose='context',baseline_directory=baseline_directory)
-    from .region_candidates import _fallback_nonplanar_reference, _safe_background_model
+    from .region_candidates import _fallback_nonplanar_reference, _safe_background_model, _text_extra_colors, resolve_text_mask_evidence
     backing, _ = _safe_background_model(source, box, context_protected)
-    ink, _ = glyph_evidence(source, box, styles[text.style].color, backing)
-    original = np.zeros(source.shape[:2], bool)
-    original[by:by+bh, bx:bx+bw] = ink
     prov = saved.get('provenance') or {}
     reference_ctx = prov.get('background_context_width', 14)
     if type(reference_ctx) is not int or not 8 <= reference_ctx <= 128:
         raise ValueError('invalid source context width')
     allow_vert = bool(prov.get('allow_vertical_context') or (prov.get('fit') or {}).get('allow_vertical_context'))
     if (saved.get('reference_context') or {}).get('schema') == 'NonPlanarFallbackReference/1':
+        ink, _ = glyph_evidence(source, box, styles[text.style].color, backing, multi_color=True)
+        original = np.zeros(source.shape[:2], bool)
+        original[by:by+bh, bx:bx+bw] = ink
         reference, fit_report, _ = _fallback_nonplanar_reference(source, box, backing, original, layer_directory)
     elif allow_vert:
         reference, fit_report = fit_gradient(source, box, context_protected, context=reference_ctx, allow_vertical=True)
@@ -243,8 +243,16 @@ def stage_background(trial_directory, graph, baseline_directory, fonts, output, 
         if stripe is None:
             raise ValueError('scanline backing no longer corroborated')
         reference, fit_report = stripe
-    completion = TextMaskCompletion.analyze(source, original, protected, box, reference,
-                                             glyph_height=styles[text.style].size_px)
+    original, protected, completion = resolve_text_mask_evidence(
+        source,
+        box,
+        styles[text.style].color,
+        styles[text.style].size_px,
+        backing,
+        protected,
+        reference,
+        extra_colors=_text_extra_colors(text, graph),
+    )
     selected = np.array(Image.open(trial_directory/'mask.png').convert('L'))
     if saved['mask_variant']=='source_authorized_subset':
         if not np.isin(selected,[0,255]).all() or selected.shape!=source.shape[:2]:

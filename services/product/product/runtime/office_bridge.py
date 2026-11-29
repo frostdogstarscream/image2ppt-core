@@ -50,7 +50,7 @@ def unpack(data, target):
                 raise ValueError('Office packet hash mismatch')
 
 
-def submit(job, pptx, irs, directory, timeout=1800, *, target_ids=None):
+def submit(job, pptx, irs, directory, timeout=1800, *, target_ids=None, actions=None):
     directory = Path(directory)
     request = directory/'worker-request'
     request.mkdir(parents=True)
@@ -60,6 +60,8 @@ def submit(job, pptx, irs, directory, timeout=1800, *, target_ids=None):
     req_payload = {'irs': [f'page-{i}/slideir.json' for i in range(len(irs))]}
     if target_ids is not None:
         req_payload['target_ids'] = sorted(set(target_ids))
+    if actions is not None:
+        req_payload['actions'] = list(actions)
     write(request/'request.json', req_payload)
     pack(request, directory/'input.zip')
     write(directory/'worker-state.json', {'status': 'QUEUED', 'created': time.time(),
@@ -77,6 +79,10 @@ def submit(job, pptx, irs, directory, timeout=1800, *, target_ids=None):
             result['office_directory'] = str(directory/'worker-result/check/office')
             result['files'] = {str(p): digest(p) for p in (directory/'worker-result').rglob('*') if p.is_file()}
             write(directory/'checks.json', result)
+            for tmp_zip in (directory/'input.zip', directory/'output.zip'):
+                if tmp_zip.is_file():
+                    tmp_zip.unlink()
+            shutil.rmtree(request, ignore_errors=True)
             return result
         time.sleep(.5)
     return {'status': 'UNKNOWN', 'failure': 'OFFICE_WORKER_TIMEOUT'}
@@ -123,7 +129,13 @@ def execute_ticket(client,ticket,run,binding):
     if any(not p.is_relative_to(run/'input') for p in irs):
         raise ValueError('Office IR escaped packet')
     target_ids = request.get('target_ids')
-    result=check_local(run/'input/input.pptx',irs,run/'output/check',**({'target_ids':target_ids} if target_ids is not None else {}))
+    actions = request.get('actions')
+    kwargs = {}
+    if target_ids is not None:
+        kwargs['target_ids'] = target_ids
+    if actions is not None:
+        kwargs['actions'] = tuple(actions)
+    result=check_local(run/'input/input.pptx',irs,run/'output/check',**kwargs)
     for probe_file in list((run/'output/check').rglob('*')):
         if not probe_file.is_file():
             continue
@@ -174,6 +186,7 @@ def worker(url, token, root, once=False):
             run = root/secrets.token_hex(16)
             try:
                 execute_ticket(client,ticket,run,binding)
+                shutil.rmtree(run, ignore_errors=True)
             except Exception as exc:
                 # Retain the leased packet without redispatching an uncertain edit.
                 write(run/'unknown.json',{'status':'UNKNOWN','ticket':ticket['ticket'],

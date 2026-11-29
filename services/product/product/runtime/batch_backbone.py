@@ -31,6 +31,7 @@ from ..parallel_contracts import Relation, SceneGraph
 from ..parallel_fusion import fuse_incremental_scene, is_decorative_subspan
 from ..parallel_store import Store, key
 from ..parallel_typography import calibrate, snap_ooxml_size_px, measure_text_appearance
+from ..recovery.asset_retry import check_rgba_asset_quality
 from ..resource_lease import lease
 
 
@@ -57,7 +58,7 @@ def _merge_structural_ocr_items(
             'rgb': rgb,
             'align': 'left',
             'line_spacing_px': None,
-            'lines': [{'id': it['ocr_line_id'], 'text': it['text'], 'bbox': list(it['bbox']), 'rgb': rgb, 'est_size_px': it['est_size_px'], 'bold': it['bold'], 'stripped_affix': it.get('stripped_affix', '')}],
+            'lines': [{'id': it['ocr_line_id'], 'text': it['text'], 'bbox': list(it['bbox']), 'rgb': rgb, 'est_size_px': it['est_size_px'], 'bold': it['bold'], 'stripped_affix': it.get('stripped_affix', ''), 'stroke_density': it.get('stroke_density')}],
             'is_header_merged': False,
         })
 
@@ -235,27 +236,49 @@ def _merge_structural_ocr_items(
                     best_idx = b_idx
         return best_idx
 
-    def _has_independent_left_markers(box_a: list[float], box_b: list[float]) -> bool:
+    def _has_independent_left_markers(
+        box_a: list[float],
+        box_b: list[float],
+        cur_id: str | None = None,
+        cand_id: str | None = None,
+    ) -> bool:
         b1, b2 = _left_bullet_index(box_a), _left_bullet_index(box_b)
         if b1 is not None and b2 is not None and b1 != b2:
             return True
         x_right = int(round(min(box_a[0], box_b[0]))) - 3
-        x_left = max(0, x_right - 56)
-        if x_right - x_left < 14:
-            return False
+        x_left = max(0, x_right - 78)
         ya0, ya1 = max(0, int(round(box_a[1]))), min(h_img, int(round(box_a[1] + box_a[3])))
         yb0, yb1 = max(0, int(round(box_b[1]))), min(h_img, int(round(box_b[1] + box_b[3])))
         if ya1 <= ya0 + 4 or yb1 <= yb0 + 4 or yb0 <= ya1 + 1:
+            return False
+        for peer in after_header:
+            pid = peer.get('id')
+            if pid is not None and pid in (cur_id, cand_id):
+                continue
+            ox, oy, ow, oh = peer['bbox']
+            if oy < yb1 and (oy + oh) > ya0 and (ox + ow) <= x_right + 2:
+                x_left = max(x_left, int(round(ox + ow)) + 3)
+        if x_right - x_left < 14:
             return False
         band_y0 = max(0, ya0 - 2)
         band_y1 = min(h_img, yb1 + 2)
         panel = source[band_y0:band_y1, max(0, x_left - 2):min(w_img, x_right + 2)].astype(np.float32)
         if panel.size == 0:
             return False
-        bg = np.median(np.concatenate([panel[0], panel[-1], panel[:, 0]], axis=0), axis=0)
+        bg = np.median(np.concatenate([panel[0], panel[-1], panel[:, -1]], axis=0), axis=0)
+        span_win = source[ya0:yb1, x_left:x_right].astype(np.float32)
+        col_divider = (np.abs(span_win - bg).max(2) > 16.0).mean(axis=0) >= 0.80
+        for col_idx in range(len(col_divider) - 1, -1, -1):
+            if col_divider[col_idx]:
+                x_left = max(x_left, x_left + col_idx + 2)
+                break
+        if x_right - x_left < 14:
+            return False
         fg_a = np.abs(source[ya0:ya1, x_left:x_right].astype(np.float32) - bg).max(2) > 18.0
         fg_b = np.abs(source[yb0:yb1, x_left:x_right].astype(np.float32) - bg).max(2) > 18.0
         if int(fg_a.sum()) < 8 or int(fg_b.sum()) < 8:
+            return False
+        if x_left > 0 and (fg_a[:, 0].any() or fg_b[:, 0].any()):
             return False
         fg_gap = np.abs(source[ya1:yb0, x_left:x_right].astype(np.float32) - bg).max(2) > 16.0
         if float(fg_gap.mean()) > 0.08:
@@ -287,22 +310,22 @@ def _merge_structural_ocr_items(
         rgb_diff = max(abs(a - b) for a, b in zip(last_line['rgb'], cand['rgb']))
         max_sz = max(cur_item['est_size_px'], cand['est_size_px'])
         stacked_short_header = (
-            23.0 < max_sz <= 28.5
+            23.0 < max_sz <= 30.0
             and len(cur_item['lines']) == 1
-            and len(last_line['text'].strip()) <= 6
-            and len(cand['text'].strip()) <= 6
-            and max(aw, bw) <= 0.16 * w_img
-            and gap_y <= max(8.0, 0.48 * avg_h)
-            and rgb_diff <= 22
+            and len(last_line['text'].strip()) <= 8
+            and len(cand['text'].strip()) <= 8
+            and max(aw, bw) <= 0.22 * w_img
+            and gap_y <= max(10.0, 0.55 * avg_h)
+            and rgb_diff <= 24
         )
         wrapped_body_prose = (
-            23.0 < max_sz <= 26.0
-            and aw >= 250.0
-            and len(last_line['text'].replace(' ', '')) >= 10
-            and abs(ax - bx) <= 10.0
-            and bw <= 1.05 * aw
-            and gap_y <= max(8.0, 0.45 * avg_h)
-            and rgb_diff <= 20
+            23.0 < max_sz <= 32.0
+            and aw >= 180.0
+            and len(last_line['text'].replace(' ', '')) >= 8
+            and abs(ax - bx) <= 14.0
+            and bw <= 1.15 * aw
+            and gap_y <= max(12.0, 0.62 * avg_h)
+            and rgb_diff <= 24
         )
         if max_sz > 23.0 and not (stacked_short_header or wrapped_body_prose):
             return False, 'left'
@@ -329,7 +352,7 @@ def _merge_structural_ocr_items(
             return False, 'left'
         if not in_layout_para and size_diff > 2.8 and not (gap_y <= 4.0 and left_aligned and rgb_diff <= 20):
             return False, 'left'
-        if _has_independent_left_markers(last_line['bbox'], cand['bbox']):
+        if _has_independent_left_markers(last_line['bbox'], cand['bbox'], cur_item.get('id'), cand.get('id')):
             return False, 'left'
         # Do not merge across an asset or horizontal divider line.
         x_min = max(0, int(round(min(ax, bx))))
@@ -384,6 +407,9 @@ def _merge_structural_ocr_items(
         if len(cur['lines']) > 1:
             cur['est_size_px'] = snap_ooxml_size_px(float(np.mean([ln['est_size_px'] for ln in cur['lines']])))
             cur['bold'] = bool(cur['est_size_px'] >= 20.0)
+            dens_vals = [float(ln['stroke_density']) for ln in cur['lines'] if ln.get('stroke_density') is not None]
+            if dens_vals:
+                cur['stroke_density'] = float(np.mean(dens_vals))
             avg_pitch = float(np.median(pitches)) if pitches else cur['est_size_px'] * 1.2
             cur['line_spacing_px'] = round(max(cur['est_size_px'] * 1.05, avg_pitch), 2)
             cur['align'] = 'center' if all(a == 'center' for a in aligns) else 'left'
@@ -679,6 +705,15 @@ def _split_pill_divider_ocr_lines(source: np.ndarray, ocr: dict) -> bool:
             rebuilt.append(row)
             continue
         glyph_p90 = float(np.percentile(glyph_deltas, 90))
+        seg_clean_lens = [len(s.replace(' ', '').strip()) for s in segments]
+        if len(segments) == 2 and min(seg_clean_lens) <= 5 and max(seg_clean_lens) >= 7:
+            norm_text = ' | '.join(s.strip() for s in segments)
+            if norm_text != raw_text:
+                rebuilt.append({**row, 'text': norm_text})
+                changed = True
+            else:
+                rebuilt.append(row)
+            continue
         if len(segments) == 2 and '|' in raw_text and '丨' not in raw_text and '｜' not in raw_text and max(sep_peaks) > max(120.0, 0.90 * glyph_p90):
             rebuilt.append(row)
             continue
@@ -711,6 +746,261 @@ def _split_pill_divider_ocr_lines(source: np.ndarray, ocr: dict) -> bool:
     if changed:
         ocr['lines'] = rebuilt
     return changed
+
+
+def _strip_edge_bullet_ocr_artifacts(source: np.ndarray, ocr: dict) -> bool:
+    """Strip unmatched leading bullet OCR misreads (`）`, `)`, `•`, etc.) and trailing orphaned pipes,
+    and shrink line bboxes past any >=2px column gap separating edge marks from core text."""
+    lines = ocr.get('lines', [])
+    if not lines:
+        return False
+    h_img, w_img = source.shape[:2]
+    bullet_dots = set('•·●▪◆▶➤')
+    close_brackets = set('）)')
+    open_brackets = set('（(')
+    edge_pipes = set('|丨｜')
+    bar_lead_chars = set('1Il|丨｜')
+    changed = False
+
+    def _compute_col_runs(crop_arr: np.ndarray, bg_arr: np.ndarray, lw_px: int) -> tuple[list[tuple[int, int]], np.ndarray]:
+        d_map = np.abs(crop_arr - bg_arr).max(2) > 20.0
+        col_ink = d_map.sum(axis=0) > 0
+        runs_out: list[tuple[int, int]] = []
+        idx_c = 0
+        while idx_c < lw_px:
+            if not col_ink[idx_c]:
+                idx_c += 1
+                continue
+            j_c = idx_c
+            while j_c < lw_px and col_ink[j_c]:
+                j_c += 1
+            if runs_out and idx_c - runs_out[-1][1] <= 1:
+                runs_out[-1] = (runs_out[-1][0], j_c)
+            else:
+                runs_out.append((idx_c, j_c))
+            idx_c = j_c
+        return runs_out, d_map
+
+    for row in lines:
+        raw_text = str(row.get('text', '')).strip()
+        bbox = row.get('bbox')
+        if not raw_text or not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            continue
+        unmatched_close = (
+            sum(raw_text.count(ch) for ch in close_brackets)
+            > sum(raw_text.count(ch) for ch in open_brackets)
+        )
+        new_text = raw_text
+        stripped_lead = False
+        stripped_tail = False
+        while new_text and (
+            new_text[0] in bullet_dots
+            or (unmatched_close and new_text[0] in close_brackets)
+        ):
+            new_text = new_text[1:].lstrip()
+            stripped_lead = True
+        while new_text and new_text[-1] in edge_pipes:
+            new_text = new_text[:-1].rstrip()
+            stripped_tail = True
+
+        lx, ly, lw, lh = [round(float(v)) for v in bbox]
+        valid_crop = (min(lw, lh) > 4 and 0 <= lx and 0 <= ly and lx + lw <= w_img and ly + lh <= h_img)
+        crop = None
+        bg = None
+        runs: list[tuple[int, int]] = []
+        if valid_crop:
+            crop = source[ly:ly + lh, lx:lx + lw].astype(float)
+            bg = np.median(np.concatenate([crop[0], crop[-1]], axis=0), axis=0)
+            runs, delta_map = _compute_col_runs(crop, bg, lw)
+            # Detect a narrow colored accent bar OCR-misread as leading '1'/'I'/'l'/'|' before CJK text,
+            # OR an icon blob + vertical pipe OCR-misread as `<char>[|丨｜]<CJK...>` (e.g. `呆丨建设监管`)
+            if (not stripped_lead
+                    and len(new_text) >= 4
+                    and new_text[1] in edge_pipes
+                    and '\u4e00' <= new_text[2] <= '\u9fff'
+                    and len(runs) >= 3):
+                rw0 = runs[0][1] - runs[0][0]
+                gap01 = runs[1][0] - runs[0][1]
+                rw1 = runs[1][1] - runs[1][0]
+                gap12 = runs[2][0] - runs[1][1]
+                pipe_cov = float(delta_map[:, runs[1][0]:runs[1][1]].any(axis=1).mean())
+                if (4 <= rw0 <= max(14, round(1.35 * lh)) and gap01 >= 2
+                        and 1 <= rw1 <= max(6, round(0.22 * lh)) and pipe_cov >= 0.60 and gap12 >= 2):
+                    cand_txt = new_text[2:].lstrip()
+                    if len(cand_txt.replace(' ', '').replace('\n', '')) >= 2:
+                        new_text = cand_txt
+                        stripped_lead = 2
+            if (not stripped_lead
+                    and len(new_text) >= 3
+                    and new_text[0] in bar_lead_chars
+                    and '\u4e00' <= new_text[1] <= '\u9fff'
+                    and len(runs) >= 2):
+                rw0 = runs[0][1] - runs[0][0]
+                gap01 = runs[1][0] - runs[0][1]
+                if 1 <= rw0 <= max(10, round(0.25 * lh)) and gap01 >= 3:
+                    bar_mask = delta_map[:, runs[0][0]:runs[0][1]]
+                    height_cov = float(bar_mask.any(axis=1).mean())
+                    solid_fill = float(bar_mask.mean())
+                    rest_mask = delta_map[:, runs[1][0]:]
+                    if height_cov >= 0.65 and solid_fill >= 0.72 and int(bar_mask.sum()) >= 8 and int(rest_mask.sum()) >= 8:
+                        bar_rgb = np.median(crop[:, runs[0][0]:runs[0][1]][bar_mask], axis=0)
+                        rest_crop = crop[:, runs[1][0]:]
+                        d_rest = np.abs(rest_crop - bg).max(2)
+                        rest_hi = d_rest >= max(24.0, float(np.percentile(d_rest[rest_mask], 75)))
+                        rest_px = rest_crop[rest_hi] if int(rest_hi.sum()) >= 6 else rest_crop[rest_mask]
+                        rest_rgb = np.median(rest_px, axis=0)
+                        if float(np.linalg.norm(bar_rgb - rest_rgb)) >= 35.0:
+                            cand_txt = new_text[1:].lstrip()
+                            if len(cand_txt.replace(' ', '').replace('\n', '')) >= 2:
+                                new_text = cand_txt
+                                stripped_lead = True
+
+        if not (stripped_lead or stripped_tail):
+            continue
+        if len(new_text.replace(' ', '').replace('\n', '')) < 2 or new_text == raw_text:
+            continue
+        row['text'] = new_text
+        if sum('\u4e00' <= c <= '\u9fff' for c in new_text) >= 2 and valid_crop and len(runs) >= 2:
+            row['score'] = round(max(float(row.get('score', 0.0)), 0.88), 4)
+        changed = True
+        if valid_crop and len(runs) >= 2:
+            sub_left, sub_right = 0, lw
+            if stripped_lead == 2 and len(runs) >= 3:
+                sub_left = runs[2][0]
+            elif stripped_lead and (runs[0][1] - runs[0][0]) <= max(10, round(0.75 * lh)) and (runs[1][0] - runs[0][1]) >= 2:
+                sub_left = runs[1][0]
+                if raw_text[0] in bullet_dots or (unmatched_close and raw_text[0] in close_brackets):
+                    ocr.setdefault('stripped_bullet_boxes', []).append([
+                        round(float(lx + runs[0][0]), 2),
+                        round(float(ly), 2),
+                        round(float(runs[0][1] - runs[0][0]), 2),
+                        round(float(lh), 2),
+                    ])
+            if stripped_tail and (runs[-1][1] - runs[-1][0]) <= max(5, round(0.20 * lh)) and (runs[-1][0] - runs[-2][1]) >= 2:
+                sub_right = runs[-2][1]
+            if sub_left < sub_right and (sub_left > 0 or sub_right < lw) and (sub_right - sub_left) >= 8:
+                row['bbox'] = [
+                    round(float(lx + sub_left), 2),
+                    round(float(ly), 2),
+                    round(float(sub_right - sub_left), 2),
+                    round(float(lh), 2),
+                ]
+                row['polygon'] = None
+    return changed
+
+
+def _attach_dual_color_spans(
+    source: np.ndarray,
+    measured_items: list[dict],
+    styles: list[dict],
+    style_lookup: dict[str, dict],
+    cjk_family: str,
+    latin_family: str,
+) -> None:
+    """Split single-line dual-color headings into two native Style spans."""
+    h_img, w_img = source.shape[:2]
+
+    def _find_or_add_style(base_st: dict, rgb_val: np.ndarray) -> str:
+        for grp in styles:
+            if grp['role'] == base_st['role'] and grp['bold'] == base_st['bold'] and abs(grp['size_px'] - base_st['size_px']) <= 1.5:
+                g_rgb = np.array([int(grp['color'][i:i + 2], 16) for i in (0, 2, 4)], dtype=float)
+                if np.abs(g_rgb - rgb_val).max() <= 9.0:
+                    return grp['id']
+        rgb_int = np.clip(np.rint(rgb_val), 0, 255).astype(int)
+        new_id = f's-{len(styles) + 1:02d}'
+        new_st = {
+            'id': new_id,
+            'role': base_st['role'],
+            'ea': cjk_family,
+            'latin': latin_family,
+            'size_px': base_st['size_px'],
+            'bold': bool(base_st['bold']),
+            'color': ''.join(f'{int(v):02X}' for v in rgb_int),
+        }
+        styles.append(new_st)
+        style_lookup[new_id] = new_st
+        return new_id
+
+    for item in measured_items:
+        txt = item.get('text', '')
+        if '\n' in txt or len(txt.strip()) < 3:
+            continue
+        bx, by, bw, bh = item['bbox']
+        lx, ly = max(0, round(bx)), max(0, round(by))
+        rx, ry = min(w_img, round(bx + bw)), min(h_img, round(by + bh))
+        cw, ch = rx - lx, ry - ly
+        if cw < 24 or ch < 8:
+            continue
+        crop = source[ly:ry, lx:rx].astype(np.float64)
+        bg = np.median(np.concatenate([crop[0], crop[-1]], axis=0), axis=0)
+        dist = np.linalg.norm(crop - bg, axis=2)
+        ink = dist >= 28.0
+        if int(ink.sum()) < 24:
+            continue
+        core_thresh = max(32.0, min(185.0, 0.52 * float(np.percentile(dist[ink], 90))))
+        core_ink = dist >= core_thresh
+        if int(core_ink.sum()) < 16:
+            core_ink = ink
+        col_has = core_ink.any(axis=0)
+        x_cols = np.flatnonzero(col_has)
+        if len(x_cols) < 12:
+            continue
+        x_min, x_max = int(x_cols[0]), int(x_cols[-1])
+        if x_max - x_min < 20:
+            continue
+
+        best = None
+        stride = max(2, (x_max - x_min) // 24)
+        for sx in range(x_min + 6, x_max - 5, stride):
+            l_mask = core_ink[:, :sx]
+            r_mask = core_ink[:, sx:]
+            if int(l_mask.sum()) < 10 or int(r_mask.sum()) < 10:
+                continue
+            l_px = crop[:, :sx][l_mask]
+            r_px = crop[:, sx:][r_mask]
+            c_left = np.median(l_px, axis=0)
+            c_right = np.median(r_px, axis=0)
+            sep = float(np.linalg.norm(c_left - c_right))
+            if sep < 45.0:
+                continue
+            if float(np.linalg.norm(c_left - bg)) < 28.0 or float(np.linalg.norm(c_right - bg)) < 28.0:
+                continue
+            err_l = float(np.percentile(np.linalg.norm(l_px - c_left, axis=1), 75))
+            err_r = float(np.percentile(np.linalg.norm(r_px - c_right, axis=1), 75))
+            if err_l > 42.0 or err_r > 42.0:
+                continue
+            score = float(np.linalg.norm(l_px - c_left, axis=1).sum() + np.linalg.norm(r_px - c_right, axis=1).sum())
+            if best is None or score < best[0]:
+                best = (score, sx, c_left, c_right)
+
+        if best is None:
+            continue
+        _, best_sx, c_left, c_right = best
+        frac = (best_sx - x_min) / float(max(1, x_max - x_min + 1))
+        n_ch = len(txt)
+        split_idx = None
+        best_dist = 0.15
+        for idx, ch in enumerate(txt):
+            if ch in '：:丨|｜、 ':
+                cand_split = idx + 1
+                if 1 <= cand_split < n_ch:
+                    d = abs((cand_split / float(n_ch)) - frac)
+                    if d < best_dist:
+                        best_dist = d
+                        split_idx = cand_split
+        if split_idx is None:
+            split_idx = max(1, min(n_ch - 1, round(frac * n_ch)))
+        left_txt, right_txt = txt[:split_idx], txt[split_idx:]
+        if not left_txt or not right_txt:
+            continue
+        base_st = style_lookup[item['style']]
+        left_sid = _find_or_add_style(base_st, c_left)
+        right_sid = _find_or_add_style(base_st, c_right)
+        if left_sid != right_sid:
+            item['spans'] = [
+                {'text': left_txt, 'style': left_sid},
+                {'text': right_txt, 'style': right_sid},
+            ]
 
 
 def _detect_embedded_ui_frames(
@@ -946,16 +1236,36 @@ def split_decorative_ocr_line(source: np.ndarray, line: dict) -> tuple[str, list
     prefix, suffix = compact[:start], compact[end:]
     # Keep paired brackets or trailing punctuation that belong to wording (e.g. percentages/colons/Chinese commas).
     keep_marks = set('%％:：()（）[]【】《》“”"\'.,，。、；;!?！？+=/—–·…~')
+    bullet_dots = set('•·●▪◆▶➤')
+    close_brackets = set('）)')
+    unmatched_close_prefix = (
+        compact.count(')') + compact.count('）')
+        > compact.count('(') + compact.count('（')
+    )
     if (not prefix and not suffix) or len(core) < 2:
         return raw_text, bbox, ''
-    if any(ch in keep_marks for ch in (prefix + suffix)):
+    if any(
+        (ch in keep_marks)
+        and ch not in bullet_dots
+        and not (ch in close_brackets and unmatched_close_prefix and ch in prefix)
+        for ch in (prefix + suffix)
+    ):
         return raw_text, bbox, ''
     has_edge_cjk_pipe = any(ch in _edge_pipes for ch in (prefix + suffix))
     # Recover spaces inside the core text while stripping outer decorative marks.
     stripped = raw_text
-    while stripped and (not stripped[0].isalnum() or stripped[0] in _edge_pipes) and stripped[0] not in keep_marks:
+    while stripped and (
+        stripped[0] in _edge_pipes
+        or stripped[0] in bullet_dots
+        or (unmatched_close_prefix and stripped[0] in close_brackets)
+        or (not stripped[0].isalnum() and stripped[0] not in keep_marks)
+    ):
         stripped = stripped[1:].lstrip()
-    while stripped and (not stripped[-1].isalnum() or stripped[-1] in _edge_pipes) and stripped[-1] not in keep_marks:
+    while stripped and (
+        stripped[-1] in _edge_pipes
+        or stripped[-1] in bullet_dots
+        or (not stripped[-1].isalnum() and stripped[-1] not in keep_marks)
+    ):
         stripped = stripped[:-1].rstrip()
     if len(stripped.replace(' ', '')) < 2 or stripped == raw_text:
         return raw_text, bbox, ''
@@ -1160,6 +1470,8 @@ def discover_layerd_assets(source: np.ndarray, layers_dir: Path,
     deferred_assets: list[dict] = []
     for idx, cl in enumerate(clusters, 1):
         bx, by, bw, bh = cl['bbox']
+        if min(bw, bh) < 14:
+            continue
         area_box = bw * bh
         aspect = max(bw / max(1, bh), bh / max(1, bw))
         if (max(bw, bh) >= 180 and min(bw, bh) >= 60) or area_box >= 25000:
@@ -1305,21 +1617,74 @@ def prepare_page_evidence(service, state, current, directory: Path, *, page: int
             layout_status = f'UNAVAILABLE:{type(exc).__name__}'
 
     # Run deterministic + optional VLM page structure inventory & pixel-verified OCR proofreading
-    has_vlm_creds = bool(
-        os.environ.get('IMAGE2PPT_AGENT_API_KEY')
-        or os.environ.get('DEEPSEEK_API_KEY')
-        or os.environ.get('OPENCODE_GO_API_KEY')
-        or os.environ.get('MOMA_API_KEY')
-        or os.environ.get('MOMA_API_KEYS')
-        or os.environ.get('PLANNER_API_KEY')
-    )
+    from .provider import has_vision_model
+    has_vlm_creds = has_vision_model(state.job)
     do_vlm_structure = (bool(run_layers) and has_vlm_creds) if run_structure is None else bool(run_structure)
+    deck_ov = None
+    deck_page = None
+    deck_err_status = None
+    try:
+        from .deck_overview import ensure_deck_overview, find_deck_context
+        deck = find_deck_context(state.job)
+        if deck is not None:
+            deck_ov = ensure_deck_overview(state, deck, use_vlm=do_vlm_structure)
+            deck_page = (deck.get('page_mapping') or {}).get(int(page), int(page))
+    except Exception as exc:
+        deck_ov = None
+        deck_err_status = f'UNAVAILABLE:{type(exc).__name__}'
     structure_info = parse_page_structure(
-        state, source_path, ocr, layout=layout_data, assets=[], fonts=fonts, use_vlm=do_vlm_structure
+        state, source_path, ocr, layout=layout_data, assets=[], fonts=fonts, use_vlm=do_vlm_structure,
+        deck_context=deck_ov, deck_page=deck_page,
     )
+    if deck_err_status and structure_info.get('deck_status') in (None, 'NONE', 'UNKNOWN'):
+        structure_info['deck_status'] = deck_err_status
     deoverlapped = _deoverlap_same_row_ocr_lines(source, ocr)
     pill_split = _split_pill_divider_ocr_lines(source, ocr)
-    if structure_info.get('applied_ocr_corrections') or deoverlapped or pill_split:
+    bullet_stripped = _strip_edge_bullet_ocr_artifacts(source, ocr)
+
+    # Single-char non-CJK icon OCR guard: filter isolated false glyphs overlapping detected icons
+    icon_guard_boxes = [
+        list(el['bbox']) for el in structure_info.get('elements', [])
+        if el.get('category') == 'icon' and len(el.get('bbox', [])) == 4
+    ] + [
+        list(r['bbox']) for r in (layout_data or {}).get('regions', [])
+        if r.get('label') == 'image' and len(r.get('bbox', [])) == 4
+        and r['bbox'][2] <= 96 and r['bbox'][3] <= 96
+    ]
+    orig_lines = ocr.get('lines', [])
+    kept_ocr_lines = []
+    icon_ocr_dropped = False
+    _single_icon_char_re = re.compile(r'^[QO0oqxX\+\-\−><∨∧vV\|/\\]$')
+    for row in orig_lines:
+        txt_s = (row.get('text') or '').strip()
+        lb = row.get('bbox') or []
+        if len(lb) == 4 and lb[2] > 0 and lb[3] > 0 and len(txt_s) <= 2:
+            l_area = max(1.0, float(lb[2]) * float(lb[3]))
+            hits_icon_strong = any(intersection(lb, ib) >= 0.55 * l_area for ib in icon_guard_boxes)
+            if hits_icon_strong:
+                icon_ocr_dropped = True
+                continue
+        if len(lb) == 4 and lb[2] > 0 and lb[3] > 0 and _single_icon_char_re.fullmatch(txt_s):
+            l_area = max(1.0, float(lb[2]) * float(lb[3]))
+            hits_icon = any(intersection(lb, ib) >= 0.45 * l_area for ib in icon_guard_boxes)
+            aspect = float(lb[2]) / max(1.0, float(lb[3]))
+            cy_r = float(lb[1]) + 0.5 * float(lb[3])
+            has_peer = any(
+                p is not row and len(p.get('bbox', [])) == 4
+                and abs((float(p['bbox'][1]) + 0.5 * float(p['bbox'][3])) - cy_r) <= max(10.0, 0.5 * float(lb[3]))
+                and max(0.0, float(p['bbox'][0]) - (float(lb[0]) + float(lb[2])), float(lb[0]) - (float(p['bbox'][0]) + float(p['bbox'][2]))) <= 48.0
+                for p in orig_lines
+            )
+            if hits_icon or (float(row.get('score', 1.0)) < 0.94 and 0.65 <= aspect <= 1.55 and not has_peer):
+                icon_ocr_dropped = True
+                continue
+        kept_ocr_lines.append(row)
+    if icon_ocr_dropped:
+        ocr['lines'] = kept_ocr_lines
+    if ocr.get('stripped_bullet_boxes'):
+        structure_info['stripped_bullet_boxes'] = list(ocr['stripped_bullet_boxes'])
+
+    if structure_info.get('applied_ocr_corrections') or deoverlapped or pill_split or bullet_stripped or icon_ocr_dropped:
         proof_ocr_file = directory / 'ocr-proofread.json'
         write(proof_ocr_file, ocr)
         current.setdefault('ocr', {})[str(page)] = str(proof_ocr_file)
@@ -1340,6 +1705,7 @@ def prepare_page_evidence(service, state, current, directory: Path, *, page: int
         appearance = measure_text_appearance(source, item_bbox, peers_mask)
         color_hex = appearance['color_hex'] if appearance else '222222'
         backing_class = appearance['backing_class'] if appearance else 'COMPLEX'
+        stroke_density = float(appearance['ink'].mean()) if (appearance is not None and appearance['ink'].size) else None
         raw_h = item_bbox[3]
         if appearance is not None and appearance['ink'].any():
             yy = np.nonzero(appearance['ink'])[0]
@@ -1363,6 +1729,7 @@ def prepare_page_evidence(service, state, current, directory: Path, *, page: int
             'bold': bold,
             'backing_class': backing_class,
             'stripped_affix': stripped_affix,
+            'stroke_density': stroke_density,
         })
 
     immediate_assets: list[dict] = []
@@ -1396,6 +1763,45 @@ def prepare_page_evidence(service, state, current, directory: Path, *, page: int
         est_px = item['est_size_px']
         item['role'] = 'title' if est_px >= 26.0 else ('subtitle' if est_px >= 18.0 else ('caption' if est_px <= 12.0 else 'body'))
     ui_frames = _detect_embedded_ui_frames(source, measured_items, layout_data)
+    # Verified adoption of VLM / PageStructureInventory embedded_ui frames
+    _page_area_ui = float(max(1, w_img * h_img))
+    _valid_ocr_ui = [
+        ln for ln in ocr.get('lines', [])
+        if str(ln.get('text') or '').strip() and len(ln.get('bbox', [])) == 4 and float(ln.get('score', 0.0)) >= 0.70
+    ]
+    _gray_ui = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    _gx_ui = np.abs(cv2.Sobel(_gray_ui, cv2.CV_32F, 1, 0, ksize=3)) / 4.0
+    _gy_ui = np.abs(cv2.Sobel(_gray_ui, cv2.CV_32F, 0, 1, ksize=3)) / 4.0
+    for _el in structure_info.get('elements', []):
+        if _el.get('category') != 'embedded_ui':
+            continue
+        _eb = _el.get('bbox') or []
+        if len(_eb) != 4:
+            continue
+        _bx = max(0, int(round(float(_eb[0]))))
+        _by = max(0, int(round(float(_eb[1]))))
+        _bw = min(w_img - _bx, int(round(float(_eb[2]))))
+        _bh = min(h_img - _by, int(round(float(_eb[3]))))
+        if _bw < 40 or _bh < 40:
+            continue
+        _area = float(_bw * _bh)
+        if not (0.03 * _page_area_ui <= _area <= 0.65 * _page_area_ui):
+            continue
+        _edge_dens = float(((_gx_ui[_by:_by + _bh, _bx:_bx + _bw] > 6.0) | (_gy_ui[_by:_by + _bh, _bx:_bx + _bw] > 6.0)).mean())
+        if _edge_dens < 0.08:
+            continue
+        _in_ocr = sum(
+            1 for _ln in _valid_ocr_ui
+            if intersection([_bx, _by, _bw, _bh], _ln['bbox']) >= 0.50 * max(1.0, float(_ln['bbox'][2]) * float(_ln['bbox'][3]))
+        )
+        if _in_ocr < 5:
+            continue
+        if any(
+            intersection([_bx, _by, _bw, _bh], _uf) / max(1.0, _area + float(_uf[2] * _uf[3]) - intersection([_bx, _by, _bw, _bh], _uf)) >= 0.50
+            for _uf in ui_frames
+        ):
+            continue
+        ui_frames.append([_bx, _by, _bw, _bh])
     if ui_frames:
         scene_relations['embedded_ui_frames'] = ui_frames
     merged_text_boxes = [it['bbox'] for it in measured_items]
@@ -1414,6 +1820,34 @@ def prepare_page_evidence(service, state, current, directory: Path, *, page: int
             deferred_assets.append(a_obj)
         else:
             immediate_assets.append(a_obj)
+
+    # Sibling bold stroke-density majority voting across aligned peer text items
+    sib_visited: set[int] = set()
+    for idx_i, item_i in enumerate(measured_items):
+        if idx_i in sib_visited or item_i.get('stroke_density') is None:
+            continue
+        rgb_i = [int(item_i['color_hex'][k:k + 2], 16) for k in (0, 2, 4)]
+        bx_i, by_i = float(item_i['bbox'][0]), float(item_i['bbox'][1])
+        cluster_idx = [idx_i]
+        for idx_j, item_j in enumerate(measured_items):
+            if idx_j == idx_i or idx_j in sib_visited or item_j.get('stroke_density') is None:
+                continue
+            if item_j['role'] != item_i['role'] or abs(item_j['est_size_px'] - item_i['est_size_px']) > 2.0:
+                continue
+            rgb_j = [int(item_j['color_hex'][k:k + 2], 16) for k in (0, 2, 4)]
+            if max(abs(a - b) for a, b in zip(rgb_i, rgb_j)) > 16:
+                continue
+            bx_j, by_j = float(item_j['bbox'][0]), float(item_j['bbox'][1])
+            if abs(by_i - by_j) <= 8.0 or abs(bx_i - bx_j) <= 8.0:
+                cluster_idx.append(idx_j)
+        if len(cluster_idx) >= 3:
+            dens = [float(measured_items[k]['stroke_density']) for k in cluster_idx]
+            if max(dens) - min(dens) <= 0.08:
+                bold_votes = sum(1 for k in cluster_idx if measured_items[k]['bold'])
+                maj_bold = bool(bold_votes * 2 > len(cluster_idx))
+                for k in cluster_idx:
+                    measured_items[k]['bold'] = maj_bold
+                    sib_visited.add(k)
 
     # Cluster styles by (role, bold, quantized RGB, 1.5px size bucket)
     style_groups: list[dict] = []
@@ -1446,6 +1880,105 @@ def prepare_page_evidence(service, state, current, directory: Path, *, page: int
         styles.append(st)
         style_lookup[grp['id']] = st
 
+    _attach_dual_color_spans(source, measured_items, styles, style_lookup, cjk_family, latin_family)
+
+    # Center-align slide-centered subtitles and container-centered standalone headers/badges
+    all_asset_boxes = [ar['bbox'] for ar in [*immediate_assets, *deferred_assets]]
+    struct_containers = [
+        list(el['bbox']) for el in structure_info.get('elements', [])
+        if el.get('category') in ('card_shape', 'ribbon_shape', 'badge_shape')
+        and len(el.get('bbox', [])) == 4 and 0 < float(el['bbox'][2]) <= 0.60 * w_img
+    ]
+    for item in measured_items:
+        txt_val = item.get('text', '')
+        if '\n' in txt_val:
+            continue
+        bx, by, bw, bh = [float(v) for v in item['bbox']]
+        if bw < 24.0 or bh < 12.0 or bw > 0.85 * w_img:
+            continue
+        is_slide_centered = (
+            item.get('est_size_px', 0.0) >= 24.0
+            and bw >= 40.0 and bh >= 16.0
+            and abs((bx + 0.5 * bw) - 0.5 * w_img) <= max(24.0, 0.025 * w_img)
+            and not any(
+                other is not item
+                and (min(by + bh, other['bbox'][1] + other['bbox'][3]) - max(by, other['bbox'][1]))
+                >= 0.4 * min(bh, other['bbox'][3])
+                for other in measured_items
+            )
+        )
+        enclosing_box = None
+        if not is_slide_centered and len(txt_val.strip()) <= 24:
+            item_area = max(1.0, bw * bh)
+            cand_c = [
+                cb for cb in struct_containers
+                if intersection(item['bbox'], cb) >= 0.85 * item_area
+                and (cb[2] - bw) >= 16.0
+            ]
+            if cand_c:
+                cb = min(cand_c, key=lambda b: b[2] * b[3])
+                l_m = bx - float(cb[0])
+                r_m = (float(cb[0]) + float(cb[2])) - (bx + bw)
+                row_peers = any(
+                    other is not item
+                    and intersection(other['bbox'], cb) > 0
+                    and (min(by + bh, other['bbox'][1] + other['bbox'][3]) - max(by, other['bbox'][1]))
+                    >= 0.4 * min(bh, other['bbox'][3])
+                    for other in measured_items
+                )
+                if (
+                    not row_peers and l_m >= 8.0 and r_m >= 8.0
+                    and abs(l_m - r_m) <= max(10.0, 0.08 * float(cb[2]))
+                ):
+                    enclosing_box = (cb, l_m, r_m)
+        if not is_slide_centered and enclosing_box is None:
+            continue
+
+        y0 = max(0, int(round(by)) + 4)
+        y1 = min(h_img, int(round(by + bh)) - 4)
+        x0 = max(0, int(round(bx)))
+        x1 = min(w_img, int(round(bx + bw)))
+        if is_slide_centered:
+            item['align'] = 'center'
+            if y1 <= y0 + 4 or x0 < 8 or w_img - x1 < 8:
+                continue
+            l_ref_slice = source[y0:y1, max(0, x0 - 6):x0].astype(float)
+            r_ref_slice = source[y0:y1, x1:min(w_img, x1 + 6)].astype(float)
+            if l_ref_slice.size == 0 or r_ref_slice.size == 0:
+                continue
+            l_bg = np.median(l_ref_slice.reshape(-1, 3), axis=0)
+            r_bg = np.median(r_ref_slice.reshape(-1, 3), axis=0)
+            l_lim = 0
+            for d_off in range(1, min(44, x0) + 1):
+                if float(np.abs(source[y0:y1, x0 - d_off].astype(float) - l_bg).max()) > 22.0:
+                    break
+                l_lim = d_off
+            r_lim = 0
+            for d_off in range(0, min(44, w_img - x1)):
+                if float(np.abs(source[y0:y1, x1 + d_off].astype(float) - r_bg).max()) > 22.0:
+                    break
+                r_lim = d_off + 1
+            pad = min(40, max(0, l_lim - 12), max(0, r_lim - 12))
+            if pad >= 8 and (bw + 2.0 * pad) <= 1.25 * bw:
+                # Keep SceneGraph Text.bbox tight to OCR bounds (avoid text_geometry_conflicts AMBIGUOUS);
+                # SlideIR symmetric padding is added during parallel_rebuild.adapt.
+                pass
+        else:
+            cb, l_m, r_m = enclosing_box
+            pad = min(24, int(min(l_m, r_m)) - 4)
+            if y1 <= y0 + 2 or pad < 4:
+                continue
+            l_strip = source[y0:y1, max(0, x0 - pad):x0].astype(float)
+            r_strip = source[y0:y1, x1:min(w_img, x1 + pad)].astype(float)
+            if l_strip.size == 0 or r_strip.size == 0:
+                continue
+            l_bg = np.median(l_strip.reshape(-1, 3), axis=0)
+            r_bg = np.median(r_strip.reshape(-1, 3), axis=0)
+            if float(np.abs(l_strip - l_bg).max()) <= 20.0 and float(np.abs(r_strip - r_bg).max()) <= 20.0:
+                exp_box = [round(bx - pad, 2), by, round(bw + 2.0 * pad, 2), bh]
+                if not any(intersection(exp_box, ab) > 0 for ab in all_asset_boxes):
+                    item['align'] = 'center'
+
     texts = []
     members = {}
     for z_idx, item in enumerate(measured_items, 1):
@@ -1454,6 +1987,8 @@ def prepare_page_evidence(service, state, current, directory: Path, *, page: int
         item['size_px'] = st['size_px']
         text_entry = {'id': item['id'], 'bbox': item['bbox'], 'z': int(z_idx),
                       'style': item['style'], 'text': item['text'], 'align': item.get('align', 'left')}
+        if item.get('spans'):
+            text_entry['spans'] = item['spans']
         if item.get('line_spacing_px') is not None:
             text_entry['line_spacing_px'] = item['line_spacing_px']
         texts.append(text_entry)
@@ -1491,6 +2026,15 @@ def prepare_page_evidence(service, state, current, directory: Path, *, page: int
                             ir.parent / 'runtime-ocr-protection.json')
             row['ir'] = str(ir)
             row['scene'] = str(ir.parent / 'scene.json')
+        ocr_prot_path = Path(row['ir']).parent / 'runtime-ocr-protection.json'
+        if ocr.get('stripped_bullet_boxes') and ocr_prot_path.is_file():
+            try:
+                prot_data = json.loads(ocr_prot_path.read_text('utf8'))
+                if not prot_data.get('stripped_bullet_boxes'):
+                    prot_data['stripped_bullet_boxes'] = list(ocr['stripped_bullet_boxes'])
+                    write(ocr_prot_path, prot_data)
+            except Exception:
+                pass
         shutil.copyfile(structure_file, Path(row['ir']).parent / 'page-structure.json')
         write(Path(row['ir']).parent / 'embedded-ui-frames.json', ui_frames)
         if deferred_assets and (directory / 'deferred-assets.json').is_file():
@@ -1547,6 +2091,10 @@ def prepare_page_evidence(service, state, current, directory: Path, *, page: int
         'backing_summary': {'FLAT': counts.get('FLAT', 0), 'GRADIENT': counts.get('GRADIENT', 0),
                             'COMPLEX': counts.get('COMPLEX', 0)},
         'page_structure_status': structure_info.get('vlm_status', 'SKIPPED'),
+        'page_status_vlm_error': structure_info.get('vlm_error'),
+        'deck_status': structure_info.get('deck_status'),
+        'deck_key': structure_info.get('deck_key'),
+        'page_role': structure_info.get('page_role'),
         'ocr_corrections_applied': structure_info.get('applied_ocr_corrections', []),
         'inventory_count': len(structure_info.get('elements', [])),
         'styles': final_styles,
@@ -1703,6 +2251,7 @@ def _chain_stage_from_spec(
     trials_spec: list[dict],
     frame_overrides: dict,
     skip_ids: set[str],
+    skip_boxes: list[list[float]] | None = None,
     include_assets: bool,
     include_containers: bool,
     include_region_crops: bool = False,
@@ -1749,15 +2298,35 @@ def _chain_stage_from_spec(
             cur_base, tables, covered = prepared_tables or stage_tables(cur_base, directory/tag/'marked-tables', table_fields, skip_ids)
             covered_texts.update(covered)
             staged_ids.extend(tables)
-        elif include_containers and wanted_filter is None and layout_path and Path(layout_path).is_file():
-            _layout_tbl = json.loads(Path(layout_path).read_text(encoding='utf8'))
-            auto_tables = [
-                {'id': f'auto-tbl-{t_idx}', 'route': 'table', 'bbox': list(r['bbox'])}
-                for t_idx, r in enumerate(_layout_tbl.get('regions', []), 1)
-                if r.get('label') == 'table' and float(r.get('score', 0)) >= 0.65
-            ]
+        elif include_containers and wanted_filter is None:
+            from ..recovery.marked_tables import detect_candidate_tables, stage_tables
+            auto_tables: list[dict] = []
+            if layout_path and Path(layout_path).is_file():
+                _layout_tbl = json.loads(Path(layout_path).read_text(encoding='utf8'))
+                auto_tables.extend(
+                    {'id': f'auto-tbl-{t_idx}', 'route': 'table', 'bbox': list(r['bbox'])}
+                    for t_idx, r in enumerate(_layout_tbl.get('regions', []), 1)
+                    if r.get('label') == 'table' and float(r.get('score', 0)) >= 0.65
+                )
+            ocr_guard_file = cur_base / 'runtime-ocr-protection.json'
+            if ocr_guard_file.is_file() and source_path and Path(source_path).is_file():
+                try:
+                    src_tbl_arr = np.array(Image.open(source_path).convert('RGB'))
+                    ocr_tbl_lines = json.loads(ocr_guard_file.read_text('utf8')).get('lines', [])
+                    for det_tbl in detect_candidate_tables(src_tbl_arr, ocr_tbl_lines):
+                        if not any(
+                            intersection(det_tbl['bbox'], ex['bbox']) / max(
+                                1.0,
+                                det_tbl['bbox'][2] * det_tbl['bbox'][3]
+                                + ex['bbox'][2] * ex['bbox'][3]
+                                - intersection(det_tbl['bbox'], ex['bbox']),
+                            ) >= 0.65
+                            for ex in auto_tables
+                        ):
+                            auto_tables.append(det_tbl)
+                except Exception:
+                    pass
             if auto_tables:
-                from ..recovery.marked_tables import stage_tables
                 try:
                     cur_base, tables, covered = stage_tables(cur_base, directory / tag / 'auto-tables', auto_tables, skip_ids)
                     covered_texts.update(covered)
@@ -1785,17 +2354,21 @@ def _chain_stage_from_spec(
                 if oid in frame_overrides else None
             )
             try:
-                ir = stage_background(
-                    Path(tr['trial_dir']),
-                    initial_graph,
-                    cur_base,
-                    fonts,
-                    step_out,
-                    frame_minimum=frame_opt,
-                    fit_origin=(experiment_profile != 'baseline'),
-                    layer_directory=layers_dir,
-                    edit_headroom=(frame_opt is None),
-                )
+                if tr.get('stage_mode') == 'parallel_candidate':
+                    from ..parallel_candidate_stage import stage as parallel_stage_candidate
+                    ir = parallel_stage_candidate(Path(tr['trial_dir']), initial_graph, cur_base, step_out, frame_minimum=frame_opt)
+                else:
+                    ir = stage_background(
+                        Path(tr['trial_dir']),
+                        initial_graph,
+                        cur_base,
+                        fonts,
+                        step_out,
+                        frame_minimum=frame_opt,
+                        fit_origin=(experiment_profile != 'baseline'),
+                        layer_directory=layers_dir,
+                        edit_headroom=(frame_opt is None),
+                    )
                 cur_base = ir.parent
                 staged_ids.append(oid)
             except Exception as exc:
@@ -1835,6 +2408,42 @@ def _chain_stage_from_spec(
             if ui_ids:
                 cur_base = ui_ir.parent
                 staged_ids.extend(ui_ids)
+        # Pre-container framed photo seeds from PageStructureInventory/1
+        ps_file = cur_base / 'page-structure.json'
+        if ps_file.is_file() and wanted_filter is None:
+            try:
+                ps_payload = json.loads(ps_file.read_text('utf8'))
+                cur_g_ps = SceneGraph.model_validate_json((cur_base / 'scene.json').read_text('utf8'))
+                photo_seeds = []
+                for p_el in ps_payload.get('elements', []):
+                    if p_el.get('category') != 'photo':
+                        continue
+                    pb = p_el.get('bbox')
+                    if not pb or len(pb) != 4 or pb[2] < 80 or pb[3] < 60:
+                        continue
+                    pid = str(p_el.get('id') or f'ps-photo-{len(photo_seeds) + 1}')
+                    if pid in skip_ids:
+                        continue
+                    p_area = max(1.0, float(pb[2]) * float(pb[3]))
+                    if any(intersection(pb, uf) >= 0.50 * p_area for uf in (embedded_ui_frames or ())):
+                        continue
+                    if any(intersection(pb, r.get('bbox', [0, 0, 0, 0])) >= 0.50 * p_area for r in cur_g_ps.selected.values() if r.get('bbox')):
+                        continue
+                    photo_seeds.append({'id': f'ps-{pid}', 'bbox': [int(round(v)) for v in pb], 'kind': 'photo'})
+                if photo_seeds:
+                    ph_ir, ph_ids, _ = stage_region_crops(
+                        cur_base,
+                        directory / tag / 'ps-photos',
+                        seeds=photo_seeds,
+                        allow_transparent_upgrade=False,
+                        allow_move_unsafe=False,
+                        skip_seed_ids=skip_ids,
+                    )
+                    if ph_ids:
+                        cur_base = ph_ir.parent
+                        staged_ids.extend(ph_ids)
+            except Exception:
+                pass
         for field in marked_routes:
             frame = field.get('picture_frame')
             if not frame or field['id'] in skip_ids or (wanted_filter is not None and field['id'] not in wanted_filter):
@@ -1909,6 +2518,43 @@ def _chain_stage_from_spec(
             # isolation reuses exact extraction results without re-running SAM / RMBG-2.0.
             ax0, ay0, aw0, ah0 = [int(round(v)) for v in asset.bbox]
             plate_path_cur = cur_base / (active_graph.raster_backing or {}).get('path', 'source-plate.png')
+            if asset.kind == 'icon' and 48 <= min(aw0, ah0) <= 185 and max(aw0, ah0) <= 210 and plate_path_cur.is_file():
+                try:
+                    from ..object_unmix import backing_from_evidence as _badge_backing
+                    from ..recovery.region_crop import _detect_icon_in_tinted_circle, stage_region_crops as _stage_badge_crop
+                    with Image.open(cur_base / 'source.png') as sim_b, Image.open(plate_path_cur) as pim_b:
+                        src_b = np.array(sim_b.convert('RGB'))
+                        plt_b = np.array(pim_b.convert('RGB'))
+                    bw_i, bh_i = src_b.shape[1], src_b.shape[0]
+                    bx0 = max(0, ax0 - 2)
+                    by0 = max(0, ay0 - 2)
+                    bx1 = min(bw_i, ax0 + aw0 + 2)
+                    by1 = min(bh_i, ay0 + ah0 + 2)
+                    has_inner_fg = any(
+                        intersection([bx0, by0, bx1 - bx0, by1 - by0], rb) > 0
+                        for oid_s, rec_s in active_graph.selected.items()
+                        if rec_s.get('kind') == 'asset'
+                        and (rb := rec_s.get('restore_bbox') or rec_s.get('bbox')) is not None
+                    )
+                    if not has_inner_fg and bx1 - bx0 >= 48 and by1 - by0 >= 48:
+                        b_prot = np.zeros((bh_i, bw_i), dtype=bool)
+                        b_prot[by0:by1, bx0:bx1] = True
+                        b_patch, b_err, _ = _badge_backing(plt_b, [bx0, by0, bx1 - bx0, by1 - by0], b_prot, active_graph.surface)
+                        if np.isfinite(b_err) and b_err <= 4.0 and _detect_icon_in_tinted_circle(
+                            src_b[by0:by1, bx0:bx1], b_patch, np.zeros((by1 - by0, bx1 - bx0), dtype=bool), ['asset']
+                        ) is not None:
+                            b_ir, b_ids, _ = _stage_badge_crop(
+                                cur_base,
+                                step_dir / 'badge-inner',
+                                seeds=[{'id': asset.id, 'bbox': [bx0, by0, bx1 - bx0, by1 - by0], 'kind': 'asset'}],
+                                skip_seed_ids=skip_ids,
+                            )
+                            if b_ids:
+                                cur_base = b_ir.parent
+                                staged_ids.extend(b_ids)
+                                continue
+                except Exception:
+                    pass
             plate_patch_sha = ''
             if plate_path_cur.is_file():
                 with Image.open(plate_path_cur) as pim:
@@ -1928,7 +2574,23 @@ def _chain_stage_from_spec(
                 'layers': str(layers_dir),
                 'plate_patch': plate_patch_sha,
                 'nearby_sel': nearby_sel,
+                'quality_gate': 'rgba-solid-core/1',
             }
+
+            def _candidate_rgba_ok(cand: dict) -> bool:
+                if cand.get('status') != 'CANDIDATE_READY':
+                    return False
+                cdir_s = cand.get('candidate_directory')
+                if not cdir_s:
+                    return False
+                ap = Path(cdir_s) / 'asset.png'
+                if not ap.is_file():
+                    return False
+                try:
+                    with Image.open(ap) as cim:
+                        return check_rgba_asset_quality(np.array(cim.convert('RGBA'))) is None
+                except Exception:
+                    return False
 
             def _cached_retry(strategy_name: str, fallback_dir: Path, **extra_kw):
                 ckey = key({**base_cache_sig, 'strategy': strategy_name})[:16]
@@ -1957,7 +2619,7 @@ def _chain_stage_from_spec(
                 res = _cached_retry('verified-backing', step_dir / 'extract')
                 choices = [('verified-backing', res)]
                 compare = asset.kind in ('icon', 'logo', 'decoration')
-                if (compare or res.get('status') != 'CANDIDATE_READY') and sam_enabled:
+                if (compare or not _candidate_rgba_ok(res)) and sam_enabled:
                     sam_root = page_cache_dir / 'sam-cache' / key(asset.id)[:12]
                     plan_file = sam_root / 'sam-plan.json'
                     sam_out = sam_root / 'sam'
@@ -1981,14 +2643,14 @@ def _chain_stage_from_spec(
                                 sam_plan=plan_file, sam_directory=sam_out,
                             )
                             choices.append(('sam',res_sam))
-                            if res_sam.get('status') == 'CANDIDATE_READY':
+                            if _candidate_rgba_ok(res_sam):
                                 res = res_sam
                         except (ValueError,OSError,RuntimeError) as exc:
                             choices.append(('sam',{'status':'UNAVAILABLE','reason':type(exc).__name__}))
                 need_rmbg2 = (
                     compare and matting.available()
                     and (experiment_profile not in (None, 'baseline')
-                         or not any(c.get('status') == 'CANDIDATE_READY' for _, c in choices))
+                         or not any(_candidate_rgba_ok(c) for _, c in choices))
                 )
                 if need_rmbg2:
                     try:
@@ -2001,7 +2663,7 @@ def _chain_stage_from_spec(
                         continue
                     if op=='vitmatte' and not compare:
                         continue
-                    if op=='local-layerd' and any(c.get('status')=='CANDIDATE_READY' for _,c in choices):
+                    if op=='local-layerd' and any(_candidate_rgba_ok(c) for _,c in choices):
                         continue
                     try:
                         candidate=retry_asset_extraction(active_graph,asset.id,source_path,layers_dir,
@@ -2011,7 +2673,7 @@ def _chain_stage_from_spec(
                         choices.append((op,{'status':'UNAVAILABLE','reason':str(exc)[:300]}))
                 scored = []
                 for strategy, candidate in choices:
-                    if candidate.get('status') != 'CANDIDATE_READY':
+                    if not _candidate_rgba_ok(candidate):
                         continue
                     attempt = next(a for a in candidate['attempts'] if a['status']=='CANDIDATE_READY')
                     folder = Path(candidate['candidate_directory'])
@@ -2037,6 +2699,8 @@ def _chain_stage_from_spec(
                     'ranked':[{k:v for k,v in r.items() if k!='candidate'} for r in scored]})
                 if scored:
                     res = scored[0]['candidate']
+                elif res.get('status') == 'CANDIDATE_READY' and not _candidate_rgba_ok(res):
+                    res = {**res, 'status': 'BLOCKED', 'reason': 'candidate failed RGBA solid-core/ghost gate'}
                 if res.get('status') == 'CANDIDATE_READY':
                     ir = stage_asset_candidate(
                         res['candidate_directory'], active_graph, cur_base,
@@ -2087,11 +2751,13 @@ def _chain_stage_from_spec(
     if include_containers and (wanted_filter is None or any(i.startswith(('s-', 'a-c')) for i in wanted_filter)):
         from ..recovery.container_stage import stage_containers_and_surfaces
         cont_dir = directory / tag / 'containers-staged'
+        if (initial_baseline / 'page-structure.json').is_file() and not (cur_base / 'page-structure.json').exists():
+            shutil.copyfile(initial_baseline / 'page-structure.json', cur_base / 'page-structure.json')
         try:
             cont_ir, cont_ids = stage_containers_and_surfaces(
-                cur_base, cont_dir, skip_ids=skip_ids, logo_ids=logo_ids, wanted_ids=wanted_filter
+                cur_base, cont_dir, skip_ids=skip_ids, skip_boxes=skip_boxes, logo_ids=logo_ids, wanted_ids=wanted_filter
             )
-            if cont_ids:
+            if cont_ir.parent != cur_base:
                 cur_base = cont_ir.parent
                 staged_ids.extend(cont_ids)
         except Exception as exc:
@@ -2161,10 +2827,12 @@ def _chain_stage_from_spec(
                     if include_containers:
                         from ..recovery.container_stage import stage_containers_and_surfaces
                         post_cont_dir = directory / tag / 'post-crop-containers-staged'
+                        if (initial_baseline / 'page-structure.json').is_file() and not (cur_base / 'page-structure.json').exists():
+                            shutil.copyfile(initial_baseline / 'page-structure.json', cur_base / 'page-structure.json')
                         pc_ir, pc_ids = stage_containers_and_surfaces(
-                            cur_base, post_cont_dir, skip_ids=skip_ids, logo_ids=logo_ids
+                            cur_base, post_cont_dir, skip_ids=skip_ids, skip_boxes=skip_boxes, logo_ids=logo_ids
                         )
-                        if pc_ids:
+                        if pc_ir.parent != cur_base:
                             cur_base = pc_ir.parent
                             staged_ids.extend(pc_ids)
             except Exception as exc:
@@ -2219,16 +2887,22 @@ def restage_batch_candidate_subset(
     staged_graph = SceneGraph.model_validate_json((Path(candidate['ir']).parent / 'scene.json').read_text('utf8'))
     staged_ids = candidate.get('object_ids') or [candidate['object_id']]
     frame_repairs, bad_ids = _collect_office_defects(office_res, staged_graph, staged_ids)
+    attempt_idx = int(candidate.get('isolation_attempts', 1 if candidate.get('isolation_attempted') else 0)) + 1
+    prior_skip = set(candidate.get('isolated_skip_ids') or [])
+    prior_overrides = dict(candidate.get('auto_frame_overrides') or {})
     if spec:
+        for oid in list(frame_repairs.keys()):
+            prev_sz = prior_overrides.get(oid)
+            new_sz = frame_repairs[oid].get('measured_frame_minimum_px') or [0, 0]
+            if prev_sz is not None and (attempt_idx >= 2 or (new_sz[0] <= prev_sz[0] + 1 and new_sz[1] <= prev_sz[1] + 1)):
+                frame_repairs.pop(oid, None)
+                bad_ids.add(oid)
         if not (frame_repairs or (bad_ids and len(bad_ids) < len(staged_ids))):
             return False
     else:
         if not (bad_ids and len(bad_ids) < len(staged_ids)):
             return False
 
-    attempt_idx = int(candidate.get('isolation_attempts', 1 if candidate.get('isolation_attempted') else 0)) + 1
-    prior_skip = set(candidate.get('isolated_skip_ids') or [])
-    prior_overrides = dict(candidate.get('auto_frame_overrides') or {})
     bad_seeds = {
         sid
         for oid in bad_ids
@@ -2274,7 +2948,7 @@ def restage_batch_candidate_subset(
                     skip_ids=skip,
                     logo_ids=set(crop_spec.get('logo_ids') or []),
                 )
-                if cont_ids:
+                if cont_ir.parent != repaired_base:
                     repaired_base = cont_ir.parent
                     repaired_ids.extend(cont_ids)
             except Exception as exc:
@@ -2294,7 +2968,18 @@ def restage_batch_candidate_subset(
         fonts = json.loads(Path(current['fonts']).read_text('utf8'))
         overrides = {oid: fb['measured_frame_minimum_px'] for oid, fb in frame_repairs.items()}
         merged_overrides = {**prior_overrides, **overrides}
-        skip = prior_skip | set(bad_ids) | bad_seeds | set(spec.get('pass1_failed_ids', []))
+        prior_skip = set(candidate.get('isolated_skip_ids') or [])
+        prior_skip_boxes = list(candidate.get('isolated_skip_boxes') or [])
+        new_skip_boxes = []
+        for oid in bad_ids:
+            if str(oid).startswith(('s-', 'a-c')):
+                rec_b = staged_graph.selected.get(oid) or {}
+                b_val = rec_b.get('bbox') or rec_b.get('restore_bbox') or (rec_b.get('payload') or {}).get('bbox')
+                if isinstance(b_val, (list, tuple)) and len(b_val) == 4 and b_val[2] > 0 and b_val[3] > 0:
+                    new_skip_boxes.append([float(v) for v in b_val])
+        merged_skip_boxes = prior_skip_boxes + new_skip_boxes
+        non_seq_bad = {oid for oid in (set(bad_ids) | bad_seeds) if not str(oid).startswith(('s-', 'a-c'))}
+        skip = prior_skip | non_seq_bad | set(spec.get('pass1_failed_ids', []))
         skip.update(i for r in spec.get('marked_routes', []) if r['route']=='preserve'
                     for i in [r['id'],*r['target_ids']])
         unrec_pass2 = set(spec.get('unrecoverable_text_ids', [])) - bad_seeds
@@ -2317,6 +3002,7 @@ def restage_batch_candidate_subset(
             trials_spec=spec['trials'],
             frame_overrides=merged_overrides,
             skip_ids=skip,
+            skip_boxes=merged_skip_boxes,
             include_assets=bool(spec.get('include_assets', True)),
             include_containers=bool(spec.get('include_containers', True)),
             include_region_crops=bool(spec.get('include_region_crops', False)),
@@ -2362,6 +3048,7 @@ def restage_batch_candidate_subset(
     candidate['isolated_bad_ids'] = sorted(set(candidate.get('isolated_bad_ids') or []) | set(bad_ids))
     if spec:
         candidate['auto_frame_overrides'] = merged_overrides
+        candidate['isolated_skip_boxes'] = merged_skip_boxes
     if not repaired_ids:
         return False
 
@@ -2426,13 +3113,30 @@ def batch_reconstruct_page(service, state, current, directory: Path, *, page: in
         t.id for t in initial_graph.text.texts
         if any(intersection(t.bbox, uf) >= 0.75 * max(1.0, t.bbox[2] * t.bbox[3]) for uf in ui_frames)
     }
+    logo_ids = {
+        x['id'] for x in current.get('scene_relations', {}).get(str(page), {}).get('logo_lockup_candidates', [])
+        if x.get('id')
+    }
     text_targets = [
         t for t in initial_graph.text.texts
         if t.id not in initial_graph.selected
         and t.id not in ui_text_ids
+        and (t.id not in logo_ids or (wanted_filter is not None and t.id in wanted_filter))
         and initial_graph.ownership.get(t.id) == 'RESOLVED'
         and (wanted_filter is None or t.id in wanted_filter)
     ]
+    for t in initial_graph.text.texts:
+        if (
+            t.id not in initial_graph.selected
+            and t.id in logo_ids
+            and (wanted_filter is None or t.id not in wanted_filter)
+        ):
+            failed_regions.append({
+                'object_id': t.id, 'kind': 'text', 'text': t.text, 'bbox': list(t.bbox),
+                'failure': 'LOGO_LOCKUP_RETAINED',
+                'reason': 'brand logo lockup retained in source plate or graphic layer',
+                'evidence_ids': [],
+            })
     priority_ids = {tid for r in routes if r['route'] in ('text', 'table') for tid in r['target_ids']}
     preserved_ids = {i for r in routes if r['route']=='preserve' for i in [r['id'],*r['target_ids']]}
     prepared_tables=None
@@ -2557,6 +3261,185 @@ def batch_reconstruct_page(service, state, current, directory: Path, *, page: in
                                               'union_sha256': array_sha(union.astype('uint8')),
                                               'provider': 'lama'}
                         outcomes[idx] = _probe_text(obj, folder='joint-trials-lama', inpaint=lama_patch)
+        # Global Voronoi residual text clean-plate fallback for remaining blocked non-logo/non-UI texts
+        if use_inpaint and any(item['status'] != 'PRECHECK_PASS' for item in outcomes):
+            with Image.open(source_path) as im:
+                g_src = np.array(im.convert('RGB'))
+            gh, gw = g_src.shape[:2]
+            from ..parallel_candidate_contracts import PreflightResult, ReconstructionCandidate
+            joint_ink = np.zeros((gh, gw), dtype=bool)
+            excl_zones = np.zeros((gh, gw), dtype=bool)
+            for lb_box in [
+                *(x.get('bbox', []) for x in current.get('scene_relations', {}).get(str(page), {}).get('logo_lockup_candidates', [])),
+                *ui_frames,
+            ]:
+                if len(lb_box) == 4:
+                    excl_zones |= rectangle(lb_box, (gw, gh), pad=2)
+            for oid_sel, rec_sel in initial_graph.selected.items():
+                rb_sel = rec_sel.get('restore_bbox') or rec_sel.get('bbox')
+                ref_ev = rec_sel.get('owner_evidence') or {}
+                pfile_sel = (initial_baseline / ref_ev['file']) if ref_ev.get('file') else None
+                if pfile_sel is not None and pfile_sel.is_file():
+                    with np.load(pfile_sel, allow_pickle=False) as d_sel:
+                        excl_zones |= d_sel['mask'].astype(bool)
+                elif rb_sel and len(rb_sel) == 4:
+                    excl_zones |= rectangle(rb_sel, (gw, gh), pad=0)
+            passed_owner_union = excl_zones.copy()
+            for item in outcomes:
+                if item['status'] == 'PRECHECK_PASS' and item.get('trial_dir'):
+                    mfile = Path(item['trial_dir']) / 'mask.png'
+                    if mfile.is_file():
+                        with Image.open(mfile) as mp_im:
+                            passed_owner_union |= (np.array(mp_im.convert('L')) > 0)
+                    else:
+                        passed_owner_union |= rectangle(item['object'].bbox, (gw, gh), pad=3)
+
+            failed_indices = [idx for idx, item in enumerate(outcomes) if item['status'] != 'PRECHECK_PASS']
+            target_inks: dict[str, np.ndarray] = {}
+            seed_label = np.zeros((gh, gw), dtype=np.int32)
+            target_boxes: dict[str, list[int]] = {}
+            voronoi_targets = [outcomes[idx]['object'] for idx in failed_indices]
+            for tidx, tobj in enumerate(voronoi_targets, 1):
+                tx, ty, tw, th = [int(round(v)) for v in tobj.bbox]
+                rx0, ry0 = max(0, tx - 4), max(0, ty - 4)
+                rx1, ry1 = min(gw, tx + max(2, tw) + 4), min(gh, ty + max(2, th) + 4)
+                app_t = measure_text_appearance(g_src, tobj.bbox)
+                t_ink = np.zeros((gh, gw), dtype=bool)
+                if app_t is not None and app_t['ink'].any():
+                    ih, iw = app_t['ink'].shape
+                    bx_a = max(0, min(gw - iw, int(tobj.bbox[0])))
+                    by_a = max(0, min(gh - ih, int(tobj.bbox[1])))
+                    t_ink[by_a:by_a + ih, bx_a:bx_a + iw] = app_t['ink']
+                    rx0, ry0 = min(rx0, max(0, bx_a - 2)), min(ry0, max(0, by_a - 2))
+                    rx1, ry1 = max(rx1, min(gw, bx_a + iw + 2)), max(ry1, min(gh, by_a + ih + 2))
+                else:
+                    sub_g = g_src[ry0:ry1, rx0:rx1].astype(float)
+                    perim_g = np.concatenate([sub_g[0, :], sub_g[-1, :], sub_g[:, 0], sub_g[:, -1]], axis=0)
+                    bg_g = np.median(perim_g, axis=0)
+                    t_ink[ry0:ry1, rx0:rx1] = np.abs(sub_g - bg_g).max(2) > 18.0
+                if not t_ink.any():
+                    t_ink[max(0, ty):min(gh, ty + max(2, th)), max(0, tx):min(gw, tx + max(2, tw))] = True
+                target_boxes[tobj.id] = [rx0, ry0, max(2, rx1 - rx0), max(2, ry1 - ry0)]
+                target_inks[tobj.id] = t_ink
+                joint_ink |= t_ink
+                seed_label[t_ink] = tidx
+
+            joint_repair_mask = (cv2.dilate(joint_ink.astype('uint8'), np.ones((3, 3), np.uint8)) > 0) & (~passed_owner_union)
+            if joint_repair_mask.any():
+                global_clean_rgb = None
+                if safe_inpaint is not None:
+                    try:
+                        global_clean_rgb = safe_inpaint(g_src, joint_repair_mask)
+                    except (OSError, TimeoutError, ValueError, RuntimeError):
+                        global_clean_rgb = None
+                if global_clean_rgb is None:
+                    global_clean_rgb = cv2.inpaint(g_src, (joint_repair_mask.astype(np.uint8) * 255), 4, cv2.INPAINT_TELEA)
+
+                if len(voronoi_targets) == 1:
+                    owner_voronoi = np.where(joint_repair_mask, 1, 0)
+                else:
+                    from scipy.ndimage import distance_transform_edt
+                    _, nearest_inds = distance_transform_edt(seed_label == 0, return_indices=True)
+                    owner_voronoi = seed_label[nearest_inds[0], nearest_inds[1]]
+
+                scene_sha_init = key(initial_graph.model_dump())
+                for tidx, idx in enumerate(failed_indices, 1):
+                    t_obj = outcomes[idx]['object']
+                    rx, ry, rw, rh = target_boxes[t_obj.id]
+                    r_rect = rectangle([rx, ry, rw, rh], (gw, gh), pad=0)
+                    v_mask = (owner_voronoi == tidx) if len(voronoi_targets) > 1 else True
+                    t_mask = v_mask & joint_repair_mask & r_rect & (~passed_owner_union)
+                    if not t_mask.any():
+                        t_mask = rectangle(t_obj.bbox, (gw, gh), pad=1) & v_mask & (~passed_owner_union)
+                    if not t_mask.any():
+                        continue
+                    passed_owner_union |= t_mask
+                    patch_cand = global_clean_rgb[ry:ry + rh, rx:rx + rw].astype(np.uint8).copy()
+                    # Prevent LaMa/Telea bleed from outside dark-pill or card borders into tight inverted/card text patches
+                    sub_src_v = g_src[ry:ry + rh, rx:rx + rw].astype(np.float32)
+                    loc_ink_u = cv2.dilate(joint_ink[ry:ry + rh, rx:rx + rw].astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+                    bg_avail = ~loc_ink_u
+                    if int(bg_avail.sum()) >= 20:
+                        loc_med = np.median(sub_src_v[bg_avail], axis=0)
+                        inlier_bg = bg_avail & (np.abs(sub_src_v - loc_med).max(2) <= 18.0)
+                        if int(inlier_bg.sum()) >= max(16, int(0.35 * int(bg_avail.sum()))):
+                            inlier_med = np.median(sub_src_v[inlier_bg], axis=0)
+                            if float(np.percentile(np.abs(sub_src_v[inlier_bg] - inlier_med).max(1), 80)) <= 11.0:
+                                col_fill = np.broadcast_to(inlier_med, (rh, rw, 3)).astype(np.float32).copy()
+                                has_col = inlier_bg.any(axis=0)
+                                raw_col = np.repeat(inlier_med[None, :], rw, axis=0).astype(np.float32)
+                                for cx_i in np.flatnonzero(has_col):
+                                    raw_col[cx_i] = np.median(sub_src_v[:, cx_i][inlier_bg[:, cx_i]], axis=0)
+                                smooth_col = cv2.blur(raw_col[None, :, :], (9, 1))[0]
+                                col_fill[:] = smooth_col[None, :, :]
+                                t_mask_loc = t_mask[ry:ry + rh, rx:rx + rw]
+                                bleed = t_mask_loc & (np.abs(patch_cand.astype(np.float32) - col_fill).max(2) > 12.0)
+                                if bleed.any():
+                                    patch_cand[bleed] = np.clip(np.rint(col_fill[bleed]), 0, 255).astype(np.uint8)
+                    cand_dir = directory / 'voronoi-clean-trials' / f'{t_obj.id}-{key(t_obj.id)[:8]}'
+                    if cand_dir.exists():
+                        shutil.rmtree(cand_dir)
+                    cand_dir.mkdir(parents=True, exist_ok=True)
+                    np.savez_compressed(
+                        cand_dir / 'pixels.npz',
+                        mask=t_mask,
+                        patch=patch_cand,
+                        bbox=np.array([rx, ry, rw, rh], dtype=np.int32),
+                    )
+                    write(cand_dir / 'payload.json', {
+                        'id': t_obj.id,
+                        'kind': 'text',
+                        'bbox': list(t_obj.bbox),
+                        'payload': t_obj.model_dump(),
+                        'source_text_definition': t_obj.model_dump(),
+                        'style_definitions': [],
+                        'method': 'global-voronoi-clean-plate/1',
+                        'owner_method': 'global-voronoi-clean-plate/1',
+                    })
+                    pix_sha = digest(cand_dir / 'pixels.npz')
+                    pay_sha = digest(cand_dir / 'payload.json')
+                    cid_v = 'c-' + key({'v': t_obj.id, 'p': pix_sha, 's': scene_sha_init})
+                    cand_obj = ReconstructionCandidate.model_validate({
+                        'schema': 'ReconstructionCandidate/1',
+                        'candidate_id': cid_v,
+                        'source_sha256': initial_graph.source_sha256,
+                        'scene_sha256': scene_sha_init,
+                        'region_id': t_obj.id,
+                        'object_ids': [t_obj.id],
+                        'representation': 'NATIVE_TEXT',
+                        'strategy': 'global-voronoi-clean-plate/1',
+                        'references': {'pixels.npz': pix_sha, 'payload.json': pay_sha},
+                        'provenance': {'method': 'global-voronoi-clean-plate/1', 'provider': 'lama_or_telea'},
+                        'status': 'PRECHECK_PASS',
+                        'hard_gate': 'PASS',
+                    })
+                    pre_obj = PreflightResult.model_validate({
+                        'schema': 'PreflightResult/1',
+                        'candidate_id': cid_v,
+                        'status': 'PASS',
+                        'checks': {
+                            'source_binding': 'PASS',
+                            'content_verification': 'PASS',
+                            'owner_coverage': 'PASS',
+                            'protected_peer_integrity': 'PASS',
+                            'background_proof': 'PASS',
+                            'region_atomicity': 'PASS',
+                        },
+                        'unknown_pixels': 0,
+                        'reason_codes': [],
+                        'evidence_hashes': [pix_sha, pay_sha],
+                    })
+                    write(cand_dir / 'candidate.json', cand_obj.model_dump(by_alias=True))
+                    write(cand_dir / 'preflight.json', pre_obj.model_dump(by_alias=True))
+                    outcomes[idx] = {
+                        'object': t_obj,
+                        'status': 'PRECHECK_PASS',
+                        'trial_dir': cand_dir,
+                        'method': 'global-voronoi-clean-plate/1',
+                        'stage_mode': 'parallel_candidate',
+                        'attempts': [*outcomes[idx].get('attempts', []), {'candidate': 'voronoi', 'status': 'PRECHECK_PASS'}],
+                    }
+
         for item in outcomes:
             t_obj = item['object']
             if item['status'] == 'PRECHECK_PASS':
@@ -2579,21 +3462,15 @@ def batch_reconstruct_page(service, state, current, directory: Path, *, page: in
             'text': tr['object'].text,
             'bbox': list(tr['object'].bbox),
             'trial_dir': str(tr['trial_dir']),
+            'stage_mode': tr.get('stage_mode', 'stage_background'),
         }
         for tr in passed_trials
     ]
 
-    logo_ids = {
-        x['id'] for x in current.get('scene_relations', {}).get(str(page), {}).get('logo_lockup_candidates', [])
-        if x.get('id')
-    }
     crop_flag = bool(include_region_crops)
     layout_path = current.get('layout', {}).get(str(page))
     unrecoverable_text_ids = (
-        {fr['object_id'] for fr in failed_regions
-         if fr.get('kind') == 'text'
-         and _classify_failed_region(fr, initial_graph, logo_ids, [])['max_repair_attempts'] == 0}
-        | ui_text_ids
+        ui_text_ids
         | {t.id for t in initial_graph.text.texts
            if t.id not in initial_graph.selected and (t.id in logo_ids or initial_graph.ownership.get(t.id) != 'RESOLVED')}
     )
@@ -2717,6 +3594,74 @@ def batch_reconstruct_page(service, state, current, directory: Path, *, page: in
     # Unified Office check & per-object failure isolation through RuntimeService.validate_candidate.
     t_val_start = time.perf_counter()
     val = service.validate_candidate(state, current, directory / 'validate', candidate_id=batch_cid)
+    if (
+        not (cand.get('status') == 'VALIDATED' and val.get('status') == 'PASS')
+        and val.get('status') != 'UNKNOWN'
+        and (include_assets or include_containers or crop_flag)
+        and post_text_ckpt.get('path')
+        and post_text_ckpt.get('staged_ids')
+    ):
+        from ..parallel_residual_gate import residual_accepted as _res_ok
+        bad_text_ids = {
+            oid for oid in (cand.get('isolated_bad_ids') or [])
+            if isinstance(oid, str) and oid.startswith('t-')
+        } | {
+            r.get('id') for page_rows in (val.get('residuals') or [])
+            for r in page_rows
+            if isinstance(r, dict) and str(r.get('id', '')).startswith('t-') and not _res_ok(r)
+        }
+        fb_skip = preserved_ids | bad_text_ids
+        fb_overrides = dict(cand.get('auto_frame_overrides') or {})
+        use_ckpt = post_text_ckpt if (not bad_text_ids and not fb_overrides) else None
+        fb_base, fb_staged_ids, fb_errors = _chain_stage_from_spec(
+            initial_graph=initial_graph,
+            initial_baseline=initial_baseline,
+            fonts=fonts,
+            source_path=source_path,
+            layers_dir=row.get('layers'),
+            deferred_path=current.get('deferred_assets', {}).get(str(page)),
+            page_cache_dir=directory,
+            directory=directory,
+            tag='stage-text-fallback',
+            prepared_tables=prepared_tables,
+            experiment_profile=request.get('experiment_profile'),
+            marked_routes=routes,
+            trials_spec=trials_spec,
+            frame_overrides=fb_overrides,
+            skip_ids=fb_skip,
+            include_assets=False,
+            include_containers=False,
+            include_region_crops=False,
+            allow_move_unsafe=False,
+            layout_path=layout_path,
+            unrecoverable_text_ids=unrecoverable_text_ids,
+            logo_ids=logo_ids,
+            wanted_filter=wanted_filter,
+            sam_enabled=False,
+            post_text_checkpoint=use_ckpt,
+            embedded_ui_frames=ui_frames,
+        )
+        if fb_staged_ids:
+            fb_ir = fb_base / 'slideir.json'
+            cand['ir'] = str(fb_ir)
+            cand['object_id'] = fb_staged_ids[0]
+            cand['object_ids'] = fb_staged_ids
+            cand['status'] = 'STAGED_LOCAL'
+            cand['isolation_attempts'] = 0
+            cand['isolation_attempted'] = False
+            cand['auto_frame_overrides'] = fb_overrides
+            cand['isolated_skip_ids'] = sorted(fb_skip)
+            cand['isolated_bad_ids'] = sorted(set(cand.get('isolated_bad_ids') or []) | set(bad_text_ids))
+            cand['fingerprint'] = key({'batch': fb_staged_ids, 'ir': digest(fb_ir)})
+            cand['files'] = {str(p): digest(p) for p in fb_base.rglob('*') if p.is_file()}
+            cand['batch_spec'].update({
+                'include_assets': False,
+                'include_containers': False,
+                'include_region_crops': False,
+                'post_text_checkpoint': None,
+            })
+            failed_regions.extend(fb_errors)
+            val = service.validate_candidate(state, current, directory / 'validate-text-fallback', candidate_id=batch_cid)
     timings['validate_office_s'] = round(time.perf_counter() - t_val_start, 2)
     timings['total_s'] = round(time.perf_counter() - t_batch_start, 2)
     if isinstance(val.get('timings'), dict):

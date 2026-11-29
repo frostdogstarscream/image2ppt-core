@@ -25,6 +25,20 @@ def contain_child(process):
         raise
 
 
+def _local_office_available():
+    try:
+        import winreg
+        for progid in ('PowerPoint.Application', 'KWPP.Application'):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, progid + r'\CLSID'):
+                    return True
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return False
+
+
 def receive(pipe_name, root):
     import win32file
     import win32pipe
@@ -36,9 +50,10 @@ def receive(pipe_name, root):
     finally:
         win32file.CloseHandle(handle)
     app=root/'app'
+    default_office_mode = configuration.get('office_mode') or ('local' if _local_office_available() else 'remote')
     os.environ.update({'IMAGE2PPT_PRODUCT_TOKEN':configuration['business_token'],
         'IMAGE2PPT_OFFICE_WORKER_TOKEN':configuration['office_token'],
-        'IMAGE2PPT_OFFICE_MODE':'remote',
+        'IMAGE2PPT_OFFICE_MODE':default_office_mode,
         'IMAGE2PPT_NODE':configuration['node'],
         'IMAGE2PPT_OPENCODE_BIN':str(app/'opencode.exe')})
     if configuration.get('deepseek_api_key'):

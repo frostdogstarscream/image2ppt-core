@@ -28,7 +28,7 @@ def compatible_text(original, baseline):
     return styles=={s.id:s.model_dump() for s in baseline.text.styles}
 
 
-def stage(candidate_dir, graph, baseline_dir, output):
+def stage(candidate_dir, graph, baseline_dir, output, *, frame_minimum=None):
     candidate_dir,baseline_dir,output=map(Path,(candidate_dir,baseline_dir,output))
     load=lambda p:json.loads(p.read_text(encoding='utf-8'))
     candidate=ReconstructionCandidate.model_validate(load(candidate_dir/'candidate.json'))
@@ -49,13 +49,36 @@ def stage(candidate_dir, graph, baseline_dir, output):
     if mask.dtype!=bool or mask.shape!=tuple(reversed(graph.image_size)):
         raise ValueError('invalid owner mask')
     if any(i in baseline.selected for i in candidate.object_ids):raise ValueError('trial would replace existing stable object')
-    for record in baseline.selected.values():
+    text_ids = {t.id for t in baseline.text.texts}
+    target_text = next((t for t in baseline.text.texts if t.id in candidate.object_ids), None)
+    trimmed_overlap_px = 0
+    for owner_id, record in baseline.selected.items():
         proof=record.get('owner_evidence')
         if not proof:raise ValueError('baseline owner evidence missing')
         file=(baseline_dir/proof['file']).resolve()
         if not file.is_relative_to(baseline_dir.resolve()) or digest(file)!=proof['sha256']:raise ValueError('baseline owner binding mismatch')
         with np.load(file,allow_pickle=False) as data:
-            if (mask & data['mask'].astype(bool)).any():raise ValueError('candidate conflicts with stable owner')
+            existing = data['mask'].astype(bool)
+            overlap = mask & existing
+            if overlap.any():
+                both_text = (record.get('kind') == 'text' or owner_id in text_ids) and (
+                    candidate.representation == 'NATIVE_TEXT' or bool(target_text)
+                )
+                ov_px = int(overlap.sum())
+                mask_px = int(mask.sum())
+                ex_px = int(existing.sum())
+                trimmed = mask & ~existing
+                tb_ok = True
+                if target_text is not None:
+                    tbx, tby, tbw, tbh = [round(v) for v in target_text.bbox]
+                    y0, y1 = max(0, tby), min(mask.shape[0], tby + tbh)
+                    x0, x1 = max(0, tbx), min(mask.shape[1], tbx + tbw)
+                    tb_ok = y1 > y0 and x1 > x0 and trimmed[y0:y1, x0:x1].any()
+                if both_text and mask_px > 0 and ex_px > 0 and ov_px <= 0.25 * mask_px and ov_px <= 0.30 * ex_px and trimmed.any() and tb_ok:
+                    mask = trimmed
+                    trimmed_overlap_px += ov_px
+                else:
+                    raise ValueError('candidate conflicts with stable owner')
     shutil.copytree(baseline_dir,output)  # fails if destination exists
     plate=np.array(Image.open(output/'source-plate.png').convert('RGBA'))
     before=plate.copy();x,y,w,h=box;local=mask[y:y+h,x:x+w]
@@ -64,6 +87,23 @@ def stage(candidate_dir, graph, baseline_dir, output):
     Image.fromarray(plate).save(output/'source-plate.png')
     record=load(candidate_dir/'payload.json');identifier=record['id']
     if candidate.object_ids!=[identifier]:raise ValueError('region identity mismatch')
+    orig_def=next((t.model_dump() for t in graph.text.texts if t.id==identifier),None)
+    if orig_def is not None:
+        record.setdefault('source_text_definition',orig_def)
+    if frame_minimum is not None and isinstance(frame_minimum.get('size'),(list,tuple)) and len(frame_minimum['size'])==2:
+        mw,mh=float(frame_minimum['size'][0]),float(frame_minimum['size'][1])
+        cx0,cy0,cw0,ch0=[float(v) for v in record['payload']['bbox']]
+        w_img,h_img=float(graph.image_size[0]),float(graph.image_size[1])
+        nw=min(w_img,max(cw0,mw))
+        nh=min(h_img,max(ch0,mh))
+        if record['payload'].get('align')=='center':
+            nx=min(max(0.0,cx0-0.5*(nw-cw0)),max(0.0,w_img-nw))
+        else:
+            nx=min(cx0,max(0.0,w_img-nw))
+        ny=min(cy0,max(0.0,h_img-nh))
+        record['payload']['bbox']=[round(nx,2),round(ny,2),round(nw,2),round(nh,2)]
+        record['bbox']=list(record['payload']['bbox'])
+        record['frame_minimum']=frame_minimum
     proof=output/(identifier+'-owner.npz')
     np.savez_compressed(proof,mask=mask,restore_bbox=box,backing_patch=patch)
     record.update(state='STAGED',quality='REVIEW_REQUIRED',candidate_id=candidate.candidate_id,
@@ -71,6 +111,8 @@ def stage(candidate_dir, graph, baseline_dir, output):
         complete_owner_scope=True,human_acceptance=False,mask_sha256=array_sha(mask.astype('uint8')),
         owner_evidence={'file':proof.name,'sha256':digest(proof),
                         'method':record.get('owner_method','source-derived-four-sided-backing-and-ink/1')})
+    if trimmed_overlap_px:
+        record['trimmed_owner_overlap_pixels'] = trimmed_overlap_px
     baseline.selected[identifier]=record;baseline.transactions.append(record)
     # Layout proposals are private SceneGraph changes; the existing adapter is
     # still the only writer of public SlideIR.

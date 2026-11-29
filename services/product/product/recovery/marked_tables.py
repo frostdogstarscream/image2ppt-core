@@ -28,6 +28,155 @@ def _lines(tile, axis):
     return [int(round(float(np.median(g)))) + 1 for g in groups if len(g)]
 
 
+def _infer_whitespace_gutters(
+    enclosed_ocr: list[dict],
+    x_lo: int,
+    x_hi: int,
+    min_gutter_px: int = 12,
+) -> list[int] | None:
+    """Infer column boundary xs from clean vertical whitespace gutters separating >=2 aligned text columns."""
+    if x_hi - x_lo < 80 or len(enclosed_ocr) < 6:
+        return None
+    occ = np.zeros(x_hi - x_lo, dtype=bool)
+    for ln in enclosed_ocr:
+        lx, _, lw, _ = [int(round(float(v))) for v in ln['bbox']]
+        sx0 = max(0, lx - x_lo)
+        sx1 = min(x_hi - x_lo, lx + lw - x_lo)
+        if sx1 > sx0:
+            occ[sx0:sx1] = True
+    # Find internal empty runs >= min_gutter_px (ignore leading/trailing margins)
+    first_ink = int(np.argmax(occ)) if occ.any() else 0
+    last_ink = len(occ) - int(np.argmax(occ[::-1])) if occ.any() else 0
+    if last_ink <= first_ink + 40:
+        return None
+    gutters: list[int] = []
+    run_s = None
+    for idx in range(first_ink, last_ink):
+        if not occ[idx]:
+            if run_s is None:
+                run_s = idx
+        elif run_s is not None:
+            if idx - run_s >= min_gutter_px:
+                gutters.append(x_lo + (run_s + idx) // 2)
+            run_s = None
+    if not gutters:
+        return None
+    return [x_lo, *gutters, x_hi]
+
+
+def _detect_flat_ruled_rows_tables(image: np.ndarray, ocr_lines: list[dict]) -> list[dict]:
+    """Detect borderless-column horizontal-rule tables (>=4 uniform width horizontal dividers + >=2 column gutters)."""
+    h_img, w_img = image.shape[:2]
+    valid_ocr = [ln for ln in ocr_lines if ln.get('score', 0) >= 0.85 and len(ln.get('bbox', [])) == 4]
+    if len(valid_ocr) < 6 or h_img < 90 or w_img < 220:
+        return []
+    img_f = image.astype(np.float32)
+    h_diff = np.abs(img_f[1:, :, :] - img_f[:-1, :, :]).max(axis=2) > 6.5
+    h_kern = cv2.getStructuringElement(cv2.MORPH_RECT, (max(120, w_img // 6), 1))
+    h_runs = cv2.morphologyEx(h_diff.astype(np.uint8), cv2.MORPH_OPEN, h_kern)
+    n_c, _, stats, _ = cv2.connectedComponentsWithStats(h_runs, connectivity=8)
+    horiz_segs: list[tuple[int, int, int]] = []
+    for cid in range(1, n_c):
+        sx, sy, sw, sh, _ = [int(v) for v in stats[cid]]
+        if sw >= 220 and sh <= 4 and sw <= 0.92 * w_img:
+            horiz_segs.append((sy, sx, sx + sw))
+    if len(horiz_segs) < 4:
+        return []
+    # Cluster horizontal segments with matching [x0, x1] within 14px
+    horiz_segs.sort()
+    used_s: set[int] = set()
+    candidates: list[dict] = []
+    for i_s, (y0_s, x0_s, x1_s) in enumerate(horiz_segs):
+        if i_s in used_s:
+            continue
+        grp = [(y0_s, x0_s, x1_s)]
+        for j_s in range(i_s + 1, len(horiz_segs)):
+            y_j, x0_j, x1_j = horiz_segs[j_s]
+            if abs(x0_j - x0_s) <= 14 and abs(x1_j - x1_s) <= 14:
+                grp.append((y_j, x0_j, x1_j))
+        # Deduplicate close parallel rule lines within 6px
+        ys_sorted = sorted(g[0] for g in grp)
+        ys_u: list[int] = []
+        for yv in ys_sorted:
+            if not ys_u or yv - ys_u[-1] >= 18:
+                ys_u.append(yv)
+        if len(ys_u) < 4:
+            continue
+        gaps = np.diff(ys_u)
+        if np.any(gaps > 110):
+            continue
+        bx0 = max(0, int(round(np.median([g[1] for g in grp]))) - 2)
+        bx1 = min(w_img, int(round(np.median([g[2] for g in grp]))) + 2)
+        box = [bx0, max(0, ys_u[0] - 2), bx1 - bx0, min(h_img - max(0, ys_u[0] - 2), ys_u[-1] - ys_u[0] + 4)]
+        enclosed = [ln for ln in valid_ocr if intersection(ln['bbox'], box) >= 0.75 * max(1.0, ln['bbox'][2] * ln['bbox'][3])]
+        if len(enclosed) < 6:
+            continue
+        xs = _infer_whitespace_gutters(enclosed, box[0], box[0] + box[2])
+        if not xs or len(xs) < 3:
+            continue
+        # Verify at least 80% of grid cells contain OCR text
+        n_rows = len(ys_u) - 1
+        n_cols = len(xs) - 1
+        hits_cell = 0
+        for r_idx in range(n_rows):
+            rt, rb = ys_u[r_idx], ys_u[r_idx + 1]
+            for c_idx in range(n_cols):
+                cl, cr = xs[c_idx], xs[c_idx + 1]
+                cell_b = [cl, rt, cr - cl, rb - rt]
+                if any(intersection(ln['bbox'], cell_b) >= 0.50 * max(1.0, ln['bbox'][2] * ln['bbox'][3]) for ln in enclosed):
+                    hits_cell += 1
+        if hits_cell >= int(0.80 * n_rows * n_cols):
+            for j_s in range(i_s, len(horiz_segs)):
+                if abs(horiz_segs[j_s][1] - x0_s) <= 14 and abs(horiz_segs[j_s][2] - x1_s) <= 14:
+                    used_s.add(j_s)
+            candidates.append({'id': f'auto-flat-tbl-{len(candidates) + 1}', 'route': 'table', 'bbox': box})
+    return candidates
+
+
+def detect_candidate_tables(image: np.ndarray, ocr_lines: list[dict]) -> list[dict]:
+    """Deterministically detect ruled grid tables (closed cross-grid or horizontal-rule + column-gutter tables)."""
+    h_img, w_img = image.shape[:2]
+    if h_img < 80 or w_img < 120 or len(ocr_lines) < 6:
+        return []
+    img_i = image.astype(np.int16)
+    h_edge = np.zeros((h_img, w_img), dtype=np.uint8)
+    v_edge = np.zeros((h_img, w_img), dtype=np.uint8)
+    h_edge[:-1, :] = (np.abs(img_i[1:, :, :] - img_i[:-1, :, :]).max(axis=2) > 18).astype(np.uint8)
+    v_edge[:, :-1] = (np.abs(img_i[:, 1:, :] - img_i[:, :-1, :]).max(axis=2) > 18).astype(np.uint8)
+
+    h_kern = cv2.getStructuringElement(cv2.MORPH_RECT, (max(80, w_img // 10), 1))
+    v_kern = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(45, h_img // 12)))
+    h_long = cv2.morphologyEx(h_edge, cv2.MORPH_OPEN, h_kern)
+    v_long = cv2.morphologyEx(v_edge, cv2.MORPH_OPEN, v_kern)
+    grid = cv2.dilate(h_long, np.ones((3, 3), np.uint8)) | cv2.dilate(v_long, np.ones((3, 3), np.uint8))
+    cross = (cv2.dilate(h_long, np.ones((5, 5), np.uint8)) > 0) & (cv2.dilate(v_long, np.ones((5, 5), np.uint8)) > 0)
+
+    valid_ocr = [ln for ln in ocr_lines if ln.get('score', 0) >= 0.85 and len(ln.get('bbox', [])) == 4]
+    n_c, lbl, stats, _ = cv2.connectedComponentsWithStats(grid.astype(np.uint8), connectivity=8)
+    candidates: list[dict] = []
+    for cid in range(1, n_c):
+        gx, gy, gw, gh, _ = [int(v) for v in stats[cid]]
+        if gw < 120 or gh < 60 or gw * gh > 0.72 * w_img * h_img:
+            continue
+        comp_cross = cross[gy:gy + gh, gx:gx + gw] & (lbl[gy:gy + gh, gx:gx + gw] == cid)
+        nc_x, _, _, _ = cv2.connectedComponentsWithStats(comp_cross.astype(np.uint8), connectivity=8)
+        if nc_x - 1 < 6:
+            continue
+        ys = _lines(image[gy:gy + gh, gx:gx + gw], 0)
+        xs = _lines(image[gy:gy + gh, gx:gx + gw], 1)
+        if len(ys) < 3 or len(xs) < 3:
+            continue
+        box = [max(0, gx - 2), max(0, gy - 2), min(w_img - max(0, gx - 2), gw + 4), min(h_img - max(0, gy - 2), gh + 4)]
+        enclosed = [ln for ln in valid_ocr if intersection(ln['bbox'], box) >= 0.75 * max(1.0, ln['bbox'][2] * ln['bbox'][3])]
+        if len(enclosed) < 6:
+            continue
+        candidates.append({'id': f'auto-det-tbl-{len(candidates) + 1}', 'route': 'table', 'bbox': box})
+    for ft in _detect_flat_ruled_rows_tables(image, ocr_lines):
+        if not any(intersection(ft['bbox'], ex['bbox']) >= 0.50 * min(ft['bbox'][2] * ft['bbox'][3], ex['bbox'][2] * ex['bbox'][3]) for ex in candidates):
+            candidates.append(ft)
+    return candidates
+
+
 def table_from_mark(image, mark, lines, fonts):
     from image2ppt_vision.table_reconstruction import verify_table
     from image2ppt_vision.plans import PlanValidationError
@@ -37,9 +186,17 @@ def table_from_mark(image, mark, lines, fonts):
     l, t = max(0, x - 9), max(0, y - 9)
     tile = image[t : y + h + 10, l : x + w + 10]
     ys = [t + i for i in _lines(tile, 0)]
+    if len(ys) < 3:
+        diff_h = np.abs(np.diff(tile.astype(float), axis=0)).max(2)
+        hits_h = np.flatnonzero((diff_h > 6.5).mean(axis=1) > 0.68)
+        groups_h = np.split(hits_h, np.flatnonzero(np.diff(hits_h) > 4) + 1)
+        ys = [t + int(round(float(np.median(g)))) + 1 for g in groups_h if len(g)]
     if len(ys) < 3 or len(ys) > 100:
         return None
     xs = [l + i for i in _lines(tile[ys[1] - t + 2 : ys[-1] - t - 2], 1)]
+    if len(xs) < 3:
+        in_lines = [ln for ln in lines if ln.get('score', 0) >= 0.85 and intersection(ln['bbox'], [x, y, w, h]) >= 0.75 * max(1.0, ln['bbox'][2] * ln['bbox'][3])]
+        xs = _infer_whitespace_gutters(in_lines, x, x + w) or []
     if len(xs) < 3 or len(xs) > 32 or min(np.diff(ys)) < 14 or min(np.diff(xs)) < 22:
         return None
     box = [xs[0] - 2, ys[0] - 2, xs[-1] - xs[0] + 5, ys[-1] - ys[0] + 5]

@@ -33,11 +33,12 @@ def main():
     from ..experiment import PROFILES
     submit.add_argument('--experiment-profile',choices=PROFILES)
     submit.add_argument('--goal',default='Restore these images as an editable PPTX.')
-    submit.add_argument('--tool-profile',choices=('all','basic'),default='all')
+    submit.add_argument('--tool-profile',choices=('all','basic','planner'),default='all')
     submit.add_argument('--agent-steps',type=int,default=None)
     submit.add_argument('--seconds',type=int,default=None)
     submit.add_argument('--agent-thinking',action=argparse.BooleanOptionalAction,default=False)
     submit.add_argument('--agent-model',default=None)
+    submit.add_argument('--office-mode',choices=('local','remote'),default=None)
     for name in ('status','cancel','artifacts'):
         command=commands.add_parser(name);command.add_argument('job_id')
         if name=='artifacts':command.add_argument('--output')
@@ -56,6 +57,7 @@ def main():
                 params={k:v for k,v in params.items() if v is not None}
                 if options.experiment_profile:params['experiment_profile']=options.experiment_profile
                 if options.agent_model:params['agent_model']=options.agent_model
+                if options.office_mode:params['office_mode']=options.office_mode
                 response=client.post('/api/v1/jobs',params=params,files=files)
         else:
             route='/api/v1/jobs/'+options.job_id

@@ -20,6 +20,73 @@ def _signed_area(pts: np.ndarray) -> float:
     return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
 
 
+def _rgb_triplet_de2000(rgb1: np.ndarray, rgb2: np.ndarray) -> float:
+    """Compute perceptual CIEDE2000 between two RGB triplets in [0, 255]."""
+    p1 = np.clip(np.asarray(rgb1, dtype=np.float32).reshape(1, 1, 3) / 255.0, 0.0, 1.0)
+    p2 = np.clip(np.asarray(rgb2, dtype=np.float32).reshape(1, 1, 3) / 255.0, 0.0, 1.0)
+    lab1 = cv2.cvtColor(p1, cv2.COLOR_RGB2LAB)[0, 0]
+    lab2 = cv2.cvtColor(p2, cv2.COLOR_RGB2LAB)[0, 0]
+
+    L1, a1, b1 = float(lab1[0]), float(lab1[1]), float(lab1[2])
+    L2, a2, b2 = float(lab2[0]), float(lab2[1]), float(lab2[2])
+    c1 = float(np.hypot(a1, b1))
+    c2 = float(np.hypot(a2, b2))
+    cbar = 0.5 * (c1 + c2)
+    c25_7 = 25.0 ** 7
+    cbar7 = cbar ** 7
+    g = 0.5 * (1.0 - float(np.sqrt(cbar7 / (cbar7 + c25_7))))
+
+    a1p = (1.0 + g) * a1
+    a2p = (1.0 + g) * a2
+    c1p = float(np.hypot(a1p, b1))
+    c2p = float(np.hypot(a2p, b2))
+    h1p = float(np.degrees(np.arctan2(b1, a1p)) % 360.0)
+    h2p = float(np.degrees(np.arctan2(b2, a2p)) % 360.0)
+
+    dLp = L2 - L1
+    dCp = c2p - c1p
+    c_prod = c1p * c2p
+    if c_prod == 0.0:
+        dh = 0.0
+    else:
+        dh = h2p - h1p
+        if dh > 180.0:
+            dh -= 360.0
+        elif dh < -180.0:
+            dh += 360.0
+    dHp = 2.0 * float(np.sqrt(max(0.0, c_prod))) * float(np.sin(np.radians(0.5 * dh)))
+
+    Lbar = 0.5 * (L1 + L2)
+    Cbar = 0.5 * (c1p + c2p)
+    hsum = h1p + h2p
+    if c_prod == 0.0:
+        hbar = hsum
+    elif abs(h1p - h2p) > 180.0:
+        hbar = 0.5 * (hsum + 360.0) if hsum < 360.0 else 0.5 * (hsum - 360.0)
+    else:
+        hbar = 0.5 * hsum
+
+    t = (
+        1.0
+        - 0.17 * float(np.cos(np.radians(hbar - 30.0)))
+        + 0.24 * float(np.cos(np.radians(2.0 * hbar)))
+        + 0.32 * float(np.cos(np.radians(3.0 * hbar + 6.0)))
+        - 0.20 * float(np.cos(np.radians(4.0 * hbar - 63.0)))
+    )
+    l50_sq = (Lbar - 50.0) ** 2
+    sl = 1.0 + (0.015 * l50_sq) / float(np.sqrt(20.0 + l50_sq))
+    sc = 1.0 + 0.045 * Cbar
+    sh = 1.0 + 0.015 * Cbar * t
+    Cbar7 = Cbar ** 7
+    rt = (
+        -2.0
+        * float(np.sqrt(Cbar7 / (Cbar7 + c25_7)))
+        * float(np.sin(np.radians(60.0 * float(np.exp(-(((hbar - 275.0) / 25.0) ** 2))))))
+    )
+    de_sq = (dLp / sl) ** 2 + (dCp / sc) ** 2 + (dHp / sh) ** 2 + rt * (dCp / sc) * (dHp / sh)
+    return float(np.sqrt(max(0.0, de_sq)))
+
+
 def _rasterize_contours(
     outer_and_holes: list[tuple[np.ndarray, bool]],
     w: int,
@@ -44,7 +111,8 @@ def try_vectorize_monochrome_icon(
     shape_id: str,
     z: int,
 ) -> Shape | None:
-    """Convert a uniform single-color icon RGBA into a native `geometry='custom'` `Shape` if pixel-faithful."""
+    """Convert a uniform single-color icon RGBA into a native `geometry='custom'` `Shape` if pixel-faithful
+    and high-contrast against `backing_crop`."""
     if rgba.ndim != 3 or rgba.shape[2] != 4:
         return None
     h, w = rgba.shape[:2]
@@ -70,6 +138,14 @@ def try_vectorize_monochrome_icon(
     if color_dev_p85 > 16.0:
         return None
 
+    # Enforce foreground-vs-backdrop contrast gate (rejects pale pad crescents such as #D6EBFC)
+    bg_pool = backing_crop[~fg_vis] if int((~fg_vis).sum()) >= 8 else backing_crop.reshape(-1, 3)
+    bg_med = np.median(bg_pool.astype(np.float32), axis=0)
+    rgb_contrast = float(np.linalg.norm(fg_rgb.astype(np.float32) - bg_med))
+    de2000_contrast = _rgb_triplet_de2000(fg_rgb, bg_med)
+    if rgb_contrast < 38.0 or de2000_contrast < 18.0:
+        return None
+
     pad = 2
     alpha_pad = np.pad(alpha, pad, mode='constant', constant_values=0)
     up = cv2.resize(alpha_pad, ((w + 2 * pad) * 4, (h + 2 * pad) * 4), interpolation=cv2.INTER_LINEAR)
@@ -90,7 +166,7 @@ def try_vectorize_monochrome_icon(
         if area < 4.5:
             continue
         is_hole = int(hier[cid][3]) >= 0
-        eps = 1.8 if area < 200 else 2.2
+        eps = 1.35 if area < 200 else 1.75
         approx = (cv2.approxPolyDP(cnt, eps, True).reshape(-1, 2).astype(np.float64) + 0.5) / 4.0 - float(pad)
         approx[:, 0] = np.clip(approx[:, 0], 0.0, float(w))
         approx[:, 1] = np.clip(approx[:, 1], 0.0, float(h))
@@ -106,8 +182,18 @@ def try_vectorize_monochrome_icon(
     if not ordered_rings or total_pts > 320:
         return None
 
+    src_f = source_crop.astype(np.float32)
+    bck_f = backing_crop.astype(np.float32)
     recomp = _rasterize_contours(ordered_rings, w, h, fg_rgb, backing_crop)
-    err = np.abs(recomp - source_crop.astype(np.float32)).max(2)
+
+    fg_eval = fg_vis | (np.linalg.norm(src_f - bck_f, axis=2) >= 18.0)
+    if not fg_eval.any():
+        return None
+    fg_recon_mae = float(np.abs(recomp[fg_eval] - src_f[fg_eval]).mean())
+    if fg_recon_mae > 5.5:
+        return None
+
+    err = np.abs(recomp - src_f).max(2)
     if float(err.mean()) > 4.8 or float(np.percentile(err, 95)) > 26.0:
         return None
 

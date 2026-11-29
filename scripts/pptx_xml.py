@@ -45,13 +45,27 @@ def _replace_paragraphs(item, node, ir):
     for spec in node["paragraphs"]:
         paragraph = ET.SubElement(body, q("a:p"))
         attrs = {"algn": {"left": "l", "center": "ctr", "right": "r"}[spec.get("align", "left")]}
+        bullet = spec.get("bullet")
         if "left_indent_px" in spec:
             attrs["marL"] = str(round(spec["left_indent_px"] * scale * 9525))
+            if bullet and spec["left_indent_px"] > 0:
+                indent_px = min(float(spec["left_indent_px"]), 28.0)
+                attrs["indent"] = str(-round(indent_px * scale * 9525))
+        elif bullet:
+            attrs["marL"] = str(round(14.0 * scale * 9525))
+            attrs["indent"] = str(-round(14.0 * scale * 9525))
         props = ET.SubElement(paragraph, q("a:pPr"), attrs)
         for field, tag in (("line_spacing_pt", "lnSpc"), ("space_before_pt", "spcBef"), ("space_after_pt", "spcAft")):
             if field in spec:
                 spacing = ET.SubElement(props, q("a:" + tag))
                 ET.SubElement(spacing, q("a:spcPts"), {"val": str(round(spec[field] * 100))})
+        if bullet:
+            if bullet.get("color"):
+                bu_clr = ET.SubElement(props, q("a:buClr"))
+                ET.SubElement(bu_clr, q("a:srgbClr"), {"val": bullet["color"]})
+            if bullet.get("size_pct") is not None:
+                ET.SubElement(props, q("a:buSzPct"), {"val": str(round(float(bullet["size_pct"]) * 1000))})
+            ET.SubElement(props, q("a:buChar"), {"char": bullet["char"]})
         props.append(_text_properties("a:defRPr", spec))
         for run in spec.get("runs", [{"text": spec["text"]}]):
             style = {**spec, **run}
@@ -130,6 +144,26 @@ def adapt_slide(xml, ir):
                                         "y": str(round(cmd["y"] * 100)),
                                     })
                         sp_pr.insert(p_idx, cg)
+                elif node.get("adj_px") is not None and node.get("geometry") in (
+                    "homePlate", "chevron", "snip1Rect", "round2SameRect",
+                    "round2DiagRect", "parallelogram", "trapezoid"
+                ):
+                    prst = sp_pr.find("a:prstGeom", NS)
+                    if prst is not None:
+                        min_side = max(1.0, min(float(node["bbox"][2]), float(node["bbox"][3])))
+                        adj_cap = 50000 if "round2" in node["geometry"] else 100000
+                        adj = min(adj_cap, max(0, round(float(node["adj_px"]) / min_side * 100000)))
+                        av = prst.find("a:avLst", NS)
+                        if av is None:
+                            av = ET.SubElement(prst, q("a:avLst"))
+                        else:
+                            for ch in list(av):
+                                av.remove(ch)
+                        if node["geometry"] in ("round2SameRect", "round2DiagRect"):
+                            ET.SubElement(av, q("a:gd"), {"name": "adj1", "fmla": f"val {adj}"})
+                            ET.SubElement(av, q("a:gd"), {"name": "adj2", "fmla": "val 0"})
+                        else:
+                            ET.SubElement(av, q("a:gd"), {"name": "adj", "fmla": f"val {adj}"})
                 if node.get("fill_opacity") is not None:
                     _set_alpha(sp_pr.find("a:solidFill/a:srgbClr", NS), node["fill_opacity"])
                 if node.get("fill_gradient"):
@@ -245,14 +279,21 @@ def adapt_slide(xml, ir):
                     font.set("typeface", node["font"][field])
     sw, sh = ir["canvas"]["source_px"]
     tw, th = ir["canvas"]["target_px"]
+    node_by_id = {n["id"]: n for n in ir["nodes"]}
+    group_leaves = {}
     for group in ir["groups"]:
         members = [objects[id] for id in group["member_ids"]]
         first = min(list(tree).index(member) for member in members)
-        member_nodes = [n for n in ir["nodes"] if n["id"] in group["member_ids"]]
-        left = min(n["bbox"][0] for n in member_nodes)
-        top = min(n["bbox"][1] for n in member_nodes)
-        right = max(n["bbox"][0] + n["bbox"][2] for n in member_nodes)
-        bottom = max(n["bbox"][1] + n["bbox"][3] for n in member_nodes)
+        leaves = []
+        for mid in group["member_ids"]:
+            if mid in node_by_id:
+                leaves.append(node_by_id[mid])
+            else:
+                leaves.extend(group_leaves[mid])
+        left = min(n["bbox"][0] for n in leaves)
+        top = min(n["bbox"][1] for n in leaves)
+        right = max(n["bbox"][0] + n["bbox"][2] for n in leaves)
+        bottom = max(n["bbox"][1] + n["bbox"][3] for n in leaves)
         x, y = round(left / sw * tw * 9525), round(top / sh * th * 9525)
         w, h = round((right - left) / sw * tw * 9525), round((bottom - top) / sh * th * 9525)
         grp = ET.Element(q("p:grpSp"))
@@ -271,6 +312,15 @@ def adapt_slide(xml, ir):
             tree.remove(member)
             grp.append(member)
         tree.insert(first, grp)
+        objects[group["id"]] = grp
+        group_leaves[group["id"]] = leaves
+    lock_tags = {q("a:spLocks"), q("a:picLocks"), q("a:cxnSpLocks")}
+    for parent in list(xml.iter()):
+        for child in list(parent):
+            if child.tag in lock_tags:
+                child.attrib.pop("noGrp", None)
+                if not child.attrib and len(child) == 0:
+                    parent.remove(child)
     return xml
 
 

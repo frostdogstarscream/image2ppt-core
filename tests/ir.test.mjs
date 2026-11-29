@@ -314,3 +314,37 @@ test('accepts P1 extended shape, image, table, and chart properties and rejects 
   assert.throws(()=>validateIR(badFmt),/value_format/);
 });
 
+test('accepts homePlate/adj_px, paragraph bullets, and nested groups',()=>{
+  const x=fixture();
+  x.evidence.push(
+    {id:'ev-hp',kind:'shape',bbox:[20,120,260,60]},
+    {id:'ev-badge',kind:'shape',bbox:[24,130,30,30]},
+    {id:'ev-lbl',kind:'text',bbox:[60,132,120,26],text:'项目清单'},
+  );
+  x.nodes.push(
+    {id:'hp',type:'shape',bbox:[20,120,260,60],z:2,evidence_ids:['ev-hp'],geometry:'homePlate',adj_px:28,fill:'0068D6'},
+    {id:'badge',type:'shape',bbox:[24,130,30,30],z:3,evidence_ids:['ev-badge'],geometry:'roundRect',corner_radius_px:6,fill:'FFFFFF'},
+    {id:'lbl',type:'text',bbox:[60,132,120,26],z:4,evidence_ids:['ev-lbl'],text:'项目清单',font:{latin:'Arial',ea:'Microsoft YaHei',size_pt:14},color:'FFFFFF'},
+  );
+  x.nodes[0].paragraphs=[{
+    text:'收入增长 18%',
+    font:{latin:'Arial',ea:'Microsoft YaHei',size_pt:24},
+    color:'222222',
+    bold:false,
+    left_indent_px:18,
+    bullet:{char:'•',color:'0068D6',size_pct:100},
+  }];
+  x.groups=[
+    {id:'inner_g',member_ids:['badge','lbl']},
+    {id:'outer_g',member_ids:['hp','inner_g']},
+  ];
+  assert.doesNotThrow(()=>validateIR(x));
+
+  const badAdj=structuredClone(x); badAdj.nodes[1].adj_px=999;
+  assert.throws(()=>validateIR(badAdj),/adj_px/);
+  const badBu=structuredClone(x); badBu.nodes[0].paragraphs[0].bullet.char='';
+  assert.throws(()=>validateIR(badBu),/bullet\.char/);
+  const badNest=structuredClone(x); badNest.groups=[{id:'outer_g',member_ids:['hp','inner_g']},{id:'inner_g',member_ids:['badge','lbl']}];
+  assert.throws(()=>validateIR(badNest),/成员不存在/);
+});
+

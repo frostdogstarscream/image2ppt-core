@@ -13,30 +13,70 @@ from ..parallel_store import key
 
 
 def apply_move_groups(ir, movement):
-    """Bring members together only when all crossed nonmembers are disjoint."""
+    """Bring members together (supporting nested groups) when crossed nonmembers allow it."""
     ordered = sorted(ir['nodes'], key=lambda n: n['z'])
     used = set()
+    group_leaves = {}
+    top_group_for_leaf = {}
     for ids in movement:
-        members = set(ids)
-        if len(members) < 2 or members & used:
+        raw_members = set()
+        for mid in ids:
+            if mid in group_leaves:
+                raw_members.update(group_leaves[mid])
+            else:
+                raw_members.add(mid)
+        if len(raw_members) < 2:
             continue
-        candidates = [(n, i) for i, n in enumerate(ordered) if n['id'] in members]
-        if len(candidates) != len(members):
+        touched_used = raw_members & used
+        if touched_used:
+            touched_groups = {top_group_for_leaf[m] for m in touched_used if m in top_group_for_leaf}
+            if len(touched_used) != len(touched_used & set(top_group_for_leaf)):
+                continue
+            if not touched_groups or any(not (group_leaves[gid] <= raw_members) for gid in touched_groups):
+                continue
+        candidates = [(n, i) for i, n in enumerate(ordered) if n['id'] in raw_members]
+        if len(candidates) != len(raw_members):
+            continue
+        # Ensure at least two top-level members (free nodes or inner groups) exist for this group
+        top_units = []
+        seen_units = set()
+        for n, _ in candidates:
+            unit = top_group_for_leaf.get(n['id'], n['id'])
+            if unit not in seen_units:
+                seen_units.add(unit)
+                top_units.append(unit)
+        if len(top_units) < 2:
             continue
         first = candidates[0][1]
+        last = candidates[-1][1]
+        # Reject if an external group straddles `first` or `last`, which would split it in z-order
+        straddling_external_group = False
+        for gid, leaves in group_leaves.items():
+            if leaves <= raw_members:
+                continue
+            in_span = any(ordered[idx]['id'] in leaves for idx in range(first, last + 1))
+            if in_span:
+                out_span = any(
+                    ordered[idx]['id'] in leaves
+                    for idx in [*range(0, first), *range(last + 1, len(ordered))]
+                )
+                if out_span:
+                    straddling_external_group = True
+                    break
+        if straddling_external_group:
+            continue
         if any(
             intersection(n['bbox'], other['bbox']) > 0
             for n, idx in candidates
             for other in ordered[first:idx]
-            if other['id'] not in members
+            if other['id'] not in raw_members
         ):
             continue
         children = [n for n, _ in candidates]
-        last = candidates[-1][1]
         pre_children = []
         post_nonmembers = []
         for n in ordered[first:last]:
-            if n['id'] in members:
+            if n['id'] in raw_members:
                 continue
             is_lower_layer = (
                 n.get('type') == 'shape'
@@ -51,10 +91,16 @@ def apply_move_groups(ir, movement):
                 pre_children.append(n)
             else:
                 post_nonmembers.append(n)
-        tail = [n for n in ordered[last + 1:] if n['id'] not in members]
+        tail = [n for n in ordered[last + 1:] if n['id'] not in raw_members]
         ordered = [*ordered[:first], *pre_children, *children, *post_nonmembers, *tail]
-        ir['groups'].append({'id': 'g-' + key(sorted(ids))[:16], 'member_ids': [n['id'] for n in children]})
-        used.update(members)
+        gid = 'g-' + key(sorted(raw_members))[:16]
+        if gid in group_leaves:
+            gid = f'{gid}-{len(group_leaves)}'
+        ir['groups'].append({'id': gid, 'member_ids': top_units})
+        group_leaves[gid] = frozenset(raw_members)
+        for m in raw_members:
+            top_group_for_leaf[m] = gid
+        used.update(raw_members)
     if used:
         for z, node in enumerate(ordered):
             node['z'] = z

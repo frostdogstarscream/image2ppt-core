@@ -36,7 +36,7 @@ def merge_batches(manifest_file,target):
         lookup={r.get('Id'):r for r in source_rels};mapping={};current_ids={r.get('Id') for r in relations[number]}
         highest=max(int(e.get('id','0')) for e in root.findall('.//p:cNvPr',NS))
         for child in other_tree:
-            if child.tag not in ('{'+NS['p']+'}sp','{'+NS['p']+'}pic'):continue
+            if child.tag not in ('{'+NS['p']+'}sp','{'+NS['p']+'}pic','{'+NS['p']+'}cxnSp'):continue
             child=deepcopy(child)
             for element in child.iter():
                 for key,value in list(element.attrib.items()):
@@ -66,7 +66,7 @@ def merge_batches(manifest_file,target):
     for number,(root,ir) in slide_trees.items():
         tree=root.find('p:cSld/p:spTree',NS);objects={}
         for item in list(tree):
-            if item.tag not in ('{'+NS['p']+'}sp','{'+NS['p']+'}pic'):continue
+            if item.tag not in ('{'+NS['p']+'}sp','{'+NS['p']+'}pic','{'+NS['p']+'}cxnSp'):continue
             nv=item.find('.//p:cNvPr',NS)
             if nv is None or nv.get('name') in objects:raise ValueError('duplicate or missing batch object name')
             objects[nv.get('name')]=item

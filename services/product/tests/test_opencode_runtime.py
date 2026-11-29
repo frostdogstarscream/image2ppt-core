@@ -1951,6 +1951,75 @@ def test_default_batch_defers_crops_and_auto_crop_region_protects_repairable_tex
     assert cx + cw <= t_rep.bbox[0] + 1e-6
 
 
+def test_finalize_job_allows_honest_review_required_visual_review_and_runs_audit(job, monkeypatch):
+    """Honest record_visual_review(passed=False) proceeds through finalize_job, runs audit, and publishes REVIEW_REQUIRED."""
+    from PIL import ImageDraw, ImageFont
+    from product import fonts
+
+    service, identifier, directory = job
+    manifest = fonts.font_manifest([])
+    record = next(r for r in manifest['fonts'] if r['family'] == 'Arial' and not r['bold'])
+    monkeypatch.setattr(fonts, 'font_manifest', lambda texts: {'fonts': [record]})
+
+    w, h = 420, 220
+    img = Image.new('RGB', (w, h), (245, 248, 252))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.truetype(record['file'], 20, index=record['index'])
+    draw.text((40, 60), 'Honest Audit Title', font=font, fill=(24, 38, 66))
+    tb = draw.textbbox((40, 60), 'Honest Audit Title', font=font)
+    src = directory / 'inputs/01.png'
+    img.save(src)
+    ocr_data = {'lines': [{
+        'id': 'l-title', 'text': 'Honest Audit Title', 'score': 0.99,
+        'bbox': [float(tb[0]), float(tb[1]), float(tb[2] - tb[0]), float(tb[3] - tb[1])],
+    }]}
+    write(directory / 'ocr.json', ocr_data)
+    st = service.state(identifier)
+    cur = st.read()
+    cur['ocr'] = {'1': str(directory / 'ocr.json')}
+    write(st.root / 'state.json', cur)
+
+    evidence = {
+        'surface': {'background': 'F5F8FC', 'shapes': []},
+        'text': {
+            'styles': [{'id': 's1', 'role': 'title', 'ea': 'Arial', 'latin': 'Arial', 'size_px': 20.0, 'bold': False, 'color': '182642'}],
+            'texts': [{'id': 't-001', 'text': 'Honest Audit Title', 'bbox': ocr_data['lines'][0]['bbox'], 'style': 's1', 'z': 2}],
+        },
+        'asset': {'objects': []},
+    }
+    call(service, identifier, 'create_scene', page=1, evidence=evidence)
+    batch = call(service, identifier, 'batch_reconstruct_page', page=1, include_assets=False, include_containers=False, use_inpaint=False, verify_office=False)
+    assert batch['status'] == 'STAGED_LOCAL'
+    call(service, identifier, 'commit_candidate', candidate_id=batch['candidate_id'], expected_version=batch['version'])
+
+    call(service, identifier, 'compose_delivery')
+    val = call(service, identifier, 'validate_office')
+    assert val['status'] == 'PASS'
+    eids = [r['id'] for r in val['required_evidence']]
+    service.call('get_evidence', identifier, evidence_ids=eids)
+    st_fin = service.state(identifier)
+    for eid in eids:
+        st_fin.evidence(eid, delivered=True)
+    rev = call(service, identifier, 'record_visual_review', review={
+        'passed': False,
+        'checked': ['content', 'completeness', 'layout', 'residual', 'background', 'editing'],
+        'findings': [{'item': 'remaining minor mismatch'}],
+        'observations': [{'summary': 'minor text styling difference noted honestly'}],
+        'minor_deviations': [],
+        'evidence_ids': eids,
+        'reason': 'Minor remaining visual defect flagged by agent review.',
+    })
+    assert rev['status'] == 'REVIEW_REQUIRED'
+
+    fin = call(service, identifier, 'finalize_job')
+    assert fin['status'] == 'REVIEW_REQUIRED'
+    assert fin.get('reason') != 'current Office and OpenCode evidence required'
+    assert fin['visual_review']['status'] == 'REVIEW_REQUIRED'
+    assert isinstance(fin.get('independent_audit'), dict) and fin['independent_audit'].get('pages')
+    assert (directory / 'delivery' / 'result.pptx').is_file()
+    assert (directory / 'delivery' / 'summary.json').is_file()
+
+
 
 
 

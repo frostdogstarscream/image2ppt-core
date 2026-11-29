@@ -61,6 +61,20 @@ def measure_text_appearance(source, bbox, blocked=None):
     if agreement < 0.50:
         return None
     fg_rgb = np.clip(np.median(values[in_cluster], axis=0).round(), 0, 255).astype(int)
+    bg_med = np.median(backing.reshape(-1, 3), axis=0)
+    if float(np.abs(fg_rgb.astype(float) - bg_med).max()) <= 16.0:
+        hi_mask = ink & (delta >= np.percentile(delta[ink], 90))
+        hi_vals = crop[hi_mask].astype(float)
+        if len(hi_vals) >= 4:
+            dists = np.abs(hi_vals - bg_med).max(1)
+            keep_hi = hi_vals[dists >= np.percentile(dists, 50)]
+            cand_rgb = np.clip(np.median(keep_hi, axis=0).round(), 0, 255).astype(int)
+            if float(np.abs(cand_rgb.astype(float) - bg_med).max()) > 16.0:
+                fg_rgb = cand_rgb
+            else:
+                return None
+        else:
+            return None
     hex_color = ''.join(f'{v:02X}' for v in fg_rgb)
     return {'color_rgb': fg_rgb, 'color_hex': hex_color, 'agreement': agreement,
             'backing': backing, 'backing_error': float(error), 'backing_class': bg_class, 'ink': ink}

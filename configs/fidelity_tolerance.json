@@ -32,6 +32,13 @@
   "scorecard_gate": {
     "target_raster_plate_content_fraction": 0.15,
     "warn_raster_plate_content_fraction": 0.35,
-    "max_succeeded_raster_plate_content_fraction": 0.85
+    "max_succeeded_raster_plate_content_fraction": 0.35
+  },
+  "exploded_view_gate": {
+    "max_ghost_png_transparent_fraction": 0.94,
+    "min_solid_asset_opaque_core_fraction": 0.10,
+    "max_text_punch_hole_objects": 0,
+    "max_nogrp_locks": 0,
+    "min_non_logo_line_recall": 0.95
   }
 }

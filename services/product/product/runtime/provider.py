@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import re
+import ssl
+import time
 
 import httpx
 
@@ -176,6 +178,54 @@ def provider_id(provider):
     return 'image2ppt-moma'
 
 
+def _strip_code_fence(text: str) -> str:
+    s = (text or '').strip()
+    if s.startswith('```'):
+        first_nl = s.find('\n')
+        if first_nl >= 0:
+            s = s[first_nl + 1:]
+        else:
+            s = s[3:]
+        if s.endswith('```'):
+            s = s[:-3]
+    return s.strip()
+
+
+class VisionUnavailable(RuntimeError):
+    """Raised when no multimodal vision model is configured for image inspection."""
+
+
+def format_vlm_error(exc: Exception) -> str:
+    """Format a secret-redacted error summary safe to persist in JSON artifacts."""
+    cls_name = type(exc).__name__
+    msg = str(exc or '')[:200]
+    detail = getattr(exc, 'transport_detail', '')
+    combined = f'{cls_name}: {msg}' if msg else cls_name
+    if detail:
+        combined = f'{combined} | {str(detail)[:200]}'
+    for secret in all_secret_env_values():
+        if secret and secret in combined:
+            combined = combined.replace(secret, '***REDACTED***')
+    return combined[:420]
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """Create a strict TLS context trusting OS system CAs plus certifi and custom CA bundles."""
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ca_bundle = certifi.where()
+        if ca_bundle and Path(ca_bundle).is_file():
+            ctx.load_verify_locations(cafile=ca_bundle)
+    except Exception:
+        pass
+    for env_var in ('SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE'):
+        ca_path = os.environ.get(env_var, '').strip()
+        if ca_path and Path(ca_path).is_file():
+            ctx.load_verify_locations(cafile=ca_path)
+    return ctx
+
+
 class OpenAICompatReviewer:
     """OpenAI-compatible multimodal client with multi-key failover and credential redaction."""
 
@@ -200,6 +250,7 @@ class OpenAICompatReviewer:
         self.thinking_mode = thinking_mode
         self.last_usage = None
         self.reported_model = None
+        self._ssl_context = _build_ssl_context()
 
     def _redact(self, text: str) -> str:
         return 'credential_redacted' if any(k in text for k in self.keys) else text
@@ -211,40 +262,55 @@ class OpenAICompatReviewer:
             'User-Agent': 'image2ppt-product/1.0',
             'x-opencode-session': self.session,
         }
-        for idx, api_key in enumerate(self.keys):
-            has_next = idx + 1 < len(self.keys)
-            try:
-                with httpx.Client(trust_env=False, follow_redirects=False, timeout=httpx.Timeout(300, connect=20)) as client:
-                    response = client.post(
-                        self.base_url + '/chat/completions',
-                        json=body,
-                        headers={'Authorization': 'Bearer ' + api_key, **headers_base},
-                    )
-                if response.status_code != 200:
-                    err = PipelineError(f'{self.provider}_http_{response.status_code}')
-                    if has_next and (response.status_code in (401, 402, 403, 429) or response.status_code >= 500):
+        backoff_waits = (15.0, 30.0, 45.0)
+        for backoff_idx in range(len(backoff_waits) + 1):
+            pass_transient = True
+            for idx, api_key in enumerate(self.keys):
+                has_next = idx + 1 < len(self.keys)
+                try:
+                    with httpx.Client(
+                        verify=self._ssl_context,
+                        trust_env=False,
+                        follow_redirects=False,
+                        timeout=httpx.Timeout(300, connect=20),
+                    ) as client:
+                        response = client.post(
+                            self.base_url + '/chat/completions',
+                            json=body,
+                            headers={'Authorization': 'Bearer ' + api_key, **headers_base},
+                        )
+                    if response.status_code != 200:
+                        err = PipelineError(f'{self.provider}_http_{response.status_code}')
+                        if response.status_code not in (429, 503):
+                            pass_transient = False
                         last_error = err
+                        if has_next and (response.status_code in (401, 402, 403, 429) or response.status_code >= 500):
+                            continue
+                        break
+                    data = response.json()
+                    choice = data['choices'][0]
+                    content = choice['message']['content']
+                    if isinstance(content, list):
+                        content = ''.join(p.get('text', '') for p in content if isinstance(p, dict))
+                    if any(k in content for k in self.keys):
+                        raise PipelineError('credential_echo_rejected')
+                    if choice.get('finish_reason') not in ('stop', None):
+                        raise ValueError(f'{self.provider} response truncated')
+                    self.last_usage = data.get('usage')
+                    self.reported_model = data.get('model')
+                    return {'data': data, 'content': content, 'finish_reason': choice.get('finish_reason')}
+                except httpx.HTTPError as exc:
+                    pass_transient = False
+                    err = PipelineError(f'{self.provider}_{type(exc).__name__}')
+                    err.transport_detail = self._redact(str(exc))[:500]
+                    last_error = err
+                    if has_next:
                         continue
-                    raise err
-                data = response.json()
-                choice = data['choices'][0]
-                content = choice['message']['content']
-                if isinstance(content, list):
-                    content = ''.join(p.get('text', '') for p in content if isinstance(p, dict))
-                if any(k in content for k in self.keys):
-                    raise PipelineError('credential_echo_rejected')
-                if choice.get('finish_reason') not in ('stop', None):
-                    raise ValueError(f'{self.provider} response truncated')
-                self.last_usage = data.get('usage')
-                self.reported_model = data.get('model')
-                return {'data': data, 'content': content, 'finish_reason': choice.get('finish_reason')}
-            except httpx.HTTPError as exc:
-                err = PipelineError(f'{self.provider}_{type(exc).__name__}')
-                err.transport_detail = self._redact(str(exc))[:500]
-                last_error = err
-                if has_next:
-                    continue
-                raise err from None
+                    break
+            if pass_transient and backoff_idx < len(backoff_waits):
+                time.sleep(backoff_waits[backoff_idx])
+                continue
+            break
         raise last_error or PipelineError(f'{self.provider}_request_failed')
 
     def _build_body(self, system: str, context: dict, images: list, contract) -> dict:
@@ -274,9 +340,8 @@ class OpenAICompatReviewer:
         return body
 
     def ask(self, system, context, images, contract):
-        from image2ppt_planner.client import strip_code_fence
         res = self._post(self._build_body(system, context, images, contract))
-        return json.loads(strip_code_fence(res['content']))
+        return json.loads(_strip_code_fence(res['content']))
 
     def ask_receipted(self, system, context, images, contract, receipt):
         from ..pipeline import PipelineError
@@ -367,6 +432,19 @@ def resolve_review_config(job=None, *, mutate_env: bool = False) -> tuple[str, s
     return rev_prov, rev_base, rev_keys, rev_model
 
 
+def has_independent_vlm_reviewer(job=None) -> bool:
+    """Return True only when an independent multimodal VLM reviewer is actually configured."""
+    try:
+        rev_prov, _, rev_keys, _ = resolve_review_config(job, mutate_env=False)
+    except ValueError:
+        return False
+    if not rev_keys:
+        return False
+    if rev_prov == 'deepseek' and not os.environ.get('IMAGE2PPT_REVIEW_PROVIDER', '').strip():
+        return False
+    return True
+
+
 def review_actor(job, session: str):
     prov, base_url, keys, model = resolve_review_config(job, mutate_env=False)
     thinking_mode = 'thinking' if prov in ('deepseek', 'opencode_go') else 'enable_thinking'
@@ -376,6 +454,71 @@ def review_actor(job, session: str):
         api_keys=keys,
         model=model,
         session=session,
+        thinking_mode=thinking_mode,
+    )
+
+
+def resolve_vision_spec(job=None) -> tuple[str, str, list[str], str]:
+    """Resolve dedicated multimodal vision (provider, base_url, api_keys, model_id).
+
+    DeepSeek text models are never automatically routed to multimodal vision calls.
+    """
+    request = _read_request(job)
+    agent_provider = request.get('agent_inference_provider') or os.environ.get('IMAGE2PPT_AGENT_PROVIDER', 'moma')
+    explicit_prov = os.environ.get('IMAGE2PPT_VISION_PROVIDER', '').strip()
+    explicit_model = os.environ.get('IMAGE2PPT_VISION_MODEL', '').strip()
+
+    if explicit_prov:
+        if explicit_prov == 'deepseek' or explicit_prov not in SUPPORTED_PROVIDERS:
+            raise VisionUnavailable('no_vision_model')
+        if explicit_prov == 'moma':
+            keys = moma_api_keys()
+            if not keys:
+                raise VisionUnavailable('no_vision_model')
+            return 'moma', (os.environ.get('MOMA_BASE_URL') or MOMA_BASE_URL), keys, (explicit_model or DEFAULT_MOMA_MODEL)
+        key = os.environ.get('OPENCODE_GO_API_KEY') or (os.environ.get('IMAGE2PPT_AGENT_API_KEY') if agent_provider == 'opencode_go' else '')
+        if not key:
+            raise VisionUnavailable('no_vision_model')
+        raw_m = explicit_model or DEFAULT_GO_MODEL
+        return 'opencode_go', (os.environ.get('OPENCODE_GO_BASE_URL') or GO_BASE_URL), [key], GO_MODEL_ALIASES.get(raw_m, raw_m)
+
+    mm_keys = moma_api_keys()
+    if mm_keys:
+        req_model = str(request.get('agent_model') or os.environ.get('IMAGE2PPT_AGENT_MODEL') or '').strip()
+        if req_model and 'deepseek' in req_model.lower():
+            req_model = ''
+        model = explicit_model or req_model or os.environ.get('MOMA_MODEL') or DEFAULT_MOMA_MODEL
+        return 'moma', (os.environ.get('MOMA_BASE_URL') or MOMA_BASE_URL), mm_keys, model
+
+    if agent_provider == 'opencode_go':
+        go_key = os.environ.get('IMAGE2PPT_AGENT_API_KEY') or os.environ.get('OPENCODE_GO_API_KEY') or ''
+        if go_key:
+            raw_m = explicit_model or request.get('agent_model') or os.environ.get('IMAGE2PPT_AGENT_MODEL') or DEFAULT_GO_MODEL
+            return 'opencode_go', (os.environ.get('OPENCODE_GO_BASE_URL') or GO_BASE_URL), [go_key], GO_MODEL_ALIASES.get(raw_m, raw_m)
+
+    raise VisionUnavailable('no_vision_model')
+
+
+def has_vision_model(job=None) -> bool:
+    """Return True when a multimodal vision model is configured for image inspection."""
+    try:
+        resolve_vision_spec(job)
+        return True
+    except VisionUnavailable:
+        return False
+
+
+def vision_actor(job=None) -> OpenAICompatReviewer:
+    """Return an OpenAICompatReviewer pinned to a multimodal-capable vision provider."""
+    prov, base_url, keys, model = resolve_vision_spec(job)
+    thinking_mode = 'thinking' if prov == 'opencode_go' else 'enable_thinking'
+    session = Path(job).name if job is not None else 'vision'
+    return OpenAICompatReviewer(
+        provider=prov,
+        base_url=base_url,
+        api_keys=keys,
+        model=model,
+        session=f'vision-{session}',
         thinking_mode=thinking_mode,
     )
 

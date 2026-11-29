@@ -28,11 +28,17 @@ def obtain_layers(source,directory,*,resume=False):
         if all((directory/r['file']).is_file() and digest(directory/r['file'])==r['sha256'] for r in meta['layers']):return directory
         if not resume:raise ValueError('incomplete LayerD pack; resume explicitly')
     token=os.environ.get('LAYERD_TOKEN_FILE')
+    url=os.environ.get('LAYERD_URL')
+    if (not token or not url) and (ROOT/'.runtime/parallel-services.json').is_file():
+        cfg=json.loads((ROOT/'.runtime/parallel-services.json').read_text(encoding='utf-8')).get('layerd') or {}
+        token=token or cfg.get('token_file')
+        url=url or cfg.get('url')
     if not token:raise RuntimeError('layerd_token_file_missing')
+    url=url or 'http://127.0.0.1:18840'
     directory.parent.mkdir(parents=True,exist_ok=True)
     log=directory.with_suffix('.log')
     args=[sys.executable,str(ROOT/'services/layerd/client.py'),'--input',str(source),'--output',str(directory),
-          '--url',os.environ.get('LAYERD_URL','http://127.0.0.1:18840'),'--token-file',token]
+          '--url',str(url),'--token-file',str(token)]
     timeout=int(os.environ.get('IMAGE2PPT_LAYERD_TIMEOUT','1200'))
     if not 1<=timeout<=1200:raise ValueError('invalid LayerD tool timeout')
     args.extend(['--timeout',str(timeout)])

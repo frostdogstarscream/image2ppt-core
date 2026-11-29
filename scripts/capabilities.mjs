@@ -45,6 +45,7 @@ export const IR_SHAPE_GEOMETRIES = Object.freeze([
   'straightConnector1', 'bentConnector3', 'curvedConnector3',
   // common slide presets and custom vector paths
   'trapezoid', 'parallelogram', 'hexagon', 'diamond', 'triangle',
+  'homePlate', 'snip1Rect', 'round2SameRect', 'round2DiagRect',
   'custom',
 ]);
 

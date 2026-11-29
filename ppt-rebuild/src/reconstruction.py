@@ -88,19 +88,61 @@ def layer_contributions(layers, mask):
     return sorted(result, key=lambda v: v["z"])
 
 
-def extract_rgba(source, background, mask):
-    """Unmix source over the estimated background, preserving straight alpha.
+def _erode_3x3(mask_b):
+    h, w = mask_b.shape
+    if h == 0 or w == 0:
+        return mask_b.copy()
+    p = np.pad(mask_b, 1, mode='edge')
+    return (
+        p[:-2, :-2] & p[:-2, 1:-1] & p[:-2, 2:]
+        & p[1:-1, :-2] & p[1:-1, 1:-1] & p[1:-1, 2:]
+        & p[2:, :-2] & p[2:, 1:-1] & p[2:, 2:]
+    )
 
-    Alpha is at least the value needed to keep recovered RGB inside the gamut.
-    Fully transparent pixels carry zero RGB. Recomposition is measured separately.
-    """
+
+def _box_sum_5x5(arr):
+    h, w = arr.shape[:2]
+    pad_width = ((2, 2), (2, 2)) + (() if arr.ndim == 2 else ((0, 0),))
+    p = np.pad(arr, pad_width, mode='constant', constant_values=0)
+    out = np.zeros_like(arr, dtype=np.float64)
+    for dy in range(5):
+        for dx in range(5):
+            out += p[dy:dy + h, dx:dx + w]
+    return out
+
+
+def extract_rgba(source, background, mask):
+    """Unmix source over background with an opaque solid core and local-projected AA edge ring."""
+    mask_b = np.asarray(mask, dtype=bool)
+    if not mask_b.any():
+        return np.zeros((*mask_b.shape, 4), dtype=np.uint8)
     src, bg = source.astype(np.float64), background.astype(np.float64)
     delta = src - bg
-    minimum = np.where(delta >= 0, delta / np.maximum(255 - bg, 1), -delta / np.maximum(bg, 1)).max(axis=2)
-    alpha = np.where(mask, np.clip(minimum + 0.02, 1 / 255, 1), 0)
-    foreground = np.clip(bg + delta / np.maximum(alpha[..., None], 1 / 255), 0, 255)
-    rgba = np.dstack((foreground.round().astype(np.uint8), (alpha * 255).round().astype(np.uint8)))
-    rgba[~mask] = 0
+    abs_max = np.abs(delta).max(axis=2)
+    minimum = np.where(delta >= 0, delta / np.maximum(255.0 - bg, 1.0), -delta / np.maximum(bg, 1.0)).max(axis=2)
+
+    solid_core = _erode_3x3(mask_b) & (abs_max >= 8.0)
+    alpha = np.where(mask_b, np.clip(minimum + 0.02, 1.0 / 255.0, 1.0), 0.0)
+    if solid_core.any():
+        alpha = np.where(solid_core, 1.0, alpha)
+        core_w = _box_sum_5x5(solid_core.astype(np.float64))
+        core_rgb_sum = _box_sum_5x5(np.where(solid_core[..., None], src, 0.0))
+        local_fg = core_rgb_sum / np.maximum(core_w[..., None], 1.0)
+        vec = local_fg - bg
+        vec_norm2 = np.sum(vec * vec, axis=2)
+        has_local = mask_b & (~solid_core) & (core_w >= 1.0) & (vec_norm2 >= 16.0)
+        if has_local.any():
+            proj = np.sum(delta * vec, axis=2) / np.maximum(vec_norm2, 1.0)
+            proj_alpha = np.clip(np.maximum(proj, minimum + 0.01), 1.0 / 255.0, 1.0)
+            alpha = np.where(has_local, proj_alpha, alpha)
+    alpha = np.where(mask_b & (alpha >= 0.90) & (abs_max >= 14.0), 1.0, alpha)
+
+    alpha_u8 = np.where(mask_b, np.clip(np.rint(alpha * 255.0), 1, 255), 0).astype(np.uint8)
+    a_q = alpha_u8.astype(np.float64) / 255.0
+    foreground = np.where(solid_core[..., None], np.clip(np.rint(src), 0.0, 255.0),
+                          np.clip(bg + delta / np.maximum(a_q[..., None], 1.0 / 255.0), 0.0, 255.0))
+    rgba = np.dstack((np.rint(foreground).astype(np.uint8), alpha_u8))
+    rgba[~mask_b] = 0
     return rgba
 
 

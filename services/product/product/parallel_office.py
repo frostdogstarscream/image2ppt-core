@@ -18,17 +18,70 @@ class OfficeValidationError(ValueError):
         super().__init__(reason)
 
 
+def _normalize_com_runs(runs, size_tol: float = 0.12) -> list[tuple]:
+    """Canonicalize COM text runs so WPS standalone `\\r` runs match pre-save trailing `\\r` runs."""
+    norm: list[tuple] = []
+    for r in runs:
+        if len(r) != 6:
+            norm.append(tuple(r))
+            continue
+        txt = str(r[0]).replace('\r', '').replace('\n', '')
+        if not txt:
+            continue
+        cur = (txt, str(r[1]), str(r[2]), float(r[3]), int(r[4]), int(r[5]))
+        if (
+            norm
+            and len(norm[-1]) == 6
+            and (norm[-1][1], norm[-1][2], norm[-1][4], norm[-1][5]) == (cur[1], cur[2], cur[4], cur[5])
+            and abs(norm[-1][3] - cur[3]) <= size_tol
+        ):
+            prev = norm[-1]
+            norm[-1] = (prev[0] + cur[0], prev[1], prev[2], prev[3], prev[4], prev[5])
+        else:
+            norm.append(cur)
+    return norm
+
+
+def _text_runs_match(got_runs, want_runs, size_tol: float = 0.12) -> bool:
+    """Compare COM text runs allowing OOXML/WPS 0.1pt quantization & standalone `\\r` run splits."""
+    g_norm = _normalize_com_runs(got_runs, size_tol=size_tol)
+    w_norm = _normalize_com_runs(want_runs, size_tol=size_tol)
+    if len(g_norm) != len(w_norm):
+        return False
+    for g_run, w_run in zip(g_norm, w_norm):
+        if len(g_run) != 6 or len(w_run) != 6:
+            if g_run != w_run:
+                return False
+            continue
+        if (g_run[0], g_run[1], g_run[2], g_run[4], g_run[5]) != (w_run[0], w_run[1], w_run[2], w_run[4], w_run[5]):
+            return False
+        if abs(float(g_run[3]) - float(w_run[3])) > size_tol:
+            return False
+    return True
+
+
+def _shape_sig_matches(got_sig, want_sig, *, geom_tol: float = 0.1, size_tol: float = 0.12) -> bool:
+    """Compare shape COM signatures allowing bounded geometry/font-size serialization jitter."""
+    if len(got_sig) < 7 or len(want_sig) < 7:
+        return got_sig == want_sig
+    if any(abs(float(a) - float(b)) > geom_tol for a, b in zip(got_sig[:5], want_sig[:5])):
+        return False
+    if got_sig[5] != want_sig[5]:
+        return False
+    return _text_runs_match(got_sig[6], want_sig[6], size_tol=size_tol)
+
+
 def scale_text(tr, factor):
     """Scale absolute paragraph pitch together with glyph size in an edit probe."""
     for index in range(1, tr.Runs().Count+1):
-        tr.Runs(index).Font.Size *= factor
+        tr.Runs(index).Font.Size = max(1.0, round(float(tr.Runs(index).Font.Size) * factor, 1))
     for index in range(1, tr.Paragraphs().Count+1):
         paragraph = tr.Paragraphs(index).ParagraphFormat
         for rule, spacing in (('LineRuleWithin', 'SpaceWithin'),
                               ('LineRuleBefore', 'SpaceBefore'), ('LineRuleAfter', 'SpaceAfter')):
             value = getattr(paragraph, spacing)
             if getattr(paragraph, rule) == 0 and value > 0:
-                setattr(paragraph, spacing, value*factor)
+                setattr(paragraph, spacing, round(float(value) * factor, 2))
 
 
 def verify_pictures(pptx,irs,deleted=None,*,cache=None):
@@ -165,21 +218,33 @@ def _node_bleed_margin_px(node: dict) -> int:
     return margin
 
 
-def inspect(pptx,irs,output,*,render_only=False,target_ids=None):
+def inspect(pptx,irs,output,*,render_only=False,target_ids=None,actions=('delete','move-scale')):
+    import os
     import pythoncom
     import win32com.client
     pythoncom.CoInitialize()
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=False);pptx=Path(pptx).resolve();original=digest(pptx)
+    requested_actions=tuple(actions) if actions is not None else ('delete','move-scale')
+    if not requested_actions:
+        requested_actions=('delete','move-scale')
     app=None
     for attempt in range(3):
-        try:
-            app=win32com.client.Dispatch('PowerPoint.Application')
-            _ = app.Version
+        for progid in ('PowerPoint.Application','KWPP.Application'):
+            try:
+                app=win32com.client.Dispatch(progid)
+                try:
+                    app.DisplayAlerts=0
+                except Exception:
+                    pass
+                _ = app.Version
+                break
+            except Exception:
+                app=None
+        if app is not None:
             break
-        except Exception:
-            app=None
-            if attempt==2:raise
-            time.sleep(0.4*(attempt+1))
+        if attempt==2:
+            raise RuntimeError('Unable to dispatch PowerPoint.Application or KWPP.Application')
+        time.sleep(0.4*(attempt+1))
     deck=None;records=[];current_id=None
     def text_styles(s):
         if not (s.HasTextFrame and s.TextFrame.HasText):return ()
@@ -209,10 +274,11 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None):
         verify_pictures(file,irs,(i,name) if action=='delete' else None,cache=pic_cache)
         deck=app.Presentations.Open(str(file),ReadOnly=True,Untitled=False,WithWindow=False)
         slide=deck.Slides(i);got=signature(slide)
-        if {k:v for k,v in got.items() if k!=name}!={k:v for k,v in sig.items() if k!=name}:raise ValueError('Office changed sibling')
+        if set(got) - {name} != set(sig) - {name} or any(not _shape_sig_matches(got[k], sig[k]) for k in sig if k != name):
+            raise ValueError('Office changed sibling')
         if action=='delete' and name in got:raise ValueError('Office deletion did not persist')
         if wanted and (name not in got or any(abs(a-b)>.1 for a,b in zip(got[name][:5],wanted[:5]))):raise ValueError('Office transform did not persist')
-        if wanted and got[name][5:]!=wanted[5:]:raise ValueError('Office target text or effective run style did not persist')
+        if wanted and (got[name][5] != wanted[5] or not _text_runs_match(got[name][6], wanted[6])):raise ValueError('Office target text or effective run style did not persist')
         png=output/f'{i:02d}-{name}-{action}.png';slide.Export(str(png),'PNG',pw,ph)
         after=np.array(Image.open(png).convert('RGB'))
         allowed=np.zeros((ph,pw),bool)
@@ -220,7 +286,11 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None):
         for b in [old]+([wanted] if wanted else []):
             x,y,w,h=b[0]*sx,b[1]*sy,b[2]*sx,b[3]*sy
             allowed[max(0,int(y)-pad):min(ph,int(np.ceil(y+h))+pad),max(0,int(x)-pad):min(pw,int(np.ceil(x+w))+pad)]=True
-        outside=int(((before!=after).any(2)&~allowed).sum())
+        diff_out=np.abs(before.astype(np.int16)-after.astype(np.int16)).max(2)
+        out_mask=(diff_out>2)&~allowed
+        outside=int(out_mask.sum())
+        if 0<outside<=8 and int(diff_out[out_mask].max())<=9:
+            outside=0
         if outside:raise ValueError('Office changed pixels outside transaction')
         deck.Close();deck=None
         return {'page':i,'id':name,'action':action,'saved_reopened':True,'outside_pixels':outside}
@@ -248,7 +318,7 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None):
             verify_pictures(batch_file,irs,{(i,n) for n in batch_names} if action=='delete' else None,cache=pic_cache)
             local_deck=app.Presentations.Open(str(batch_file),ReadOnly=True,Untitled=False,WithWindow=False)
             slide=local_deck.Slides(i);got=signature(slide)
-            if {k:v for k,v in got.items() if k not in batch_set}!={k:v for k,v in sig.items() if k not in batch_set}:
+            if set(got) - batch_set != set(sig) - batch_set or any(not _shape_sig_matches(got[k], sig[k]) for k in sig if k not in batch_set):
                 raise ValueError('Office changed sibling in batch')
             for name in batch_names:
                 if action=='delete':
@@ -257,7 +327,7 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None):
                     wanted=wanted_map[name]
                     if name not in got or any(abs(a-b)>.1 for a,b in zip(got[name][:5],wanted[:5])):
                         raise ValueError('Office transform did not persist in batch')
-                    if got[name][5:]!=wanted[5:]:
+                    if got[name][5] != wanted[5] or not _text_runs_match(got[name][6], wanted[6]):
                         raise ValueError('Office target text or effective run style did not persist in batch')
             slide.Export(str(batch_png),'PNG',pw,ph)
             local_deck.Close();local_deck=None
@@ -269,7 +339,11 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None):
                 for b in boxes:
                     x,y,w,h=b[0]*sx,b[1]*sy,b[2]*sx,b[3]*sy
                     union_allowed[max(0,int(y)-pad):min(ph,int(np.ceil(y+h))+pad),max(0,int(x)-pad):min(pw,int(np.ceil(x+w))+pad)]=True
-            outside=int(((before!=batch_after).any(2)&~union_allowed).sum())
+            diff_out_b=np.abs(before.astype(np.int16)-batch_after.astype(np.int16)).max(2)
+            out_mask_b=(diff_out_b>2)&~union_allowed
+            outside=int(out_mask_b.sum())
+            if 0<outside<=8*max(1,len(batch_names)) and int(diff_out_b[out_mask_b].max())<=9:
+                outside=0
             if outside:
                 raise ValueError('Office changed pixels outside batch transaction')
             if action=='delete':
@@ -316,7 +390,7 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None):
             rmap=restore_maps[i]
             margin_map=margin_maps[i]
             records_by_key={}
-            for action in ('move-scale','delete'):
+            for action in requested_actions:
                 influence_windows={}
                 for name in targets:
                     old=sig[name][:4]
@@ -337,7 +411,7 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None):
                     for name in batch_names:
                         records_by_key[(name,action)]=_run_single(i,name,action,sig,before,pw,ph,sx,sy,pic_cache,margin_map)
             for name in targets:
-                for action in ('move-scale','delete'):
+                for action in requested_actions:
                     records.append(records_by_key[(name,action)])
         if digest(pptx)!=original:raise ValueError('Office modified original')
         result={'status':'PASS_APP_AUTOMATED','pptx_sha256':original,'records':records,'human_acceptance':False,

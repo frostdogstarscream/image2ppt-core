@@ -333,8 +333,10 @@ def create_app(root=None, token=None, run_worker=True):
     @app.post('/api/v1/jobs',status_code=202,dependencies=[Depends(auth)])
     def submit(request:Request,files:list[UploadFile]=File(...),object_extraction:str='default',pipeline_mode:str='parallel_review',
                orchestrator:str='pipeline',goal:str='Restore these images as an editable PPTX.',fresh_perception:bool=True,
-               native_variant:str='combined',baseline_only:bool=False,experiment_profile:str|None=None,agent_steps:int|None=None,runtime_seconds:int|None=None,candidate_limit:int=4,model_calls:int=12,office_validations:int=60,tool_profile:str='all',agent_thinking:bool=False,agent_model:str|None=None,agent_provider:str|None=None):
+               native_variant:str='combined',baseline_only:bool=False,experiment_profile:str|None=None,agent_steps:int|None=None,runtime_seconds:int|None=None,candidate_limit:int=4,model_calls:int=12,office_validations:int=60,tool_profile:str='all',agent_thinking:bool=False,agent_model:str|None=None,agent_provider:str|None=None,office_mode:str|None=None):
         from .experiment import PROFILES
+        if office_mode is not None and office_mode not in ('local','remote'):
+            raise HTTPException(422,'未知 Office 模式')
         if agent_provider is not None and agent_provider not in ('deepseek','moma','opencode_go'):
             raise HTTPException(422,'未知模型供应商')
         if native_variant not in ('combined','shape-only','joint-only'):
@@ -352,7 +354,7 @@ def create_app(root=None, token=None, run_worker=True):
         if request.url.path=='/api/v1/jobs' and orchestrator=='pipeline':orchestrator='opencode'
         if os.environ.get('IMAGE2PPT_DEFAULT_ORCHESTRATOR')=='opencode' and orchestrator=='pipeline':orchestrator='opencode'
         if orchestrator not in ('pipeline','opencode'):raise HTTPException(422,'未知执行器')
-        if tool_profile not in ('all','basic'):raise HTTPException(422,'未知工具目录')
+        if tool_profile not in ('all','basic','planner'):raise HTTPException(422,'未知工具目录')
         from .parallel_contracts import strategy,mode
         try:object_route=strategy(object_extraction);selected_mode=mode(pipeline_mode)
         except ValueError:raise HTTPException(422,'未知对象提取模式') from None
@@ -402,6 +404,7 @@ def create_app(root=None, token=None, run_worker=True):
                                      'goal':goal,'fresh_perception':fresh_perception,'candidate_engine':'r12-regional' if orchestrator=='opencode' else 'off',
                                      'agent_steps':agent_steps,'runtime_seconds':runtime_seconds,
                                      'tool_profile':tool_profile, **({'experiment_profile':experiment_profile} if experiment_profile else {}),
+                                     **({'office_mode':office_mode} if office_mode else {}),
                                      'agent_thinking':agent_thinking,
                                      **({'adaptive_budget':{'region_candidates':min(2,candidate_limit),'complex_region_candidates':candidate_limit,
                                          'model_calls':model_calls,'office_validations':office_validations,'max_seconds':runtime_seconds}} if orchestrator=='opencode' else {})})

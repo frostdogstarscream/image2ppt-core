@@ -93,7 +93,7 @@ def test_native_shapes_pentagon_ellipse_gradient_and_scenery_guard(tmp_path):
     pent_fit = try_fit_native_shape_v2(
         arr, [31, 31, 178, 43], np.full((43, 178, 3), [250, 252, 255], float), [], np.zeros((43, 178), bool)
     )
-    assert pent_fit is not None and pent_fit['geometry'] == 'custom' and pent_fit['custom_paths']
+    assert pent_fit is not None and pent_fit['geometry'] == 'homePlate' and float(pent_fit.get('adj_px') or 0.0) > 0.0
 
     ell_fit = try_fit_native_shape_v2(
         arr, [380, 50, 65, 65], field[50:115, 380:445], [], np.zeros((65, 65), bool)
@@ -1727,12 +1727,12 @@ def test_p2_text_recall_composite_cards_and_crop_vector_icons(tmp_path):
     out_dir = ir_out.parent
     sg_out = SceneGraph.model_validate_json((out_dir / 'scene.json').read_text('utf8'))
     assert len(staged_ids) >= 4
-    assert any(s.geometry == 'custom' and s.custom_paths for s in sg_out.surface.shapes)
+    assert any(s.geometry == 'homePlate' and float(s.adj_px or 0.0) > 0.0 for s in sg_out.surface.shapes)
     compiled_b = compile_local([ir_out], tmp_path / 'composite_compiled', [effective_texts(sg_out, ir_out)])
     import zipfile as _zf
     with _zf.ZipFile(compiled_b['pptx']) as z_c:
         s1_xml = z_c.read('ppt/slides/slide1.xml').decode('utf8')
-    assert '<a:custGeom>' in s1_xml
+    assert 'prst="homePlate"' in s1_xml
     for sid in staged_ids:
         rec = sg_out.selected[sid]
         if rec.get('kind') == 'surface':

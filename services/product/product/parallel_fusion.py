@@ -113,13 +113,87 @@ def fuse(snap,branches,ocr):
         'ownership':ownership,'relations':[r.model_dump() for r in relations]})
 
 
-def glyph_evidence(source,box,foreground,backing):
+def _detect_thin_border_mask(delta_max):
+    """Mask 1-2px straight box borders spanning >=75% of the rim or >=85% of a wide crop
+    so primary and secondary glyph masks never treat card frame lines as text."""
+    h, w = delta_max.shape
+    mask = np.zeros((h, w), dtype=bool)
+    vis = delta_max > 10.0
+    if w >= 20 and h >= 6:
+        x0, x1 = (min(3, w // 4), max(min(3, w // 4) + 1, w - min(3, w // 4))) if w > 8 else (0, w)
+        if x1 - x0 >= 16:
+            frac_row = vis[:, x0:x1].mean(axis=1)
+            ys = np.arange(h)
+            in_rim = (ys < 4) | (ys >= h - 4)
+            row_cov = ((in_rim & (frac_row >= 0.65)) | ((w >= 40) & (frac_row >= 0.85)))
+            r = 0
+            while r < h:
+                if row_cov[r]:
+                    end = r
+                    while end + 1 < h and row_cov[end + 1]:
+                        end += 1
+                    if end - r + 1 <= 2:
+                        mask[r:end + 1, :] = True
+                    r = end + 1
+                else:
+                    r += 1
+    if h >= 12 and w >= 10:
+        frac_col = vis.mean(axis=0)
+        xs = np.arange(w)
+        in_col_rim = (xs < 4) | (xs >= w - 4)
+        col_cov = ((in_col_rim & (frac_col >= 0.65)) | ((h >= 36) & (frac_col >= 0.85)))
+        c = 0
+        while c < w:
+            if col_cov[c]:
+                end = c
+                while end + 1 < w and col_cov[end + 1]:
+                    end += 1
+                if end - c + 1 <= 2:
+                    mask[:, c:end + 1] = True
+                c = end + 1
+            else:
+                c += 1
+    return mask
+
+
+def _cluster_secondary_colors(pts, bgs, *, max_clusters=2, min_pixels=12):
+    """Find up to `max_clusters` distinct secondary RGB foreground medians."""
+    if len(pts) < min_pixels:
+        return []
+    dnorms = np.linalg.norm(pts - bgs, axis=1)
+    strong = dnorms >= 24.0
+    cand = pts[strong]
+    cand_bg = bgs[strong]
+    clusters = []
+    for _ in range(max_clusters):
+        if len(cand) < min_pixels:
+            break
+        sample = cand if len(cand) <= 256 else cand[np.linspace(0, len(cand) - 1, 256, dtype=int)]
+        diff = sample[:, None, :] - cand[None, :, :]
+        counts = (np.sum(diff * diff, axis=2) <= 38.0 * 38.0).sum(axis=1)
+        seed = sample[int(np.argmax(counts))]
+        in_cluster = np.linalg.norm(cand - seed, axis=1) <= 38.0
+        if int(in_cluster.sum()) < max(8, min_pixels // 2):
+            break
+        med_fg = np.median(cand[in_cluster], axis=0)
+        med_bg = np.median(cand_bg[in_cluster], axis=0)
+        if float(np.linalg.norm(med_fg - med_bg)) >= 30.0:
+            clusters.append(med_fg)
+        cand = cand[~in_cluster]
+        cand_bg = cand_bg[~in_cluster]
+    return clusters
+
+
+def glyph_evidence(source,box,foreground,backing,*,multi_color:bool=False):
     """Cross-check source ink against color and a separately sampled backing.
 
     Return certain/uncertain pixels, NOT the OCR rectangle. No morphology can
     manufacture visible strokes. In ambiguous regions callers must keep source.
     """
     x,y,w,h=[round(v) for v in box];crop=source[y:y+h,x:x+w].astype(float)
+    if w <= 0 or h <= 0 or crop.size == 0:
+        empty = np.zeros((max(0, h), max(0, w)), dtype=bool)
+        return empty, empty
     bg=backing.astype(float);fg=np.array([int(foreground[i:i+2],16) for i in (0,2,4)],float)
     direction=fg-bg;delta=crop-bg;den=(direction*direction).sum(2)
     alpha=np.clip((delta*direction).sum(2)/np.maximum(den,1),0,1.35)
@@ -127,12 +201,36 @@ def glyph_evidence(source,box,foreground,backing):
     # Low-amplitude compression/background uncertainty is retained, not erased.
     # Source screenshots contain color ringing; bounded color residual accepts
     # these only along the same foreground-to-backing color direction.
-    visible=np.abs(delta).max(2)>6
+    delta_max = np.abs(delta).max(2)
+    visible = delta_max > 6
     fg_norm2 = float((fg * fg).sum())
     s_dark = np.clip((crop * fg).sum(2) / max(fg_norm2, 1.0), 0.35, 1.0)
     dark_err = np.abs(s_dark[..., None] * fg - crop).max(2)
     is_dark_ink = bool(fg.mean() < bg.mean() - 40.0 and fg_norm2 >= 900.0)
     certain = visible & (((error <= 32) & (alpha > .005) & (den > 100)) | (is_dark_ink & (dark_err <= 28)))
+    if multi_color:
+        py = min(3, max(0, (h - 2) // 2)) if h > 6 else 0
+        px = min(3, max(0, (w - 2) // 2)) if w > 6 else 0
+        inner = np.zeros((h, w), dtype=bool)
+        inner[py:h - py if py else h, px:w - px if px else w] = True
+        border_mask = _detect_thin_border_mask(delta_max)
+        certain &= ~border_mask
+        rem = visible & ~certain & inner & ~border_mask
+        if int(rem.sum()) >= 12:
+            bg_full = np.broadcast_to(bg, crop.shape)
+            for sec_fg in _cluster_secondary_colors(crop[rem], bg_full[rem], max_clusters=2, min_pixels=12):
+                sec_dir = sec_fg[None, None, :] - bg_full
+                sec_den = (sec_dir * sec_dir).sum(2)
+                sec_alpha = np.clip((delta * sec_dir).sum(2) / np.maximum(sec_den, 1.0), 0.0, 1.35)
+                sec_err = np.abs(bg_full + sec_alpha[..., None] * sec_dir - crop).max(2)
+                sec_mask = visible & ~border_mask & (sec_err <= 36.0) & (sec_alpha > 0.005) & (sec_den > 100.0)
+                certain |= sec_mask
+        inner_vis = visible & inner & ~border_mask
+        if not certain.any() and int(inner_vis.sum()) >= 12:
+            inner_vals = delta_max[inner_vis]
+            if float(np.percentile(inner_vals, 85)) >= 24.0:
+                thr = max(18.0, float(np.percentile(inner_vals, 85)))
+                certain |= inner_vis & (delta_max >= thr)
     uncertain=visible & ~certain
     return certain,uncertain
 

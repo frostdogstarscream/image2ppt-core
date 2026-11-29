@@ -68,7 +68,8 @@ Composing is a packaging step, not a second recognition pass: each page still ne
 - `needs_review` means there are unresolved source questions. Build checks do not change it to accepted. Set human acceptance only after actual source comparison and editing in the target application.
 - Keep each source, IR and output revision. Do not overwrite old PPTX files or the source. Do not expose sensitive input content in general logs.
 - `authoring.json` binds an author and a timestamp to one exact IR revision. `compile` and `compose` refuse a sidecar whose `ir_sha256` no longer matches its IR (the M1 `replay` command enforces the same rule); `perturb` is exempt because it deliberately builds a throwaway edit. Runs prepared before the sidecar existed carry none and still work. Editing an IR without re-recording is the failure this catches.
-- SlideIR stays at 0.1. Native tables and charts are authored only when `doctor` reports them supported and are image fallbacks everywhere else. Optional `paragraphs` preserves per-line and per-run styles in one editable text box; the protocol reference defines the contract. Semantic connectors and nested groups remain outside the protocol.
+- SlideIR stays at 0.1 and now accepts expanded preset shapes (`homePlate`, `snip1Rect`, `round2SameRect`, `round2DiagRect` with optional `adj_px`), paragraph-level `bullet` glyphs, nested group hierarchies referencing inner group IDs in `groups`, and unlocked native grouping without `noGrp="1"` barriers; see `references/slideir.md`. Native tables and charts are authored only when `doctor` reports them supported and are image fallbacks everywhere else.
+- Manual restoration here stays independent from the automated OpenCode `services/product/` runtime (where perception, container recovery, and delivery auditing happen automatically under `configs/fidelity_tolerance.json`); never confuse a manually authored deck with an automated product run.
 
 ## Delivery
 

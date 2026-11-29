@@ -36,13 +36,15 @@ class InventoryElement(BaseModel):
     category: Literal[
         'title', 'section_header', 'body_text',
         'card_shape', 'ribbon_shape', 'badge_shape', 'divider',
-        'chart', 'table', 'icon', 'photo', 'logo', 'background_scenery',
+        'chart', 'table', 'icon', 'photo', 'logo', 'embedded_ui', 'background_scenery',
     ]
     bbox: list[float] = Field(min_length=4, max_length=4)
     parent_id: str | None = None
     geometry_hint: str | None = None
     has_overlay_text: bool = False
     label: str = ''
+    component_id: str | None = None
+    group_id: str | None = None
 
 
 class VLMPageParseReply(BaseModel):
@@ -189,8 +191,10 @@ def build_deterministic_inventory(
     ocr: dict,
     layout: dict | None,
     assets: list[dict],
+    *,
+    source: np.ndarray | None = None,
 ) -> list[dict]:
-    """Construct baseline `PageStructureInventory/1` elements from OCR + Layout + LayerD."""
+    """Construct baseline `PageStructureInventory/1` elements from OCR + Layout + LayerD + pixel cues."""
     w_img, h_img = image_size
     elements: list[dict] = []
     idx = 1
@@ -258,6 +262,91 @@ def build_deterministic_inventory(
         })
         idx += 1
 
+    # Deterministic background_scenery, dense embedded_ui panels, and sharp-bordered photos
+    if source is not None and source.size > 0:
+        valid_ocr = [
+            ln for ln in ocr.get('lines', [])
+            if _norm(ln.get('text', '')) and len(ln.get('bbox', [])) == 4 and float(ln.get('score', 0)) >= 0.70
+        ]
+        try:
+            from ..recovery.native_shapes import estimate_canvas_field
+            _, _, scenery_guard, _ = estimate_canvas_field(source)
+            if scenery_guard is not None and float(scenery_guard.sum()) >= 0.03 * float(w_img * h_img):
+                sy, sx = np.nonzero(scenery_guard)
+                sb = [round(float(sx.min()), 1), round(float(sy.min()), 1),
+                      round(float(sx.max() - sx.min() + 1), 1), round(float(sy.max() - sy.min() + 1), 1)]
+                if sb[2] * sb[3] >= 0.03 * float(w_img * h_img):
+                    elements.append({
+                        'id': f'inv-{idx:03d}', 'category': 'background_scenery', 'bbox': sb,
+                        'parent_id': None, 'geometry_hint': None, 'has_overlay_text': False, 'label': 'scenery',
+                    })
+                    idx += 1
+        except Exception:
+            pass
+
+        # Dense multi-text UI screenshot panels & sharp-bordered high-entropy photos
+        gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)) / 4.0
+        gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)) / 4.0
+        h_long = cv2.morphologyEx(((gy > 1.8) & (gx < 2.0)).astype('uint8'), cv2.MORPH_OPEN, np.ones((1, 48), np.uint8))
+        v_long = cv2.morphologyEx(((gx > 1.8) & (gy < 2.0)).astype('uint8'), cv2.MORPH_OPEN, np.ones((40, 1), np.uint8))
+        wall = cv2.morphologyEx(cv2.dilate(h_long | v_long, np.ones((3, 3), np.uint8)), cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8))
+        n_cc, _, cc_stats, _ = cv2.connectedComponentsWithStats((wall == 0).astype('uint8'), 4)
+        panel_boxes: list[list[float]] = [
+            [round(float(r['bbox'][0]), 1), round(float(r['bbox'][1]), 1), round(float(r['bbox'][2]), 1), round(float(r['bbox'][3]), 1)]
+            for r in (layout or {}).get('regions', [])
+            if len(r.get('bbox', [])) == 4 and r.get('label') not in ('table', 'chart')
+            and float(r['bbox'][2]) >= 0.28 * w_img and float(r['bbox'][3]) >= 0.28 * h_img
+        ]
+        for cid in range(1, n_cc):
+            bx, by, bw, bh, c_area = [int(v) for v in cc_stats[cid]]
+            if bx <= 1 or by <= 1 or bx + bw >= w_img - 1 or by + bh >= h_img - 1:
+                continue
+            r_area = float(max(1, bw * bh))
+            if float(c_area) < 0.72 * r_area:
+                continue
+            box_f = [float(bx), float(by), float(bw), float(bh)]
+            if bw >= 0.28 * w_img and bh >= 0.28 * h_img and r_area <= 0.72 * float(w_img * h_img):
+                panel_boxes.append(box_f)
+            elif 120 <= bw <= int(0.48 * w_img) and 80 <= bh <= int(0.48 * h_img):
+                if any(intersection(box_f, e['bbox']) >= 0.4 * min(r_area, max(1.0, e['bbox'][2] * e['bbox'][3])) for e in elements):
+                    continue
+                patch = source[by:by + bh, bx:bx + bw]
+                std_val = float(np.std(patch))
+                if std_val >= 18.0:
+                    edge_density = float(((gx[by:by + bh, bx:bx + bw] > 6.0) | (gy[by:by + bh, bx:bx + bw] > 6.0)).mean())
+                    if edge_density >= 0.08:
+                        in_lines = [
+                            ln for ln in valid_ocr
+                            if intersection(box_f, ln['bbox']) >= 0.45 * max(1.0, ln['bbox'][2] * ln['bbox'][3])
+                        ]
+                        if len(in_lines) <= 2:
+                            elements.append({
+                                'id': f'inv-{idx:03d}', 'category': 'photo', 'bbox': [round(v, 1) for v in box_f],
+                                'parent_id': None, 'geometry_hint': 'rect',
+                                'has_overlay_text': bool(in_lines), 'label': 'sharp_photo',
+                            })
+                            idx += 1
+
+        for pb in panel_boxes:
+            in_lines = [
+                ln for ln in valid_ocr
+                if intersection(pb, ln['bbox']) >= 0.65 * max(1.0, ln['bbox'][2] * ln['bbox'][3])
+            ]
+            if len(in_lines) >= 10 and not any(
+                e['category'] == 'embedded_ui'
+                and intersection(pb, e['bbox']) >= 0.5 * min(pb[2] * pb[3], e['bbox'][2] * e['bbox'][3])
+                for e in elements
+            ):
+                med_h = float(np.median([float(ln['bbox'][3]) for ln in in_lines]))
+                if med_h <= 26.0:
+                    elements.append({
+                        'id': f'inv-{idx:03d}', 'category': 'embedded_ui', 'bbox': [round(v, 1) for v in pb],
+                        'parent_id': None, 'geometry_hint': 'rect',
+                        'has_overlay_text': True, 'label': f'embedded_ui ({len(in_lines)} lines)',
+                    })
+                    idx += 1
+
     # Add non-logo OCR text items (identifying main title vs section headers vs body)
     for ln in ocr.get('lines', []):
         txt = _norm(ln.get('text', ''))
@@ -284,6 +373,40 @@ def build_deterministic_inventory(
     return elements
 
 
+def _find_isomorphic_groups(elements: list[dict]) -> list[dict]:
+    """Identify row/column aligned sibling elements sharing category and size."""
+    cands = [
+        el for el in elements
+        if el.get('category') in ('card_shape', 'ribbon_shape', 'badge_shape', 'photo', 'icon')
+        and len(el.get('bbox', [])) == 4 and el['bbox'][2] >= 24.0 and el['bbox'][3] >= 20.0
+    ]
+    used: set[str] = set()
+    groups: list[dict] = []
+    for axis in ('row', 'col'):
+        for seed in cands:
+            if seed['id'] in used:
+                continue
+            sx, sy, sw, sh = [float(v) for v in seed['bbox']]
+            grp = [seed]
+            for other in cands:
+                if other['id'] == seed['id'] or other['id'] in used or other['category'] != seed['category']:
+                    continue
+                ox, oy, ow, oh = [float(v) for v in other['bbox']]
+                if abs(sw - ow) > max(16.0, 0.15 * max(sw, ow)) or abs(sh - oh) > max(16.0, 0.15 * max(sh, oh)):
+                    continue
+                if (axis == 'row' and abs(sy - oy) <= 8.0) or (axis == 'col' and abs(sx - ox) <= 8.0):
+                    grp.append(other)
+            if len(grp) >= 2:
+                used.update(el['id'] for el in grp)
+                groups.append({
+                    'axis': axis,
+                    'category': seed['category'],
+                    'member_ids': [el['id'] for el in grp],
+                    'count': len(grp),
+                })
+    return groups
+
+
 def parse_page_structure(
     state,
     source_path: str | Path,
@@ -293,20 +416,41 @@ def parse_page_structure(
     assets: list[dict] | None = None,
     fonts: dict | None = None,
     use_vlm: bool = True,
+    deck_context: dict | None = None,
+    deck_page: int | None = None,
 ) -> dict:
     """Run deterministic + optional VLM page structure analysis & verified OCR proofreading."""
     from ..recovery.adaptive_policy import AdaptiveBudget
-    from .provider import planning_actor
+    from .provider import VisionUnavailable, format_vlm_error, vision_actor
 
     source_file = Path(source_path)
     source = np.asarray(Image.open(source_file).convert('RGB'))
     h_img, w_img = source.shape[:2]
     src_sha = digest(source_file)
 
-    det_elements = build_deterministic_inventory([w_img, h_img], ocr, layout, assets or [])
+    det_elements = build_deterministic_inventory([w_img, h_img], ocr, layout, assets or [], source=source)
     vlm_status = 'SKIPPED'
+    vlm_error: str | None = None
     applied_corrections: list[dict] = []
     final_elements = det_elements
+
+    deck_key = (deck_context or {}).get('deck_key')
+    deck_status = (deck_context or {}).get('deck_status') or ('NONE' if deck_context is None else 'UNKNOWN')
+    page_role: str | None = None
+    deck_templates_for_page: list[dict] = []
+    deck_components_for_page: list[dict] = []
+    if deck_context and deck_page is not None:
+        dp_int = int(deck_page)
+        for pr in deck_context.get('pages') or []:
+            if int(pr.get('deck_page', -1)) == dp_int:
+                page_role = pr.get('role')
+                break
+        for te in deck_context.get('template_elements') or []:
+            if not te.get('pages') or dp_int in [int(p) for p in te.get('pages', [])]:
+                deck_templates_for_page.append(te)
+        for cmp_el in deck_context.get('components') or []:
+            if not cmp_el.get('pages') or dp_int in [int(p) for p in cmp_el.get('pages', [])]:
+                deck_components_for_page.append(cmp_el)
 
     request_file = state.job / 'request.json'
     request = json.loads(request_file.read_text('utf8')) if request_file.is_file() else {}
@@ -318,10 +462,12 @@ def parse_page_structure(
         cache_dir.mkdir(parents=True, exist_ok=True)
         ocr_digest = key([{'id': r.get('id'), 'text': r.get('text'), 'bbox': r.get('bbox')} for r in ocr.get('lines', [])])
         cache_key = key({
-            'schema': 'PageStructureCall/1',
+            'schema': 'PageStructureCall/3',
             'source_sha256': src_sha,
             'ocr_digest': ocr_digest,
-            'model': request.get('agent_model') or 'default',
+            'deck_key': deck_key or '',
+            'deck_page': deck_page,
+            'page_role': page_role or '',
         })
         cache_file = cache_dir / f'{cache_key}.json'
         raw_reply = None
@@ -330,7 +476,7 @@ def parse_page_structure(
             vlm_status = 'CACHED'
         else:
             try:
-                actor = planning_actor(state.job)
+                actor = vision_actor(state.job)
                 if not budget.reserve('model_calls', {'tool': 'parse_page_structure', 'key': cache_key}):
                     raise RuntimeError('previous page-structure response unknown')
                 compact_ocr = [
@@ -345,24 +491,43 @@ def parse_page_structure(
                 ]
                 system_prompt = (
                     'You are an accurate Chinese/English slide OCR proofreader and layout parser. '
-                    'Inspect the slide image carefully against `ocr_lines`. '
+                    'Inspect the slide image carefully against `ocr_lines` and optional `deck_guidance`. '
                     '1) In `ocr_corrections`, report ONLY lines where OCR misread 1-2 characters '
                     '(e.g. 管理 vs 整理, 选代 vs 迭代, 瓷询 vs 咨询) or brand logo lettering (`is_logo_brand=true`). '
                     'Copy exact source characters from the image; never paraphrase. '
                     '2) In `elements`, list major visual containers/shapes (`card_shape`, `ribbon_shape`, `badge_shape`), '
-                    '`chart`, `photo` (with `has_overlay_text`), `icon`, and `logo` with `[x,y,w,h]` pixel bboxes. '
+                    '`chart`, `table`, `photo` (with `has_overlay_text`), `icon`, `logo`, `embedded_ui`, and '
+                    '`background_scenery` (non-text decorative artwork/illustrations/photographic backdrops; '
+                    'on `cover`/`section`/`closing` slides with illustrated or textured full-bleed backgrounds, '
+                    'include the full-bleed decorative backdrop bbox) with `[x,y,w,h]` pixel bboxes. '
+                    'When an element matches a `deck_guidance.components` archetype, set `component_id`; '
+                    'assign shared `group_id` to elements belonging to one movable card/panel group. '
                     'Return strict JSON matching `output_schema`.'
                 )
+                ask_ctx = {'image_size': [w_img, h_img], 'ocr_lines': compact_ocr}
+                if deck_context and deck_key:
+                    ask_ctx['deck_guidance'] = {
+                        'deck_key': deck_key,
+                        'deck_page': deck_page,
+                        'page_role': page_role,
+                        'template_elements': deck_templates_for_page,
+                        'components': deck_components_for_page,
+                        'palette': deck_context.get('palette') or {},
+                    }
                 raw_reply = actor.ask(
                     system_prompt,
-                    {'image_size': [w_img, h_img], 'ocr_lines': compact_ocr},
+                    ask_ctx,
                     [source_file],
                     VLMPageParseReply,
                 )
                 write(cache_file, raw_reply)
                 vlm_status = 'READY'
+            except VisionUnavailable as exc:
+                vlm_status = 'UNAVAILABLE:no_vision_model'
+                vlm_error = format_vlm_error(exc)
             except Exception as exc:
                 vlm_status = f'UNAVAILABLE:{type(exc).__name__}'
+                vlm_error = format_vlm_error(exc)
 
         if raw_reply is not None:
             try:
@@ -372,15 +537,19 @@ def parse_page_structure(
                         source, ocr, parsed.ocr_corrections, fonts=fonts
                     )
                     # Rebuild text inventory entries with updated verified wording
-                    det_elements = build_deterministic_inventory([w_img, h_img], ocr, layout, assets or [])
+                    det_elements = build_deterministic_inventory([w_img, h_img], ocr, layout, assets or [], source=source)
                 vlm_shapes = [
                     el.model_dump() for el in parsed.elements
-                    if el.category in ('card_shape', 'ribbon_shape', 'badge_shape', 'chart', 'table', 'photo', 'logo')
+                    if el.category in (
+                        'card_shape', 'ribbon_shape', 'badge_shape', 'chart', 'table',
+                        'photo', 'logo', 'embedded_ui', 'background_scenery',
+                    )
                     and all(v >= 0 for v in el.bbox[:2]) and el.bbox[2] > 8 and el.bbox[3] > 8
                 ]
                 # Merge non-duplicate VLM container/shape inventory items with deterministic items
                 merged = list(det_elements)
                 for vel in vlm_shapes:
+                    vel['source'] = 'vlm'
                     vb = vel['bbox']
                     if not any(
                         e['category'] == vel['category']
@@ -391,12 +560,18 @@ def parse_page_structure(
                 final_elements = merged
             except Exception as exc:
                 vlm_status = f'PARSE_FALLBACK:{type(exc).__name__}'
+                vlm_error = format_vlm_error(exc)
 
     return {
         'schema': 'PageStructureInventory/1',
         'source_sha256': src_sha,
         'image_size': [w_img, h_img],
         'vlm_status': vlm_status,
+        'vlm_error': vlm_error,
+        'deck_status': deck_status,
+        'deck_key': deck_key,
+        'page_role': page_role,
         'applied_ocr_corrections': applied_corrections,
+        'isomorphic_groups': _find_isomorphic_groups(final_elements),
         'elements': final_elements,
     }

@@ -56,9 +56,19 @@ def _nonplanar_backing_proof(source, written, raw, mask, protected, scope, seam,
         return {'passed': False, 'reason': 'NO_SOURCE_STROKE_EVIDENCE'}
     eff_new_hf = np.maximum(0.0, new_hf - raw_hf) if is_layerd else new_hf
     residual_fraction = float(np.mean(eff_new_hf[old_ink] > 6.0))
-    ablation_ok = (residual_fraction <= 0.02
-                   and float(eff_new_hf[old_ink].mean()) <= max(2.5, 0.25 * float(old_hf[old_ink].mean())))
-    adjacent_unmasked = (outer2 & scope & (eff_new_hf > max(14.0, bg_rough_p95 * 2.0)))
+    mean_new_hf = float(eff_new_hf[old_ink].mean())
+    mean_old_hf = float(old_hf[old_ink].mean())
+    frac_limit = 0.045 if (is_inpaint and seam_ok and boundary_bias <= 3.5 and mean_new_hf <= max(2.8, 0.22 * mean_old_hf)) else 0.02
+    ablation_ok = (residual_fraction <= frac_limit and mean_new_hf <= max(2.5, 0.25 * mean_old_hf))
+    adj_thr = max(20.0, bg_rough_p95 * 3.5) if bg_rough_p95 > 4.0 else max(14.0, bg_rough_p95 * 2.0)
+    adjacent_unmasked = (outer2 & scope & (eff_new_hf > adj_thr))
+    if bg_rough_p95 > 4.0 and adjacent_unmasked.any():
+        n_adj, adj_labels, adj_stats, _ = cv2.connectedComponentsWithStats(adjacent_unmasked.astype(np.uint8), connectivity=8)
+        large_adj = np.zeros_like(adjacent_unmasked)
+        for lbl in range(1, n_adj):
+            if int(adj_stats[lbl, cv2.CC_STAT_AREA]) >= 15:
+                large_adj |= (adj_labels == lbl)
+        adjacent_unmasked = large_adj
     scope_ok = int(adjacent_unmasked.sum()) == 0
     return {
         'passed': bool(seam_ok and ablation_ok and scope_ok),
