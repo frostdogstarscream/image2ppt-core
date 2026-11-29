@@ -1548,11 +1548,15 @@ def verify_and_merge_patch_groups(
             pass
 
     src_lab = rgb_to_lab(src_rgb)
+    r1_lab = rgb_to_lab(r1)
     r2_lab = rgb_to_lab(r2)
     tn1_by_id = {str(t['id']): t for t in (m1.get('text_nodes') or [])}
     tn2_by_id = {str(t['id']): t for t in (m2.get('text_nodes') or [])}
+    sh1_by_id = {s.id: s for s in m1['blueprint'].shapes}
     sh2_by_id = {s.id: s for s in m2['blueprint'].shapes}
+    parent_of1 = m1.get('parent_of') or {}
     parent_of2 = m2.get('parent_of') or {}
+    styles1 = m1.get('shape_styles') or {}
     styles2 = m2.get('shape_styles') or {}
     live_recs_1 = list(b1.assets) + [
         {'id': n['id'], 'bbox': n['bbox']}
@@ -1655,7 +1659,19 @@ def verify_and_merge_patch_groups(
                 nom_L = float(rgb_to_lab(np.array(hex_to_rgb(str(tn2.get('color') or '1F2937')), dtype=np.float32))[0])
                 nom_delta = nom_L - L_bg_r
                 if (nom_delta * (L_fg_s - L_bg_s)) <= 0.0 or abs(nom_delta) < 12.0:
-                    polarity_inv_cnt += 1
+                    # Only block if this group actually introduced or worsened the inversion vs Pass-1
+                    was_untouched_bystander = False
+                    if tn1 is not None and str(tn2.get('color') or '') == str(tn1.get('color') or '') and tn2.get('bbox') == tn1.get('bbox'):
+                        p_sh1 = sh1_by_id.get(parent_of1.get(tid_chk, ''))
+                        p_fill1 = str((styles1.get(p_sh1.id) or {}).get('fill') or p_sh1.fill_color or '') if p_sh1 is not None else ''
+                        p_fill2 = str((styles2.get(p_sh2.id) or {}).get('fill') or p_sh2.fill_color or '') if p_sh2 is not None else ''
+                        if p_fill1 == p_fill2:
+                            _, L_bg_r1, _ = _lab_otsu_fg_bg(r1_lab[ry0_p:ry1_p, rx0_p:rx1_p])
+                            nom_d1 = nom_L - L_bg_r1
+                            if (nom_d1 * (L_fg_s - L_bg_s)) <= 0.0 or abs(nom_d1) < 12.0:
+                                was_untouched_bystander = True
+                    if not was_untouched_bystander:
+                        polarity_inv_cnt += 1
 
         has_text_fix = bool(g.get('has_verified_text_fix', False)) and picto_cnt == 0 and polarity_inv_cnt == 0
         mae_ok = (mae_after <= mae_before - 0.5) or (has_text_fix and mae_after <= mae_before + 2.5)

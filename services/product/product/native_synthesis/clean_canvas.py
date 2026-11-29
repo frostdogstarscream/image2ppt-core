@@ -287,7 +287,7 @@ def _expand_footprint_and_shadow(
             grad_mag = np.hypot(gx_s, gy_s)
             soft_shadow_px = (
                 in_sweep
-                & ((l2_ext >= 4.0) | (de_ext >= 2.4))
+                & ((l2_ext >= 5.5) & (de_ext >= 3.0))
                 & (l2_ext <= 46.0)
                 & (grad_mag <= 14.0)
             )
@@ -460,9 +460,9 @@ def _try_donor_fill(
                 mp_cov_ok = float(master_valid_mask[comp].mean()) >= 0.90
             if mp_cov_ok:
                 mp_ring = master_plate[ry, rx].astype(np.float32)
-                off = np.clip(np.median(ring_src - mp_ring, axis=0), -10.0, 10.0)
+                off = np.clip(np.median(ring_src - mp_ring, axis=0), -16.0, 16.0)
                 mp_mae = float(np.abs((mp_ring + off[None, :]) - ring_src).mean())
-                if mp_mae <= 6.0:
+                if mp_mae <= 7.5:
                     out = _blend_donor_component(out, master_plate, comp, ring, (x0, y0, bw, bh))
                     rem[comp] = False
                     continue
@@ -658,6 +658,151 @@ def _smooth_fill_components(
     return np.clip(np.rint(work), 0, 255).astype(np.uint8), rem
 
 
+def _fit_band_plane_rgb(
+    work_f32: np.ndarray,
+    ry: np.ndarray,
+    rx: np.ndarray,
+    band_y0: int,
+    band_y1: int,
+    band_x0: int,
+    band_x1: int,
+) -> np.ndarray | None:
+    """Fit a robust 2D linear RGB plane over `(band_y0:band_y1, band_x0:band_x1)` from clean coordinates `(ry, rx)`."""
+    if len(ry) < 24:
+        return None
+    pts = work_f32[ry, rx]
+    med = np.median(pts, axis=0)
+    dists = np.linalg.norm(pts - med[None, :], axis=1)
+    keep = dists <= max(8.0, float(np.percentile(dists, 75)) * 1.35)
+    if int(keep.sum()) >= 20:
+        ry, rx, pts = ry[keep], rx[keep], pts[keep]
+    bh = max(1, band_y1 - band_y0)
+    bw = max(1, band_x1 - band_x0)
+    ny = ((ry.astype(np.float32) - float(band_y0)) / float(bh)) - 0.5
+    nx = ((rx.astype(np.float32) - float(band_x0)) / float(bw)) - 0.5
+    A = np.column_stack([np.ones_like(nx), nx, ny])
+    coefs, *_ = np.linalg.lstsq(A, pts, rcond=None)
+    gy, gx = np.mgrid[0:bh, 0:bw]
+    gy_n = (gy.astype(np.float32) / float(bh)) - 0.5
+    gx_n = (gx.astype(np.float32) / float(bw)) - 0.5
+    return np.clip(coefs[0] + gx_n[..., None] * coefs[1] + gy_n[..., None] * coefs[2], 0.0, 255.0)
+
+
+def _band_smooth_fill_large_holes(
+    work_rgb: np.ndarray,
+    rem_mask: np.ndarray,
+    erase_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fill horizontal 96px bands inside giant merged components (`area >= 4000`) when clean exterior
+    pixels on both sides of that band form a smooth uniform/gentle-gradient backdrop (`grad_p95 <= 4.5`).
+    Avoids handing giant `1700x700` blank-card masks to Big-LaMa where edge colors bleed into grey clouds."""
+    if not rem_mask.any():
+        return work_rgb, rem_mask
+    h, w = work_rgb.shape[:2]
+    work = work_rgb.astype(np.float32).copy()
+    rem = rem_mask.copy()
+
+    gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
+    gx_full = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+    gy_full = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    grad_full = np.hypot(gx_full, gy_full)
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(rem.astype(np.uint8), 8)
+    for idx in range(1, num_labels):
+        x0, y0, bw, bh, area = [int(v) for v in stats[idx]]
+        if area < 4000 or (bw < 240 and bh < 180):
+            continue
+        comp = labels == idx
+        band_h = 96
+        for by0 in range(y0, y0 + bh, band_h):
+            by1 = min(h, min(y0 + bh, by0 + band_h))
+            wy0 = max(0, by0 - 16)
+            wy1 = min(h, by1 + 16)
+            wx0 = max(0, x0 - 64)
+            wx1 = min(w, x0 + bw + 64)
+            band_hole = comp[by0:by1, wx0:wx1] & rem[by0:by1, wx0:wx1]
+            if not band_hole.any():
+                continue
+            clean_win = (~erase_mask[wy0:wy1, wx0:wx1]) & (~rem[wy0:wy1, wx0:wx1])
+            ry_l, rx_l = np.nonzero(clean_win)
+            if len(ry_l) < 48:
+                continue
+            ry = ry_l + wy0
+            rx = rx_l + wx0
+            mid_x = 0.5 * (wx0 + wx1)
+            left_pts = work[ry[rx < mid_x], rx[rx < mid_x]]
+            right_pts = work[ry[rx >= mid_x], rx[rx >= mid_x]]
+            if len(left_pts) < 16 or len(right_pts) < 16:
+                continue
+            if float(np.percentile(grad_full[ry, rx], 95)) > 4.5:
+                continue
+            vals = work[ry, rx]
+            iqr = np.percentile(vals, 75, axis=0) - np.percentile(vals, 25, axis=0)
+            if float(iqr.max()) > 10.0:
+                continue
+            if float(np.abs(np.median(left_pts, axis=0) - np.median(right_pts, axis=0)).max()) > 14.0:
+                continue
+            pred = _fit_band_plane_rgb(work, ry, rx, by0, by1, wx0, wx1)
+            if pred is None:
+                continue
+            sub_px = work[by0:by1, wx0:wx1]
+            sub_px[band_hole] = pred[band_hole]
+            rem[by0:by1, wx0:wx1][band_hole] = False
+
+    return np.clip(np.rint(work), 0, 255).astype(np.uint8), rem
+
+
+def _guard_lama_bright_band_smudge(
+    inpainted: np.ndarray,
+    dil_mask: np.ndarray,
+    erase_mask: np.ndarray,
+) -> np.ndarray:
+    """Reject Big-LaMa dark-grey smudge hallucinations on uniformly bright clean backdrop bands."""
+    if not dil_mask.any():
+        return inpainted
+    h, w = inpainted.shape[:2]
+    out = inpainted.astype(np.float32).copy()
+    in_lab = rgb_to_lab(inpainted)
+    gray = cv2.cvtColor(inpainted, cv2.COLOR_RGB2GRAY)
+    gx_full = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+    gy_full = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    grad_full = np.hypot(gx_full, gy_full)
+
+    band_h = 96
+    for by0 in range(0, h, band_h):
+        by1 = min(h, by0 + band_h)
+        band_dil = dil_mask[by0:by1, :]
+        if not band_dil.any():
+            continue
+        wy0 = max(0, by0 - 24)
+        wy1 = min(h, by1 + 24)
+        clean_win = ~erase_mask[wy0:wy1, :]
+        ry_l, rx_l = np.nonzero(clean_win)
+        if len(ry_l) < 48:
+            continue
+        ry = ry_l + wy0
+        rx = rx_l
+        clean_L = in_lab[ry, rx, 0]
+        if float(np.percentile(clean_L, 10)) < 80.0:
+            continue
+        if float(np.percentile(clean_L, 90) - np.percentile(clean_L, 10)) > 12.0:
+            continue
+        if float(np.percentile(grad_full[ry, rx], 95)) > 4.5:
+            continue
+        clean_rgb = out[ry, rx]
+        p10_rgb = np.percentile(clean_rgb, 10, axis=0)
+        hole_rgb = out[by0:by1, :][band_dil]
+        darkened = np.any(hole_rgb < (p10_rgb[None, :] - 12.0), axis=1)
+        if float(darkened.mean()) < 0.05:
+            continue
+        pred = _fit_band_plane_rgb(out, ry, rx, by0, by1, 0, w)
+        if pred is not None:
+            sub_out = out[by0:by1, :]
+            sub_out[band_dil] = pred[band_dil]
+
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
 def build_clean_background(
     src_rgb: np.ndarray,
     blueprint: NativeSlideBlueprint,
@@ -776,12 +921,13 @@ def build_clean_background(
         ub = shape_u_boxes[s.id]
         erased_shape_boxes.append(ub)
         is_pill_or_badge = s.role in ('header_pill', 'banner', 'section_tag', 'circle_badge', 'arrow_tag', 'connector_arrow', 'subcard', 'dropdown_box')
-        gx = 76 if is_pill_or_badge else 36
-        gy = 52 if is_pill_or_badge else 32
-        b_pad = 16 if s.role in ('card', 'outer_group_frame', 'section_tag', 'connector_arrow') else 12
+        gx = 76 if is_pill_or_badge else 30
+        gy = 52 if is_pill_or_badge else 24
+        b_pad = 12 if s.role in ('outer_group_frame', 'section_tag', 'connector_arrow') else 10
+        sw_px = 22 if s.role in ('card', 'outer_group_frame') else 28
         erase_mask |= _expand_footprint_and_shadow(
             src_rgb, src_lab, ub, all_seed_union,
-            grow_x=gx, grow_y=gy, shadow_sweep_px=28, base_pad=b_pad,
+            grow_x=gx, grow_y=gy, shadow_sweep_px=sw_px, base_pad=b_pad,
             static_guard=static_master, master_plate=resolved_master,
         )
         if s.geometry == 'ellipse' and s.bbox[2] >= 400.0:
@@ -874,6 +1020,7 @@ def build_clean_background(
         work, rem_mask = _try_layerd_base_fill(work, rem_mask, Path(layer_dir))
 
     work, rem_mask = _smooth_fill_components(work, rem_mask, erase_mask)
+    work, rem_mask = _band_smooth_fill_large_holes(work, rem_mask, erase_mask)
 
     if rem_mask.any():
         if lama_client is not None:
@@ -881,6 +1028,7 @@ def build_clean_background(
             if static_master is not None:
                 dil &= (erase_mask | (~static_master))
             inpainted = lama_client(work.copy(), dil)
+            inpainted = _guard_lama_bright_band_smudge(inpainted, dil, erase_mask)
             work[dil] = inpainted[dil]
         else:
             work = cv2.inpaint(work, rem_mask.astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)

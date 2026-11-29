@@ -2274,3 +2274,120 @@ def test_v9_multiline_intro_anticollision_and_top_021_split():
     assert tn_intro['font']['size_pt'] < 20.5
 
 
+def test_v10_clean_canvas_inter_card_gap_and_lama_bright_guard(tmp_path):
+    """(v10-Fix1) Multi-row card holes & bright backdrop bands resist Big-LaMa dark-grey smudge hallucinations."""
+    from product.native_synthesis.clean_canvas import build_clean_background
+
+    w, h = 1280, 720
+    src = np.full((h, w, 3), [246, 250, 254], dtype=np.uint8)
+    src[620:720, :, :] = [70, 120, 185]  # Bottom scenic footer creating global top/bottom difference
+    # Two rows of cards separated by 36px clean white gap at y=360..396
+    src[140:360, 80:600] = [228, 238, 250]
+    src[140:360, 640:1200] = [228, 238, 250]
+    src[396:590, 80:1200] = [228, 238, 250]
+
+    bp = NativeSlideBlueprint(
+        background=BackgroundSpec(mode='scenery_cleanplate', primary_color='F6FAFE'),
+        shapes=[
+            NativeShapeSpec(id='c1', role='card', geometry='roundRect', bbox=[80.0, 140.0, 520.0, 220.0], fill_color='E4EEFA'),
+            NativeShapeSpec(id='c2', role='card', geometry='roundRect', bbox=[640.0, 140.0, 560.0, 220.0], fill_color='E4EEFA'),
+            NativeShapeSpec(id='c3', role='card', geometry='roundRect', bbox=[80.0, 396.0, 1120.0, 194.0], fill_color='E4EEFA'),
+        ],
+    )
+
+    def _bad_grey_lama(work: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        out = work.copy()
+        out[mask] = [155, 160, 168]
+        return out
+
+    res = build_clean_background(src, bp, {}, [], tmp_path, lama_client=_bad_grey_lama)
+    with Image.open(tmp_path / res['asset_path']) as im:
+        bg = np.asarray(im.convert('RGB'))
+    # Gap between rows MUST stay clean bright backdrop (>= 240), never grey LaMa smudge (~155)
+    assert float(bg[368:388, 120:1100].mean()) >= 240.0
+
+
+def test_v10_dropdown_ov_y_guard_and_embedded_ui_rescue_purity():
+    """(v10-Fix2&3) Dropdown alignment requires vertical overlap + clears left search icon;
+    textured charts / sibling phone mockups are NOT rescued into empty `sh_rescued_*` shapes."""
+    w, h = 1280, 720
+    src = np.full((h, w, 3), [245, 249, 254], dtype=np.uint8)
+    # Left panel with search box [200, 180, 500, 44] + search icon [212, 190, 24, 24] + hero title BELOW [340, 260, 220, 32]
+    src[170:420, 180:720] = [255, 255, 255]
+    src[190:214, 212:236] = [40, 100, 200]
+    src[260:292, 340:560] = [24, 60, 130]
+    # Textured financial chart at [820, 180, 340, 180] with dark navy & red bars (high non-ink plane residual)
+    src[180:360, 820:1160] = [10, 32, 82]
+    src[220:320, 860:920] = [220, 50, 60]
+    src[200:310, 960:1030] = [40, 200, 220]
+
+    bp = NativeSlideBlueprint(
+        background=BackgroundSpec(mode='solid', primary_color='F5F9FE'),
+        shapes=[
+            NativeShapeSpec(id='s_panel', role='card', geometry='roundRect', bbox=[180.0, 170.0, 540.0, 250.0], fill_color='FFFFFF'),
+            NativeShapeSpec(id='s_search', role='dropdown_box', geometry='roundRect', bbox=[200.0, 180.0, 500.0, 44.0], parent_id='s_panel', fill_color='FFFFFF'),
+        ],
+        visual_assets=[
+            VisualAssetSpec(id='a_search', asset_kind='icon', bbox=[212.0, 190.0, 24.0, 24.0], parent_id='s_search'),
+            VisualAssetSpec(id='a_chart', asset_kind='embedded_ui', bbox=[820.0, 180.0, 340.0, 180.0]),
+        ],
+        text_blocks=[
+            TextBlockSpec(id='t_ph', explicit_text='请输入问题...', bbox=[248.0, 191.0, 180.0, 24.0], parent_id='s_search'),
+            TextBlockSpec(id='t_hero', explicit_text='让AI成为得力助手', bbox=[340.0, 260.0, 220.0, 32.0], parent_id='s_panel', align='center'),
+        ],
+    )
+    ocr = [{'id': 'o_ch1', 'text': '200', 'bbox': [830, 210, 28, 18], 'score': 0.95}]
+    san = sanitize_blueprint(bp, ocr, (w, h), src_rgb=src)
+    assert any(a.id == 'a_chart' and a.asset_kind == 'embedded_ui' for a in san.visual_assets)
+    assert not any(s.id.startswith('sh_rescued_') for s in san.shapes)
+
+    m = refine_and_measure(src, san, ocr, font_manifest(['请输入问题...', '让AI成为得力助手']))
+    tns = {t['id']: t for t in m['text_nodes']}
+    assert tns['t_hero']['bbox'][2] >= 180.0
+    assert tns['t_hero']['bbox'][1] >= 245.0
+    assert tns['t_ph']['bbox'][0] >= 240.0  # Clears left search icon [212..236]
+
+
+def test_v10_twozone_card_header_chart_excl_and_thin_accent_bar():
+    """(v10-Fix4&6) Two-zone header+white-body card avoids teal gradient bleed; chart card excludes bars;
+    horizontal `accent_bar` row stays thin (`<14px`, not clamped to 14px)."""
+    w, h = 1280, 720
+    src = np.full((h, w, 3), [248, 251, 255], dtype=np.uint8)
+    # Two-zone card [80..400, 120..520]: top 56px teal header + crisp #F5FBFE body
+    src[120:176, 80:400] = [10, 130, 190]
+    src[136:162, 160:320] = [255, 255, 255]  # white title stroke contrast
+    src[176:520, 80:400] = [245, 251, 254]
+    # Chart card [480..1080, 420..640] white with bright orange bar [560..960, 440..476]
+    src[420:640, 480:1080] = [255, 255, 255]
+    src[440:476, 560:960] = [247, 181, 43]
+    # Thin horizontal underline bars row [120, 620, 46, 4] and [260, 620, 46, 4]
+    src[620:624, 120:166] = [40, 95, 195]
+    src[620:624, 260:306] = [40, 95, 195]
+
+    bp = NativeSlideBlueprint(
+        background=BackgroundSpec(mode='solid', primary_color='F8FBFF'),
+        shapes=[
+            NativeShapeSpec(id='s_col', role='card', geometry='roundRect', bbox=[80.0, 120.0, 320.0, 400.0]),
+            NativeShapeSpec(id='s_hdr', role='header_pill', geometry='roundRect', bbox=[150.0, 132.0, 180.0, 34.0], parent_id='s_col', fill_mode='linear_gradient'),
+            NativeShapeSpec(id='s_chart', role='card', geometry='roundRect', bbox=[480.0, 420.0, 600.0, 220.0]),
+            NativeShapeSpec(id='s_bar1', role='accent_bar', geometry='roundRect', bbox=[560.0, 440.0, 400.0, 36.0], parent_id='s_chart'),
+            NativeShapeSpec(id='s_ul1', role='accent_bar', geometry='rect', bbox=[120.0, 620.0, 46.0, 4.0], grid_group='uls'),
+            NativeShapeSpec(id='s_ul2', role='accent_bar', geometry='rect', bbox=[260.0, 620.0, 46.0, 4.0], grid_group='uls'),
+        ],
+        text_blocks=[
+            TextBlockSpec(id='t_hdr', explicit_text='工程建设领域', bbox=[160.0, 134.0, 160.0, 30.0], parent_id='s_hdr', role='card_title'),
+        ],
+    )
+    m = refine_and_measure(src, bp, [], font_manifest(['工程建设领域']))
+    sh_map = {s.id: s for s in m['blueprint'].shapes}
+    assert sh_map['s_hdr'].bbox[2] >= 310.0
+    assert sh_map['s_ul1'].bbox[3] <= 6.0 and sh_map['s_ul2'].bbox[3] <= 6.0
+    st = m['shape_styles']
+    # Body fill of s_col must stay pale white/ice-blue (not flooded with teal), and chart card must stay neutral white
+    from product.native_synthesis.cv_anchors import hex_to_rgb
+    assert min(hex_to_rgb(st['s_col']['fill'])) >= 230
+    assert min(hex_to_rgb(st['s_chart']['fill'])) >= 245
+    assert min(hex_to_rgb(next(t['color'] for t in m['text_nodes'] if t['id'] == 't_hdr'))) >= 240
+
+
+

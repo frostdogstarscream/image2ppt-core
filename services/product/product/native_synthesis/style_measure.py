@@ -819,12 +819,18 @@ def _sample_shape_style(
 
     # 1. Thin accent bars (`min(bw, bh) <= 20` — polarity-agnostic, supports vivid, neon, charcoal, silver, white)
     if min(bw, bh) <= 20 and shape.role in ('accent_bar', 'section_tag', 'card', 'subcard', 'banner', 'header_pill'):
-        pts_bar = patch[clean_int].astype(np.float32)
-        lab_bar = patch_lab[clean_int]
+        if min(bw, bh) <= 10 and shape.role in ('accent_bar', 'section_tag'):
+            pts_bar = patch.reshape(-1, 3).astype(np.float32)
+            lab_bar = patch_lab.reshape(-1, 3)
+            pct_core = 65
+        else:
+            pts_bar = patch[clean_int].astype(np.float32)
+            lab_bar = patch_lab[clean_int]
+            pct_core = 45
         if len(lab_bar) >= 6:
             de_b = delta_e_cie2000(lab_bar, ext_lab)
             if float(de_b.max()) >= 5.0:
-                keep_b = de_b >= np.percentile(de_b, 45)
+                keep_b = de_b >= np.percentile(de_b, pct_core)
                 if int(keep_b.sum()) >= 4:
                     pts_bar = pts_bar[keep_b]
         med_b = np.median(pts_bar, axis=0) if len(pts_bar) else ext_rgb
@@ -940,6 +946,17 @@ def _sample_shape_style(
         bot_rgb = np.median(pts_t[yy_t >= y_p72], axis=0) if (yy_t >= y_p72).any() else med_rgb
         left_rgb = np.median(pts_t[xx_t <= x_p28], axis=0) if (xx_t <= x_p28).any() else med_rgb
         right_rgb = np.median(pts_t[xx_t >= x_p72], axis=0) if (xx_t >= x_p72).any() else med_rgb
+        # Prevent unseparated top header strips from fitting a full-height linear gradient across a flat card body
+        if shape.role in ('card', 'subcard') and bh >= 140:
+            mid_m = (yy_t >= bh * 0.36) & (yy_t <= bh * 0.68)
+            bot_m2 = yy_t >= bh * 0.70
+            if int(mid_m.sum()) >= 6 and int(bot_m2.sum()) >= 6:
+                mid_rgb_chk = np.median(pts_t[mid_m], axis=0)
+                bot_rgb_chk = np.median(pts_t[bot_m2], axis=0)
+                de_mid_bot = float(delta_e_cie2000(rgb_to_lab(mid_rgb_chk), rgb_to_lab(bot_rgb_chk)))
+                de_top_mid = float(delta_e_cie2000(rgb_to_lab(top_rgb), rgb_to_lab(mid_rgb_chk)))
+                if de_mid_bot <= 4.5 and de_top_mid >= 12.0:
+                    top_rgb = mid_rgb_chk
     else:
         top_rgb = bot_rgb = left_rgb = right_rgb = med_rgb
 
@@ -1554,7 +1571,8 @@ def _align_isomorphic_shapes(
                     if h_iqr <= max(20.0, 0.22 * mh):
                         nh_c = round(_cap_shift(s, c_med_h, s.bbox[3], 3, hs), 1)
                     deltas[s.id] = (nx - s.bbox[0], deltas[s.id][1])
-                    s.bbox = [nx, s.bbox[1], max(14.0, nw), max(14.0, nh_c)]
+                    min_dim_c = 2.0 if (s.role in ('accent_bar', 'divider_line', 'connector_arrow', 'arrow_tag') or s.geometry == 'line') else 14.0
+                    s.bbox = [nx, s.bbox[1], max(min_dim_c, nw), max(min_dim_c, nh_c)]
         for r in rows:
             if len(r) >= 2:
                 row_ys = [s.bbox[1] for s in r]
@@ -1566,7 +1584,8 @@ def _align_isomorphic_shapes(
                     ny = round(_cap_shift(s, my, s.bbox[1], 1, row_ys), 1)
                     nh = round(_cap_shift(s, ch, s.bbox[3], 3, hs), 1)
                     deltas[s.id] = (deltas[s.id][0], ny - s.bbox[1])
-                    s.bbox = [s.bbox[0], ny, s.bbox[2], max(14.0, nh)]
+                    min_dim_r = 2.0 if (s.role in ('accent_bar', 'divider_line', 'connector_arrow', 'arrow_tag') or s.geometry == 'line') else 14.0
+                    s.bbox = [s.bbox[0], ny, s.bbox[2], max(min_dim_r, nh)]
 
         # Ensure grid shapes still enclose their declared/contained text blocks horizontally & vertically
         for s in members:
@@ -3403,7 +3422,15 @@ def _calibrate_text_block(
                 else:
                     new_x = max(0.0, bx - pad_w * 0.5)
                     new_w = min(float(w_img) - new_x, bw + pad_w)
-                if text_count_in_parent == 1 and is_single_line:
+                if (
+                    text_count_in_parent == 1
+                    and is_single_line
+                    and (
+                        enclosing_shape.role in ('banner', 'header_pill', 'dropdown_box', 'section_tag', 'circle_badge')
+                        or (not same_parent_peers and enclosing_shape.role == 'subcard')
+                        or sole_text_in_card
+                    )
+                ):
                     new_y = sy + 1.0
                     new_h = max(14.0, sh - 2.0)
                     v_anchor = 'middle'
@@ -3950,7 +3977,7 @@ def _align_text_grid(
             if not _is_locked(locked_fields, at_kids[0]['id'], 'size_pt') and em_at * float(at_kids[0]['font']['size_pt']) * PX_PER_PT > tw_at:
                 at_kids[0]['font']['size_pt'] = round(max(12.0, tw_at / (em_at * PX_PER_PT)), 1)
 
-    # 3. Dropdown rows
+    # 3. Dropdown rows (strict vertical row-band & left-icon clearance guards)
     for db in [s for s in bp.shapes if s.role == 'dropdown_box']:
         dx, dy, dw, dh = db.bbox
         pcard = shape_map.get(parent_of.get(db.id, ''))
@@ -3958,14 +3985,48 @@ def _align_text_grid(
             for tn in text_nodes:
                 if _is_locked(locked_fields, tn['id'], 'bbox'):
                     continue
-                if parent_of.get(tn['id']) == pcard.id and tn['bbox'][0] < dx - 4.0:
-                    avail_lw = max(24.0, dx - tn['bbox'][0] - 12.0)
-                    tn['bbox'] = _clip_box([tn['bbox'][0], pcard.bbox[1] + 4.0, avail_lw, max(16.0, pcard.bbox[3] - 8.0)], w_img, h_img)
-                    tn['vertical_anchor'] = 'middle'
-                    tn['wrap'] = False
-                    em_l = _estimate_em(str(tn['text']).strip())
-                    if not _is_locked(locked_fields, tn['id'], 'size_pt') and em_l * float(tn['font']['size_pt']) * PX_PER_PT > avail_lw:
-                        tn['font']['size_pt'] = round(max(12.0, avail_lw / (em_l * PX_PER_PT)), 1)
+                if parent_of.get(tn['id']) != pcard.id:
+                    continue
+                if '\n' in str(tn.get('text') or '') or 'paragraphs' in tn:
+                    continue
+                src_bb = tn.get('source_text_bbox') or tn['bbox']
+                sx0_t, sy0_t, sw_t, sh_t = [float(v) for v in src_bb]
+                ov_y_db = min(sy0_t + sh_t, dy + dh) - max(sy0_t, dy)
+                cy_diff_db = abs((sy0_t + 0.5 * sh_t) - (dy + 0.5 * dh))
+                if not (
+                    ov_y_db >= 0.45 * min(sh_t, dh)
+                    and cy_diff_db <= max(14.0, 0.55 * dh)
+                    and sx0_t < dx - 4.0
+                    and (sx0_t + sw_t) <= dx + 12.0
+                    and (dx - (sx0_t + sw_t)) <= 180.0
+                ):
+                    continue
+                avail_lw = max(24.0, dx - sx0_t - 12.0)
+                if pcard.bbox[3] > 2.0 * dh:
+                    row_y0, row_h = dy + 1.0, max(16.0, dh - 2.0)
+                else:
+                    row_y0, row_h = pcard.bbox[1] + 4.0, max(16.0, pcard.bbox[3] - 8.0)
+                tn['bbox'] = _clip_box([sx0_t, row_y0, avail_lw, row_h], w_img, h_img)
+                tn['vertical_anchor'] = 'middle'
+                tn['wrap'] = False
+                em_l = _estimate_em(str(tn['text']).strip())
+                if not _is_locked(locked_fields, tn['id'], 'size_pt') and em_l * float(tn['font']['size_pt']) * PX_PER_PT > avail_lw:
+                    tn['font']['size_pt'] = round(max(12.0, avail_lw / (em_l * PX_PER_PT)), 1)
+        left_db_icons = [
+            a for a in bp.visual_assets
+            if a.asset_kind == 'icon'
+            and dx - 2.0 <= (a.bbox[0] + 0.5 * a.bbox[2]) <= dx + 0.35 * dw
+            and dy - 2.0 <= (a.bbox[1] + 0.5 * a.bbox[3]) <= dy + dh + 2.0
+        ]
+        right_db_icons = [
+            a for a in bp.visual_assets
+            if a.asset_kind == 'icon'
+            and (dx + 0.65 * dw) <= (a.bbox[0] + 0.5 * a.bbox[2]) <= dx + dw + 2.0
+            and dy - 2.0 <= (a.bbox[1] + 0.5 * a.bbox[3]) <= dy + dh + 2.0
+        ]
+        in_x0 = max(dx + 16.0, max((ic.bbox[0] + ic.bbox[2] + 8.0 for ic in left_db_icons), default=dx + 16.0))
+        in_x1 = min(dx + dw - 14.0, min((ic.bbox[0] - 6.0 for ic in right_db_icons), default=dx + dw - 38.0))
+        in_w = max(40.0, in_x1 - in_x0)
         db_tns = [
             tn for tn in text_nodes
             if parent_of.get(tn['id']) == db.id
@@ -3977,7 +4038,7 @@ def _align_text_grid(
         for tn in db_tns:
             if _is_locked(locked_fields, tn['id'], 'bbox'):
                 continue
-            tn['bbox'] = _clip_box([dx + 16.0, dy + 1.0, max(40.0, dw - 54.0), max(14.0, dh - 2.0)], w_img, h_img)
+            tn['bbox'] = _clip_box([in_x0, dy + 1.0, in_w, max(14.0, dh - 2.0)], w_img, h_img)
             if not _is_locked(locked_fields, tn['id'], 'align'):
                 tn['align'] = 'left'
             tn['vertical_anchor'] = 'middle'
@@ -4124,9 +4185,18 @@ def _align_text_grid(
         ):
             tn['bbox'][2] = round(obs_lim - tn['bbox'][0], 1)
 
-        if not tn.get('wrap', False) and tn.get('align') == 'left' and '\n' not in tn['text']:
+        is_single_src_line = (
+            tn.get('align') == 'left'
+            and '\n' not in tn['text']
+            and 'paragraphs' not in tn
+            and (
+                not tn.get('wrap', False)
+                or float((src_bb or tn['bbox'])[3]) <= 1.75 * float(tn['font']['size_pt']) * PX_PER_PT
+            )
+        )
+        if is_single_src_line and not _is_locked(locked_fields, tn['id'], 'bbox'):
             est_em = _estimate_em(tn['text'])
-            need_w = round(est_em * (tn['font']['size_pt'] * PX_PER_PT) + 14.0, 1)
+            need_w = round(est_em * 1.06 * (tn['font']['size_pt'] * PX_PER_PT) + 16.0, 1)
             if tn['bbox'][2] < need_w and right_lim > tn['bbox'][0] + tn['bbox'][2]:
                 tn['bbox'][2] = round(max(tn['bbox'][2], min(need_w, right_lim - tn['bbox'][0])), 1)
 
@@ -4143,6 +4213,7 @@ def _align_text_grid(
 
     for blist in body_fit_buckets.values():
         fit_pt = None
+        para_mult_override: float | None = None
         for tn in blist:
             lines_t = [ln for ln in tn['text'].splitlines() if ln.strip()]
             if not lines_t:
@@ -4154,7 +4225,7 @@ def _align_text_grid(
             bullet_extra = 22.0 if 'paragraphs' in tn else 0.0
             has_explicit_breaks = ('\n' in tn['text']) or ('paragraphs' in tn)
             if has_explicit_breaks:
-                need_w = max_em * (cur_pt * PX_PER_PT) + 12.0 + bullet_extra
+                need_w = max_em * 1.03 * (cur_pt * PX_PER_PT) + 14.0 + bullet_extra
                 if need_w > tn['bbox'][2] and not _is_locked(locked_fields, tn['id'], 'bbox'):
                     pid = parent_of.get(tn['id'])
                     p_sh = shape_map.get(pid) if pid else None
@@ -4162,51 +4233,67 @@ def _align_text_grid(
                     max_avail_w = max(tn['bbox'][2], right_lim - tn['bbox'][0])
                     if max_avail_w > tn['bbox'][2]:
                         tn['bbox'][2] = round(min(need_w, max_avail_w), 1)
-                est_w = max_em * (cur_pt * PX_PER_PT) + bullet_extra
+                est_w = max_em * 1.01 * (cur_pt * PX_PER_PT) + bullet_extra
                 if est_w > tn['bbox'][2] * 0.99:
-                    raw_cand = round(((tn['bbox'][2] - bullet_extra) * 0.98) / (max_em * PX_PER_PT), 1)
+                    raw_cand = round(((tn['bbox'][2] - bullet_extra) * 0.985) / (max_em * 1.01 * PX_PER_PT), 1)
                     cand_pt = max(8.5, round(cur_pt * 0.72, 1), min(round(cur_pt - 0.5, 1), raw_cand))
                     fit_pt = cand_pt if fit_pt is None else min(fit_pt, cand_pt)
 
-            # Vertical fit check for wrapped multi-line body inside card/subcard (prevents overflowing onto lower icons/borders)
+            # Vertical fit check for wrapped multi-line & bullet-list bodies inside card/subcard
             pid = parent_of.get(tn['id'])
             p_sh = shape_map.get(pid) if pid else None
-            if p_sh is not None and p_sh.role in ('card', 'subcard') and len(lines_t) == 1 and tn.get('wrap', True):
+            if p_sh is not None and p_sh.role in ('card', 'subcard') and (len(lines_t) == 1 and tn.get('wrap', True) or len(lines_t) >= 2):
                 eff_pt = fit_pt if fit_pt is not None else cur_pt
-                line_px = eff_pt * PX_PER_PT * 1.42
-                avail_h = (p_sh.bbox[1] + p_sh.bbox[3] - 8.0) - tn['bbox'][1]
+                line_mult = 1.38 if 'paragraphs' in tn else 1.32
+                line_px = eff_pt * PX_PER_PT * line_mult
+                avail_h = (p_sh.bbox[1] + p_sh.bbox[3] - 6.0) - tn['bbox'][1]
                 for ic_sib in bp.visual_assets:
                     if ic_sib.asset_kind == 'icon' and parent_of.get(ic_sib.id) == pid and ic_sib.bbox[1] > tn['bbox'][1] + 12.0:
                         avail_h = min(avail_h, ic_sib.bbox[1] - 6.0 - tn['bbox'][1])
-                avail_h = max(avail_h, tn['bbox'][3])
-                if avail_h >= line_px * 1.4:
-                    avail_w_text = max(24.0, tn['bbox'][2] - bullet_extra - 8.0)
-                    est_rows = max(1, int(math.ceil((_estimate_em(lines_t[0]) * (eff_pt * PX_PER_PT)) / avail_w_text)))
+                for sh_sib in bp.shapes:
+                    if sh_sib.id != pid and parent_of.get(sh_sib.id) == pid and sh_sib.bbox[1] > tn['bbox'][1] + 12.0 and sh_sib.role in ('subcard', 'dropdown_box', 'banner'):
+                        avail_h = min(avail_h, sh_sib.bbox[1] - 6.0 - tn['bbox'][1])
+                avail_h = max(avail_h, 24.0) if len(lines_t) >= 2 else max(avail_h, tn['bbox'][3])
+                if avail_h >= min(line_px * 1.4, 28.0):
+                    avail_w_text = max(24.0, tn['bbox'][2] - bullet_extra - 4.0)
+                    est_rows = sum(
+                        max(1, int(math.ceil((_estimate_em(ln) * 1.01 * (eff_pt * PX_PER_PT)) / avail_w_text)))
+                        for ln in lines_t
+                    )
                     if est_rows * line_px > avail_h + 4.0:
-                        # Compute largest font size <= cur_pt that reduces wrapped rows to fit avail_h
-                        max_rows = max(1, int(math.floor(avail_h / max(10.0, line_px))))
-                        need_row_w = _estimate_em(lines_t[0]) / float(max_rows)
                         right_lim_v = _right_obstacle_limit_x(tn, pid, p_sh, text_nodes, bp, parent_of, host_of, w_img)
                         if not _is_locked(locked_fields, tn['id'], 'bbox') and right_lim_v > tn['bbox'][0] + tn['bbox'][2] + 4.0:
-                            tn['bbox'][2] = round(max(tn['bbox'][2], min(need_row_w * (eff_pt * PX_PER_PT) + 12.0, right_lim_v - tn['bbox'][0])), 1)
-                            avail_w_text = max(24.0, tn['bbox'][2] - bullet_extra - 8.0)
-                            est_rows = max(1, int(math.ceil((_estimate_em(lines_t[0]) * (eff_pt * PX_PER_PT)) / avail_w_text)))
-                        if est_rows * line_px > avail_h + 4.0:
-                            v_cand = round((avail_w_text * 0.96) / (max(1.0, need_row_w) * PX_PER_PT), 1)
-                            v_pt = max(9.5, round(cur_pt * 0.76, 1), v_cand)
+                            max_row_need = max(_estimate_em(ln) for ln in lines_t) * 1.03 * (eff_pt * PX_PER_PT) + bullet_extra + 10.0
+                            tn['bbox'][2] = round(max(tn['bbox'][2], min(max_row_need, right_lim_v - tn['bbox'][0])), 1)
+                            avail_w_text = max(24.0, tn['bbox'][2] - bullet_extra - 4.0)
+                            est_rows = sum(
+                                max(1, int(math.ceil((_estimate_em(ln) * 1.01 * (eff_pt * PX_PER_PT)) / avail_w_text)))
+                                for ln in lines_t
+                            )
+                        if 'paragraphs' in tn and est_rows * (eff_pt * PX_PER_PT * 1.20) <= avail_h + 3.0:
+                            para_mult_override = 1.20 if para_mult_override is None else min(para_mult_override, 1.20)
+                            if not _is_locked(locked_fields, tn['id'], 'bbox'):
+                                tn['bbox'][3] = round(max(tn['bbox'][3], avail_h), 1)
+                        elif est_rows * line_px > avail_h + 4.0:
+                            v_pt = max(9.5, round(cur_pt * 0.76, 1), round(eff_pt * (avail_h / max(1.0, est_rows * line_px)) * 0.97, 1))
                             if v_pt < cur_pt:
                                 fit_pt = v_pt if fit_pt is None else min(fit_pt, v_pt)
-        if fit_pt is not None:
+                            if not _is_locked(locked_fields, tn['id'], 'bbox'):
+                                tn['bbox'][3] = round(max(tn['bbox'][3], avail_h), 1)
+        if fit_pt is not None or para_mult_override is not None:
             for tn in blist:
-                if _is_locked(locked_fields, tn['id'], 'size_pt'):
-                    continue
-                if fit_pt < tn['font']['size_pt']:
+                if fit_pt is not None and not _is_locked(locked_fields, tn['id'], 'size_pt') and fit_pt < tn['font']['size_pt']:
                     tn['font']['size_pt'] = fit_pt
+                    eff_m = para_mult_override if para_mult_override is not None else 1.40
                     if 'line_spacing_pt' in tn:
-                        tn['line_spacing_pt'] = round(fit_pt * 1.32, 1)
+                        tn['line_spacing_pt'] = round(fit_pt * min(1.32, eff_m), 1)
                     for p in tn.get('paragraphs', []):
                         p['font']['size_pt'] = fit_pt
-                        p['line_spacing_pt'] = round(fit_pt * 1.40, 1)
+                        p['line_spacing_pt'] = round(fit_pt * eff_m, 1)
+                elif para_mult_override is not None:
+                    cur_s = float(tn['font']['size_pt'])
+                    for p in tn.get('paragraphs', []):
+                        p['line_spacing_pt'] = round(cur_s * para_mult_override, 1)
 
     # Vertical anti-collision fit for top wrapped/multi-line canvas or intro subtitles
     for tn in text_nodes:
@@ -4971,9 +5058,108 @@ def solve_style_and_layout(
     for item_any in [*bp.shapes, *bp.visual_assets, *bp.text_blocks]:
         source_bboxes.setdefault(item_any.id, list(item_any.bbox))
 
-    # 4. Sample shape styles with pixel-level `fg_ink_mask` & flag `shape_recon_suspect` (`<=160px`)
+    # 3b. Separate crisp two-zone step-header + flat-body cards (e.g. `unseen_jiandu P01 s_col1..5` + narrow `s_hdr1..5`)
     icon_specs = [va for va in bp.visual_assets if va.asset_kind == 'icon']
     media_boxes = [list(va.bbox) for va in bp.visual_assets if va.asset_kind in ('photo', 'embedded_ui')]
+    used_shape_ids = {s.id for s in bp.shapes}
+    added_hdr_shapes: list[NativeShapeSpec] = []
+    for s in bp.shapes:
+        if s.role != 'card' or s.bbox[2] < 140.0 or s.bbox[3] < 160.0 or _is_locked(lf, s.id, 'bbox'):
+            continue
+        sx0 = max(0, int(round(s.bbox[0])))
+        sy0 = max(0, int(round(s.bbox[1])))
+        sx1 = min(w_img, int(round(s.bbox[0] + s.bbox[2])))
+        sy1 = min(h_img, int(round(s.bbox[1] + s.bbox[3])))
+        sw_i, sh_i = sx1 - sx0, sy1 - sy0
+        if sw_i < 120 or sh_i < 160:
+            continue
+        excl_card = fg_ink_mask[sy0:sy1, sx0:sx1].copy()
+        for mb in media_boxes:
+            mx0 = max(0, int(math.floor(mb[0])) - sx0)
+            my0 = max(0, int(math.floor(mb[1])) - sy0)
+            mx1 = min(sw_i, int(math.ceil(mb[0] + mb[2])) - sx0)
+            my1 = min(sh_i, int(math.ceil(mb[1] + mb[3])) - sy0)
+            if mx1 > mx0 and my1 > my0:
+                excl_card[my0:my1, mx0:mx1] = True
+        sub_lab_c = src_lab[sy0:sy1, sx0:sx1]
+        y_b0, y_b1 = int(round(0.32 * sh_i)), int(round(0.94 * sh_i))
+        body_clean = ~excl_card[y_b0:y_b1, 8:max(9, sw_i - 8)]
+        if int(body_clean.sum()) < 80:
+            continue
+        body_pts = sub_lab_c[y_b0:y_b1, 8:max(9, sw_i - 8)][body_clean]
+        body_med_lab = np.median(body_pts, axis=0)
+        if float(np.percentile(delta_e_cie2000(body_pts, body_med_lab), 90)) > 6.5:
+            continue
+        max_top_h = min(104, int(round(0.28 * sh_i)))
+        hdr_h_det = 0
+        for ry_c in range(6, max_top_h + 12):
+            if ry_c >= sh_i - 24:
+                break
+            row_m = ~excl_card[ry_c, 8:max(9, sw_i - 8)]
+            if int(row_m.sum()) < max(16, int(0.18 * sw_i)):
+                continue
+            r_pts = sub_lab_c[ry_c, 8:max(9, sw_i - 8)][row_m]
+            r_de = delta_e_cie2000(r_pts, body_med_lab)
+            if float((r_de >= 12.0).mean()) >= 0.80:
+                hdr_h_det = ry_c + 1
+            elif hdr_h_det >= 26:
+                break
+        if hdr_h_det < 28 or hdr_h_det > max_top_h:
+            continue
+        post_m = ~excl_card[hdr_h_det + 4:min(sh_i, hdr_h_det + 22), 8:max(9, sw_i - 8)]
+        if int(post_m.sum()) < 24:
+            continue
+        post_de = float(np.median(delta_e_cie2000(sub_lab_c[hdr_h_det + 4:min(sh_i, hdr_h_det + 22), 8:max(9, sw_i - 8)][post_m], body_med_lab)))
+        if post_de > 6.5:
+            continue
+        existing_hp = next(
+            (
+                hp for hp in bp.shapes
+                if hp.id != s.id
+                and hp.role in ('header_pill', 'banner', 'section_tag')
+                and abs(hp.bbox[1] - s.bbox[1]) <= 24.0
+                and hp.bbox[1] + hp.bbox[3] <= s.bbox[1] + float(hdr_h_det) + 14.0
+                and s.bbox[0] - 8.0 <= hp.bbox[0]
+                and hp.bbox[0] + hp.bbox[2] <= s.bbox[0] + s.bbox[2] + 8.0
+            ),
+            None,
+        )
+        new_hdr_bb = [round(float(s.bbox[0]), 1), round(float(s.bbox[1]), 1), round(float(s.bbox[2]), 1), float(hdr_h_det)]
+        if existing_hp is not None:
+            if not _is_locked(lf, existing_hp.id, 'bbox') and existing_hp.bbox[2] < 0.88 * s.bbox[2]:
+                existing_hp.bbox = list(new_hdr_bb)
+                if s.geometry == 'roundRect':
+                    existing_hp.geometry = 'round2SameRect'
+                existing_hp.fill_mode = 'linear_gradient'
+                source_bboxes[existing_hp.id] = list(new_hdr_bb)
+        else:
+            has_top_text = any(
+                tb.bbox[1] >= s.bbox[1] - 4.0
+                and tb.bbox[1] + tb.bbox[3] <= s.bbox[1] + float(hdr_h_det) + 8.0
+                and _inter(tb.bbox, new_hdr_bb) >= 0.50 * max(1.0, tb.bbox[2] * tb.bbox[3])
+                for tb in bp.text_blocks
+            )
+            if has_top_text:
+                nid_h = f'sh_hdr_{s.id}'
+                while nid_h in used_shape_ids:
+                    nid_h += '_h'
+                used_shape_ids.add(nid_h)
+                new_hp = NativeShapeSpec(
+                    id=nid_h,
+                    role='header_pill',
+                    geometry=('round2SameRect' if s.geometry == 'roundRect' else 'rect'),
+                    bbox=list(new_hdr_bb),
+                    parent_id=s.id,
+                    grid_group=(f'{s.grid_group}_hdr' if s.grid_group else None),
+                    fill_mode='linear_gradient',
+                    corner_radius_px=s.corner_radius_px,
+                )
+                added_hdr_shapes.append(new_hp)
+                source_bboxes[nid_h] = list(new_hdr_bb)
+    if added_hdr_shapes:
+        bp.shapes.extend(added_hdr_shapes)
+
+    # 4. Sample shape styles with pixel-level `fg_ink_mask` & flag `shape_recon_suspect` (`<=160px`)
     shape_styles: dict[str, dict] = {}
     shape_recon_suspect: dict[str, dict] = {}
 
@@ -4983,6 +5169,15 @@ def solve_style_and_layout(
             s_samp_bb = s.bbox
         else:
             s_samp_bb = s_src_bb or grounded_sample_bboxes.get(s.id, s.bbox)
+        s_area_c = max(1.0, float(s_samp_bb[2]) * float(s_samp_bb[3]))
+        s_media_boxes = list(media_boxes)
+        if s.role in ('card', 'subcard', 'outer_group_frame') and s_area_c >= 4000.0:
+            for c_sh in bp.shapes:
+                if c_sh.id == s.id or c_sh.role == 'outer_group_frame':
+                    continue
+                c_area = max(1.0, float(c_sh.bbox[2]) * float(c_sh.bbox[3]))
+                if c_area <= 0.65 * s_area_c and _inter(c_sh.bbox, s_samp_bb) >= 0.65 * c_area:
+                    s_media_boxes.append(list(c_sh.bbox))
         st_dict, suspect = _sample_shape_style(
             src_rgb,
             s,
@@ -4990,7 +5185,7 @@ def solve_style_and_layout(
             sample_bbox=s_samp_bb,
             src_lab=src_lab,
             icons=icon_specs,
-            media_boxes=media_boxes,
+            media_boxes=s_media_boxes,
             locked_fields=lf,
         )
         shape_styles[s.id] = st_dict

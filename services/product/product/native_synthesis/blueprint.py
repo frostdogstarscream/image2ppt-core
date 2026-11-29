@@ -345,8 +345,9 @@ def _is_valid_ocr_typo_fix(raw_text: str, new_text: str) -> bool:
 
 
 def _is_clean_overlay_card_surface(src_lab: np.ndarray | None, bbox: list[float], ink_mask: np.ndarray | None) -> bool:
-    """Return True if interior non-ink pixels of `bbox` form a clean/translucent card surface
-    rather than a multi-widget dense device screenshot."""
+    """Return True only if non-ink interior pixels form a smooth uniform/linear-plane card surface
+    (`iqr_L <= 26.0` AND 2D linear CIELAB plane residual `p90 <= 10.5`, `p97 <= 18.0`),
+    rejecting textured charts, dark device bezels, and dense smartphone mockups."""
     if src_lab is None:
         return False
     h, w = src_lab.shape[:2]
@@ -355,13 +356,26 @@ def _is_clean_overlay_card_surface(src_lab: np.ndarray | None, bbox: list[float]
     if x1 - x0 < 16 or y1 - y0 < 12:
         return False
     sub = src_lab[y0:y1, x0:x1]
+    sh_s, sw_s = sub.shape[:2]
     if ink_mask is not None:
         non_ink = ~ink_mask[y0:y1, x0:x1]
-        pts = sub[non_ink] if int(non_ink.sum()) >= 16 else sub.reshape(-1, 3)
+        use_m = non_ink if int(non_ink.sum()) >= 24 else np.ones((sh_s, sw_s), dtype=bool)
     else:
-        pts = sub.reshape(-1, 3)
+        use_m = np.ones((sh_s, sw_s), dtype=bool)
+    yy, xx = np.nonzero(use_m)
+    pts = sub[yy, xx]
+    if len(pts) < 24:
+        return False
     iqr_L = float(np.percentile(pts[:, 0], 82) - np.percentile(pts[:, 0], 18))
-    return iqr_L <= 34.0
+    if iqr_L > 26.0:
+        return False
+    ny = (yy.astype(np.float32) / max(1.0, float(sh_s))) - 0.5
+    nx = (xx.astype(np.float32) / max(1.0, float(sw_s))) - 0.5
+    A = np.column_stack([np.ones_like(nx), nx, ny])
+    coefs, *_ = np.linalg.lstsq(A, pts.astype(np.float32), rcond=None)
+    pred_lab = A @ coefs
+    de_res = delta_e_cie2000(pts.astype(np.float32), pred_lab.astype(np.float32))
+    return float(np.percentile(de_res, 90)) <= 10.5 and float(np.percentile(de_res, 97)) <= 18.0
 
 
 def _trim_text_bbox_against_obstacles(
@@ -670,17 +684,28 @@ def sanitize_blueprint(
             if not ln.suspect_icon_ocr
             and _inter_area(ln.clean_bbox, va.bbox) >= 0.50 * max(1.0, ln.clean_bbox[2] * ln.clean_bbox[3])
         ]
-        # True smartphone/browser mockups are tall/large or have dense (>=10) UI lines.
-        # Small compact overlay cards (`<= 6` lines, height `<= 38%` slide, clean surface) are rescued to native cards!
+        # True smartphone/browser mockups and chart screenshots are dense/textured even with <=6 OCR lines.
+        # Small compact overlay cards (`<= 6` lines, height `<= 38%` slide) require BOTH clean smooth surface
+        # AND absence of horizontal isomorphic `embedded_ui` row siblings!
         anchor_cat = anchor_by_id[va.anchor_id].category_hint if (va.anchor_id and va.anchor_id in anchor_by_id) else None
+        has_ui_sibling = any(
+            u.asset_kind == 'embedded_ui'
+            and u.id != va.id
+            and abs(u.bbox[1] - va.bbox[1]) <= 48.0
+            and 0.65 <= (u.bbox[2] / max(1.0, va.bbox[2])) <= 1.55
+            for u in bp.visual_assets
+        )
+        surface_ok = (
+            _is_clean_overlay_card_surface(src_lab, va.bbox, fg_ink_mask)
+            if src_lab is not None
+            else (anchor_cat in ('container', 'pill_or_banner', 'circle_or_pad'))
+        )
         can_rescue = (
             1 <= len(in_lines) <= 6
             and va_area <= 0.14 * float(w * h)
             and va.bbox[3] <= 0.38 * float(h)
-            and (
-                anchor_cat in ('container', 'pill_or_banner', 'circle_or_pad')
-                or _is_clean_overlay_card_surface(src_lab, va.bbox, fg_ink_mask)
-            )
+            and not has_ui_sibling
+            and surface_ok
         )
         if can_rescue:
             rescued_va_ids.add(va.id)
