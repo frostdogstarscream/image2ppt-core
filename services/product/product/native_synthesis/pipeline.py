@@ -1256,7 +1256,7 @@ def _calibrate_office_text(
         image, layout, _ = frames[i]
         args = page['source_rgb'], image, ir, layout
         font = propose_text_calibration(*args)
-        tables = propose_table_calibration(*args)
+        tables = propose_table_calibration(*args, fit_spacing=fit_spacing)
         spacing = propose_text_spacing(*args) if fit_spacing else {}
         original = {n['id']: n for n in ir['nodes']}
         severe = {
@@ -1265,7 +1265,7 @@ def _calibrate_office_text(
         measured = page.get('measured', {})
         peers = measured.get('font_peer_groups')
         if peers is None and measured.get('blueprint'):
-            peers = _style_measure_mod._font_peer_groups(measured['blueprint'], measured.get('parent_of', {}))
+            peers = _style_measure_mod._font_peer_groups(measured['blueprint'], measured.get('parent_of', {}), ir['nodes'])
         peers = peer_groups[i] = peers or []
         lock_office_peer_sizes(font, ir, peers, measured.get('_locked_fields') or {})
         for group in peers:

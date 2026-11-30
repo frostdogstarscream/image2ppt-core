@@ -267,3 +267,11 @@ def test_exploded_view_checks_actual_text_lines_inside_their_native_group(tmp_pa
     lines = {'a': [[8, 10, 100, 46]], 'b': [[10, 32, 105, 65]]}
     after = scorecard.inspect_pptx(pptx, (200, 120), office_lines=lines)['exploded_view']
     assert after['text_on_text_overlap_count'] == 1 and after['severe_card_overflow_names'] == ['b']
+
+def test_unframed_group_with_separate_shape_and_label(tmp_path):
+    pptx = tmp_path / 'ui.pptx'
+    shapes = ['<p:grpSp><p:grpSpPr/>' + _sp('icon', 10, 10, 32, 32)
+              + _sp('label', 56, 12, 60, 24, 'Label') + '</p:grpSp>']
+    build_pptx(pptx, (160, 80), shapes, {})
+    result = scorecard.inspect_pptx(pptx, (160, 80), office_lines={'label': [[56, 12, 60, 22]]})
+    assert result['exploded_view']['severe_card_overflow_count'] == 0

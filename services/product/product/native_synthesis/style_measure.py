@@ -979,6 +979,12 @@ def measure_decoration(rgb, shape, blueprint, ink, style, previous=None, locks=N
         excluded[max(0, py - 4) : max(0, py + ph + 4), max(0, px - 4) : max(0, px + pw + 4)] = True
     crop = np.s_[y0:y1, x0:x1]
     signature = hashlib.sha256(rgb[crop].tobytes() + excluded[crop].tobytes())
+    crossing_headers = [
+        header
+        for header in blueprint.shapes
+        if (header.fill_mode == 'none' or header.fill_opacity < 0.9) and crossing_frames(header, [shape])
+    ]
+
     signature.update(
         repr(
             (
@@ -987,6 +993,7 @@ def measure_decoration(rgb, shape, blueprint, ink, style, previous=None, locks=N
                 shape.role,
                 shape.stroke_color,
                 shape.stroke_width_pt,
+                [(header.id, header.bbox) for header in crossing_headers],
                 shape.has_shadow,
                 shape.corner_radius_px,
                 style.get('fill'),
@@ -1003,11 +1010,6 @@ def measure_decoration(rgb, shape, blueprint, ink, style, previous=None, locks=N
         reused = copy.deepcopy(previous)
         reused['locks'] = sorted((locks or {}).get(shape.id, ()))
         return reused
-    crossing_headers = [
-        header
-        for header in blueprint.shapes
-        if shape.role in ('card', 'outer_group_frame') and crossing_frames(header, [shape])
-    ]
 
     def suppress_unsupported_cut():
         line = style.get('line') or {}
@@ -1022,7 +1024,9 @@ def measure_decoration(rgb, shape, blueprint, ink, style, previous=None, locks=N
             for edge in (x, x + w):
                 if hx + 3 <= edge <= hx + hw - 3:
                     probes.append(rgb[max(0, hy + 3, y) : min(hy + hh - 3, y + h), max(0, edge - 1) : edge + 2])
-            if any(band.size and (delta_e_rgb(band, colour) <= 4).mean() < 0.15 for band in probes):
+            if any(band.size for band in probes) and not any(
+                band.size and (delta_e_rgb(band, colour) <= 4).mean() >= 0.15 for band in probes
+            ):
                 style.pop('line', None)
                 break
 
@@ -4442,13 +4446,29 @@ def _align_marks(bp, src_lab, source_boxes, sample_boxes, locks):
                 source_boxes[s.id] = sample_boxes[s.id] = list(s.bbox)
 
 
-def _font_peer_groups(bp, parent_of):
+def _font_peer_groups(bp, parent_of, nodes):
+    clusters = _cluster_grid_siblings(bp.shapes)
     card_groups = {
         shape.id: group
-        for group, shapes in _cluster_grid_siblings(bp.shapes).items()
+        for group, shapes in clusters.items()
         for shape in shapes
         if shape.role in ('card', 'subcard', 'header_pill', 'section_tag')
     }
+    rows = [sorted(row, key=lambda s: s.bbox[0]) for row in clusters.values()
+            if all(s.role == row[0].role and s.role in ('card', 'subcard') for s in row)
+            and max(s.bbox[1] for s in row) - min(s.bbox[1] for s in row) <= 12]
+    rows.sort(key=lambda row: row[0].bbox[1])
+    for index, lower in enumerate(rows):
+        for upper in reversed(rows[:index]):
+            if len(upper) != len(lower):
+                continue
+            if all(a.role == b.role and parent_of.get(a.id, a.parent_id) == parent_of.get(b.id, b.parent_id)
+                   and 0 <= b.bbox[1] - a.bbox[1] - a.bbox[3] <= max(24, a.bbox[3])
+                   and all(abs(a.bbox[i] - b.bbox[i]) <= 12 for i in (0, 2, 3))
+                   for a, b in zip(upper, lower)):
+                for shape in lower:
+                    card_groups[shape.id] = card_groups[upper[0].id]
+                break
     groups = {}
     for block in bp.text_blocks:
         parent = parent_of.get(block.id) or block.parent_id
@@ -4457,7 +4477,14 @@ def _font_peer_groups(bp, parent_of):
             group = ('parent', parent)
         if group[1]:
             groups.setdefault((*group, block.role), []).append(block.id)
-    return [ids for ids in groups.values() if len(ids) >= 2]
+    sizes = {node['id']: node['font']['size_pt'] for node in nodes if node.get('type', 'text') == 'text' and node.get('font')}
+    result = []
+    for ids in groups.values():
+        members = [key for key in ids if key in sizes]
+        points = [sizes[key] for key in members]
+        if len(points) >= 2 and max(points) - min(points) <= max(4.0, 0.28 * median(points)):
+            result.append(members)
+    return result
 
 
 def _set_text_size(node, size):
@@ -4481,7 +4508,7 @@ def _lock_measured_font_sizes(measured, bp, parent_of, locks):
             ceilings[block.id] = max(0.1, math.floor(10 * parent.bbox[3] / (count * PX_PER_PT * 1.2)) / 10)
             if not _is_locked(locks, block.id, 'size_pt'):
                 _set_text_size(node, min(ceilings[block.id], node['font']['size_pt']))
-    groups = measured['font_peer_groups'] = _font_peer_groups(bp, parent_of)
+    groups = measured['font_peer_groups'] = _font_peer_groups(bp, parent_of, nodes.values())
     for ids in groups:
         peers = [nodes[k] for k in ids if k in nodes]
         if len(peers) < 2:
@@ -4521,7 +4548,8 @@ def _unify_text_siblings(
             continue
         sizes = [it['font']['size_pt'] for it in items]
         med = round(median(sizes), 1)
-        if bkey.startswith('tgg:') or (max(sizes) - min(sizes)) <= max(3.5, 0.25 * med):
+        limit = max(4.0, 0.28 * med) if bkey.startswith('tgg:') else max(3.5, 0.25 * med)
+        if max(sizes) - min(sizes) <= limit:
             for it in items:
                 if _is_locked(locked_fields, it['id'], 'size_pt'):
                     continue
@@ -4965,7 +4993,14 @@ def _align_text_grid(
         bk = f'grid:{tb.grid_group}' if tb and tb.grid_group else f'text:{tn["id"]}'
         body_fit_buckets.setdefault(bk, []).append(tn)
 
-    for blist in body_fit_buckets.values():
+    fit_groups = []
+    for bucket in body_fit_buckets.values():
+        sizes = [tn['font']['size_pt'] for tn in bucket]
+        if max(sizes) - min(sizes) > max(4.0, 0.28 * median(sizes)):
+            fit_groups.extend([tn] for tn in bucket)
+        else:
+            fit_groups.append(bucket)
+    for blist in fit_groups:
         fit_pt = None
         para_mult_override: float | None = None
         for tn in blist:

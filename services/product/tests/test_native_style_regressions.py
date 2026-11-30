@@ -368,12 +368,16 @@ def test_frame_is_painted_behind_opaque_crossing_header(tmp_path):
     from PIL import Image
 
     rgb = np.full((128, 220, 3), 245, np.uint8)
+    rgb[26:28, 32:202] = (68, 85, 102)
     rgb[12:42, 20:125] = (30, 60, 150)
     frame = NativeShapeSpec(id='frame', role='outer_group_frame', bbox=[32, 26, 170, 95])
     head = NativeShapeSpec(id='label', role='header_pill', bbox=[20, 12, 105, 30])
     bp = NativeSlideBlueprint(shapes=[head, frame])
     style = {'fill': 'none', 'line': {'color': '445566', 'width_pt': 1}}
     record = measure_decoration(rgb, frame, bp, np.zeros(rgb.shape[:2], bool), style)
+    assert record['line']['color'] == '445566' and record['local_bool_mask'].any()
+    bp.shapes[0].fill_opacity = 0.5
+    record = measure_decoration(rgb, frame, bp, np.zeros(rgb.shape[:2], bool), style, previous=record)
     assert not record.get('line')
     source = tmp_path / 'source.png'
     Image.fromarray(rgb).save(source)
@@ -400,3 +404,28 @@ def test_frame_is_painted_behind_opaque_crossing_header(tmp_path):
     )
     nodes = {n['id']: n for n in ir['nodes']}
     assert nodes['label']['z'] > nodes['frame']['z'] and nodes['label']['fill_opacity'] == 1
+
+def test_auto_rows_share_type_scale_but_large_panel_keeps_type_hierarchy():
+    from product.native_synthesis.style_measure import _lock_measured_font_sizes, _unify_text_siblings
+    from product.native_synthesis.text_calibration import lock_office_peer_sizes
+    cards, blocks, nodes = [], [], []
+    for i, size in enumerate((16, 16, 20, 20)):
+        box = [(i % 2)*110, (i // 2)*80, 100, 70]
+        cards.append(dict(id=f'c{i}', role='card', bbox=box))
+        blocks.append(dict(id=f't{i}', role='body', parent_id=f'c{i}', bbox=box))
+        nodes.append(dict(id=f't{i}', type='text', text='row' if i < 3 else 'two\nrows', bbox=box, font={'size_pt':size}))
+    bp = NativeSlideBlueprint(shapes=cards, text_blocks=blocks)
+    m = {'text_nodes':nodes}
+    _lock_measured_font_sizes(m, bp, {}, {})
+    assert [n['font']['size_pt'] for n in nodes] == [18]*4
+    updates = {n['id']:dict(n, font={'size_pt':16}) for n in nodes[:3]}
+    lock_office_peer_sizes(updates, {'nodes':nodes}, m['font_peer_groups'], {})
+    assert [n['font']['size_pt'] for n in updates.values()] == [16]*4
+    for group in (None, 'panel'):
+        for block in bp.text_blocks:
+            block.parent_id, block.grid_group = 'c0', group
+        for n, size in zip(nodes, (36, 14, 14, 14)):
+            n['font']['size_pt'] = size
+        _unify_text_siblings(nodes, bp.text_blocks)
+        _lock_measured_font_sizes(m, bp, {}, {})
+        assert [n['font']['size_pt'] for n in nodes] == [36,14,14,14] and not m['font_peer_groups']

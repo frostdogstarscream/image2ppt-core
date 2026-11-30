@@ -219,7 +219,11 @@ def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path,
         monkeypatch.setattr(pipeline, '_render_deck_with_provenance', render_)
         monkeypatch.setattr(pipeline, '_verify_calibrated_text', verify)
         monkeypatch.setattr('product.native_synthesis.text_calibration.propose_text_calibration', font)
-        monkeypatch.setattr('product.native_synthesis.table_calibration.propose_table_calibration', lambda *a: {})
+        def tables(*args, fit_spacing):
+            assert fit_spacing is (case != 'default')
+            return {}
+
+        monkeypatch.setattr('product.native_synthesis.table_calibration.propose_table_calibration', tables)
         monkeypatch.setattr('product.native_synthesis.text_spacing.propose_text_spacing', spacing)
         monkeypatch.setattr(
             'product.scorecard.fidelity',

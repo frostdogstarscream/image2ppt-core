@@ -625,7 +625,7 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1, *, o
         for child in children[1:]:
             prop = child.find('p:nvSpPr/p:cNvPr', NS)
             obj = objects_by_name.get(prop.get('name')) if prop is not None else None
-            if obj and obj['class'] == 'text':
+            if obj and obj['class'] == 'text' and _overlap(obj['bbox'], host['bbox']) >= 0.5 * obj['bbox'][2] * obj['bbox'][3]:
                 containers[obj['name']] = host['bbox']
     # Older packages may lack native grouping. Resolve an unambiguous lower carrier
     # from the authored slot before testing the actual Office line rectangles.
