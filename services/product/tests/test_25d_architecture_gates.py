@@ -332,6 +332,7 @@ def test_scorecard_exploded_view_gates_detect_defects_and_pass_clean(tmp_path):
         'washed_out_asset_count': 0, 'washed_out_asset_names': [],
         'text_punch_hole_count': 0, 'text_punch_hole_names': [],
         'occluded_text_count': 0, 'occluded_text_names': [],
+        'duplicate_backing_count': 0, 'duplicate_backing_names': [],
         'severe_card_overflow_count': 0, 'severe_card_overflow_names': [],
         'text_on_text_overlap_count': 0, 'text_on_text_overlap_pairs': [],
     }

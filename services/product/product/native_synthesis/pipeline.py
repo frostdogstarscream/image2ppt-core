@@ -208,6 +208,16 @@ def _run_stage2_solver(
     return res
 
 
+def _extracted_source_boxes(measured, bundle):
+    boxes = dict(measured.get('source_bboxes') or {})
+    for asset in bundle.assets if bundle else ():
+        box = asset.get('bbox')
+        if asset.get('id') and box and len(box) == 4:
+            for key in {asset['id'], asset['id'].removeprefix('svec-')}:
+                boxes[key] = _clean_canvas_mod._union_box(box, boxes.get(key))
+    return boxes
+
+
 def _run_stage3_clean_canvas(
     src_rgb: np.ndarray,
     measured: dict,
@@ -235,6 +245,7 @@ def _run_stage3_clean_canvas(
     target_dir.mkdir(parents=True, exist_ok=True)
     out_fname = rel_out_path if supports_out_filename else Path(rel_out_path).name
 
+    source_boxes = _extracted_source_boxes(measured, asset_bundle)
     confirmed_asset_ids: set[str] | None = None
     suppressed_shape_ids: set[str] | None = None
     if asset_bundle is not None:
@@ -262,7 +273,7 @@ def _run_stage3_clean_canvas(
             masks={**(masks or {}), **(measured.get('masks') or {})},
             ink_masks=measured.get('masks') or masks,
             master_plate=master_plate,
-            source_bboxes=measured.get('source_bboxes'),
+            source_bboxes=source_boxes,
             decorations=measured.get('decorations'),
             extra_erase_mask=extra_erase_mask,
             confirmed_asset_ids=confirmed_asset_ids,
@@ -286,7 +297,7 @@ def _run_stage3_clean_canvas(
             masks={**(masks or {}), **(measured.get('masks') or {})},
             ink_masks=measured.get('masks') or masks,
             master_plate=master_plate,
-            source_bboxes=measured.get('source_bboxes'),
+            source_bboxes=source_boxes,
             decorations=measured.get('decorations'),
             extra_erase_mask=extra_erase_mask,
             confirmed_asset_ids=confirmed_asset_ids,
@@ -488,7 +499,7 @@ def _compute_foreground_footprint(
     bundle = normalize_asset_bundle(asset_bundle, measured)
     sup_s = set(bundle.suppressed_shape_ids)
     sup_t = set(bundle.suppressed_text_ids)
-    src_bbs = measured.get('source_bboxes') or {}
+    src_bbs = _extracted_source_boxes(measured, bundle)
 
     def _add(box: list[float], pad: int) -> None:
         x0 = max(0, int(math.floor(float(box[0]))) - pad)
@@ -514,6 +525,8 @@ def _compute_foreground_footprint(
     for a_b in (bundle.assets or []):
         aid_b = str(a_b.get('id') or '')
         if aid_b:
+            if a_b.get('bbox') and len(a_b['bbox']) == 4:
+                _add(a_b['bbox'], 0)
             confirmed_a.add(aid_b)
             if aid_b.startswith('svec-'):
                 confirmed_a.add(aid_b[5:])

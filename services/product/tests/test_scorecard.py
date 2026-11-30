@@ -275,3 +275,44 @@ def test_unframed_group_with_separate_shape_and_label(tmp_path):
     build_pptx(pptx, (160, 80), shapes, {})
     result = scorecard.inspect_pptx(pptx, (160, 80), office_lines={'label': [[56, 12, 60, 22]]})
     assert result['exploded_view']['severe_card_overflow_count'] == 0
+
+
+def test_slide_background_blip_detects_only_contrasting_retained_ink(tmp_path):
+    size = (200, 120)
+    bg = np.full((120, 200, 4), 255, np.uint8)
+    icon = np.zeros((36, 36, 4), np.uint8)
+    icon[4:-4, 4:-4] = [15, 130, 90, 255]
+    bg[24:52, 24:52] = [15, 130, 90, 255]
+    bg[65:100, 60:150] = [2, 118, 143, 255]
+    shapes = [
+        _pic('icon', 'leaf', 20, 20, 36, 36),
+        _pic('card', 'white', 110, 12, 62, 42),
+        _sp('header', 60, 65, 90, 35).replace(
+            '</p:spPr>', '<a:solidFill><a:srgbClr val="02768F"/></a:solidFill></p:spPr>'
+        ),
+    ]
+    for clean in (False, True):
+        package = tmp_path / f'source-{clean}.pptx'
+        build_pptx(
+            package,
+            size,
+            shapes,
+            {
+                'base': _png(np.full_like(bg, 255) if clean else bg),
+                'icon': _png(icon),
+                'card': _png(np.full((42, 62, 4), 255, np.uint8)),
+            },
+        )
+        output = tmp_path / f'bg-{clean}.pptx'
+        with zipfile.ZipFile(package) as src, zipfile.ZipFile(output, 'w') as dest:
+            for part in src.namelist():
+                data = src.read(part)
+                if part == 'ppt/slides/slide1.xml':
+                    data = data.replace(
+                        b'<p:spTree>',
+                        b'<p:bg><p:bgPr><a:blipFill><a:blip r:embed="base"/></a:blipFill></p:bgPr></p:bg><p:spTree>',
+                    )
+                dest.writestr(part, data)
+        result = scorecard.inspect_pptx(output, size)['exploded_view']
+        assert result['duplicate_backing_names'] == ([] if clean else ['leaf', 'header'])
+        assert result['duplicate_backing_count'] == (0 if clean else 2)

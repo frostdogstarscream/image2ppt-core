@@ -383,7 +383,77 @@ def text_layout_conflicts(frames, lines, containers):
     }
 
 
-def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1, *, office_lines=None) -> dict:
+def _duplicate_backing(plate, box, pixels=None, shape=None, source=None):
+    """Compare visible foreground ink with the backing, excluding locally neutral pixels."""
+    x, y, w, h = box
+    height, width = plate.shape[:2]
+    lx, ty, rx, by = max(0, x), max(0, y), min(width, x + w), min(height, y + h)
+    if rx <= lx or by <= ty:
+        return False
+    ring = [
+        plate[max(0, ty - 6) : ty, lx:rx],
+        plate[by : by + 6, lx:rx],
+        plate[ty:by, max(0, lx - 6) : lx],
+        plate[ty:by, rx : rx + 6],
+    ]
+    outside = np.concatenate([part.reshape(-1, 3) for part in ring])
+    if len(outside) < 16:
+        return False
+    backdrop = np.median(outside, axis=0)
+    under = plate[ty:by, lx:rx].astype(np.int16)
+    if pixels is not None:
+        crop = pixels[ty - y : by - y, lx - x : rx - x]
+        opaque = crop[..., 3] >= 220
+        if opaque.sum() < 400:
+            return False
+        ink = crop[..., :3].astype(np.int16)
+        # Texture across opaque pixels also distinguishes subtle artwork from a plain card.
+        cutoff = 14 if ink[opaque].std(axis=0).max() >= 14 else 24
+        contrast = opaque & (np.abs(ink - backdrop).mean(axis=2) >= cutoff)
+        return (
+            contrast.sum() >= 32 and (np.abs(ink[contrast] - under[contrast]).max(axis=1) <= 6).mean() >= 0.65
+        )
+    if min(w, h) < 32:
+        return False
+    solid = shape.find('p:spPr/a:solidFill/a:srgbClr', NS)
+    gradient = shape.find('p:spPr/a:gradFill', NS)
+    stops = [(0.0, solid)] if solid is not None else []
+    if gradient is not None:
+        linear = gradient.find('a:lin', NS)
+        if linear is None:
+            return False
+        stops = [
+            (int(stop.get('pos')) / 100000, stop.find('a:srgbClr', NS))
+            for stop in gradient.findall('a:gsLst/a:gs', NS)
+        ]
+    if not stops or any(
+        color is None or any(t.tag != _q('a:alpha') or int(t.get('val', 0)) < 98000 for t in color)
+        for _, color in stops
+    ):
+        return False
+    colours = np.array([list(bytes.fromhex(color.get('val'))) for _, color in stops])
+    # Use the central part of the shape, avoiding curved corners and its antialiased outline.
+    xs = (np.arange(lx, rx) - x + 0.5) / w
+    ys = (np.arange(ty, by) - y + 0.5) / h
+    core = (ys[:, None] >= 0.18) & (ys[:, None] <= 0.82) & (xs >= 0.16) & (xs <= 0.84)
+    if len(stops) == 1:
+        expected = colours[0]
+    else:
+        angle = np.deg2rad(int(linear.get('ang', 0)) / 60000.0)
+        dx, dy = np.cos(angle), np.sin(angle)
+        pos = 0.5 + ((xs - 0.5) * dx + (ys[:, None] - 0.5) * dy) / (abs(dx) + abs(dy))
+        expected = np.stack([np.interp(pos, [p for p, _ in stops], values) for values in colours.T], axis=2)
+    contrasted = core & (np.abs(expected - backdrop).mean(axis=-1) >= 35)
+    if contrasted.sum() < max(32, 0.7 * core.sum()):
+        return False
+    matches = np.abs(under - expected).mean(axis=-1) <= 12
+    if source is not None:
+        src = source[ty:by, lx:rx].astype(np.int16)
+        matches |= (np.abs(under - src).max(axis=2) <= 6) & (np.abs(src - expected).mean(axis=2) <= 24)
+    return matches[contrasted].mean() >= 0.70
+
+
+def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1, *, office_lines=None, source=None) -> dict:
     """Return z-ordered objects and a per-pixel ownership class map at canvas size."""
     width, height = canvas
     with zipfile.ZipFile(pptx) as archive:
@@ -401,6 +471,13 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1, *, o
         opaque_z = np.full((height, width), -1, np.int32)
         objects = []
         plate_rgb = None
+        duplicate_backing = []
+        bg_blip = root.find('p:cSld/p:bg/p:bgPr/a:blipFill/a:blip', NS)
+        if bg_blip is not None:
+            target = rels.get(bg_blip.get(_q('r:embed')))
+            if target and target in archive.namelist():
+                with Image.open(io.BytesIO(archive.read(target))) as bg:
+                    plate_rgb = np.asarray(bg.convert('RGB').resize((width,height), Image.BILINEAR))
         nogrp_lock_count = sum(
             1 for elem in tree.iter()
             if elem.tag.split('}')[-1] in ('spLocks', 'picLocks', 'cxnSpLocks', 'grpSpLocks')
@@ -471,6 +548,12 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1, *, o
                 record['cells'] = _table_fields(element,record)
             elif kind == 'chart':
                 record['chart_labels'] = _bar_chart_labels(archive, rels, element, record)
+            if plate_rgb is not None and name != 'source-plate' and aligned:
+                if kind == 'picture' and cls != 'plate' and pixels is not None:
+                    if _duplicate_backing(plate_rgb, record['bbox'], pixels=pixels):
+                        duplicate_backing.append(name)
+                elif kind == 'shape' and _duplicate_backing(plate_rgb, record['bbox'], shape=element, source=source):
+                    duplicate_backing.append(name)
             record['class'] = cls
             objects.append(record)
             cx0, cy0 = max(0, x0), max(0, y0)
@@ -602,6 +685,8 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1, *, o
 
     exploded_view = {
         'nogrp_lock_count': nogrp_lock_count,
+        'duplicate_backing_count': len(duplicate_backing),
+        'duplicate_backing_names': duplicate_backing,
         'ghost_png_count': len(ghost_names),
         'ghost_png_names': ghost_names,
         'washed_out_asset_count': len(washed_names),
@@ -881,7 +966,7 @@ def score_page(source_path: str | Path, pptx_path: str | Path, *, render_path: s
         office_lines = read_office_text_layout(
             render_path, slide, (width, height), hashlib.sha256(Path(pptx_path).read_bytes()).hexdigest()
         )
-    inspected = inspect_pptx(pptx_path, (width, height), slide, office_lines=office_lines)
+    inspected = inspect_pptx(pptx_path, (width, height), slide, office_lines=office_lines, source=source)
     owner = inspected['owner']
     raw_content = content_mask(source)
     content = raw_content

@@ -352,3 +352,80 @@ def test_visually_similar_ocr_fix_at_point_98_preserves_numbers():
     assert _is_valid_ocr_typo_fix(raw, correct, score=0.98)
     assert not _is_valid_ocr_typo_fix(raw, correct, score=0.995)
     assert not _is_valid_ocr_typo_fix(raw + '12', correct + '13', score=0.98)
+
+
+def test_layerd_cannot_restore_foreground_even_with_matching_upper_alpha(tmp_path):
+    import json
+    from product.native_synthesis.clean_canvas import _try_layerd_base_fill
+
+    source = np.full((150, 230, 3), 253, np.uint8)
+    source[35:115, 20:122] = [22, 30, 48]
+    source[35:53, 143:210] = [24, 172, 128]
+    cv2.circle(source, (164, 80), 14, (12, 140, 97), -1)
+    bp = NativeSlideBlueprint(
+        background={'mode': 'scenery_cleanplate'},
+        visual_assets=[
+            dict(id='view', asset_kind='embedded_ui', bbox=[20, 35, 102, 80]),
+            dict(id='icon', asset_kind='icon', bbox=[150, 66, 29, 29]),
+        ],
+        shapes=[dict(id='header', role='header_pill', bbox=[143, 35, 67, 18])],
+    )
+    mask = (source != 253).any(axis=2)
+    Image.fromarray(source).convert('RGBA').save(tmp_path / 'base.png')
+    Image.fromarray(np.dstack((source, mask.astype(np.uint8) * 255))).save(tmp_path / 'upper.png')
+    (tmp_path / 'manifest.json').write_text(
+        json.dumps({'layers': [{'file': 'base.png', 'z': 0}, {'file': 'upper.png', 'z': 1}]})
+    )
+    _, remaining = _try_layerd_base_fill(source, mask, tmp_path)
+    assert np.array_equal(remaining, mask)
+    result = build_clean_background(source, bp, {}, [], tmp_path, layer_dir=tmp_path)
+    cleaned = np.asarray(Image.open(tmp_path / result['asset_path'])).astype(float)
+    for roi in [cleaned[35:115, 20:122], cleaned[35:53, 143:210], cleaned[66:95, 150:179]]:
+        assert np.abs(roi - 253).mean() <= 5
+    Image.fromarray(np.full_like(source, 253)).convert('RGBA').save(tmp_path / 'base.png')
+    _, remaining = _try_layerd_base_fill(source, mask, tmp_path)
+    assert not remaining.any()
+
+
+def test_extracted_cutout_expansion_cleans_detached_component(tmp_path):
+    from product.native_synthesis.contracts import AssetBundle
+    from product.native_synthesis.pipeline import _run_stage3_clean_canvas, _compute_foreground_footprint
+
+    source = np.full((90, 180, 3), 255, np.uint8)
+    source[30:52, 28:50] = (25, 110, 200)
+    source[32:48, 92:106] = (25, 110, 200)
+    original = [28, 30, 22, 22]
+    bp = NativeSlideBlueprint(
+        background={'mode': 'scenery_cleanplate'},
+        visual_assets=[dict(id='mark', asset_kind='icon', bbox=original)],
+    )
+    measured = {'blueprint': bp, 'shape_styles': {}, 'source_bboxes': {'mark': original}}
+    bundle = AssetBundle(assets=[{'id': 'svec-mark', 'bbox': [28, 30, 78, 22]}])
+    result = _run_stage3_clean_canvas(
+        source, measured, [], tmp_path, rel_out_path='clean.png', asset_bundle=bundle
+    )
+    assert _compute_foreground_footprint(source, measured, bundle)[32:48, 92:106].all()
+    assert np.asarray(Image.open(tmp_path / result['asset_path']))[32:48, 92:106].min() >= 250
+    assert measured['source_bboxes'] == {'mark': [28, 30, 22, 22]}
+
+
+def test_quick_mask_keeps_interior_panel_but_not_edge_spanning_wash(monkeypatch):
+    from product.native_synthesis import cv_anchors
+
+    rgb = np.full((100, 200, 3), 255, np.uint8)
+    monkeypatch.setattr(
+        cv_anchors,
+        '_estimate_canvas_field_lab',
+        lambda image, lab, excluded_mask: (
+            None,
+            np.broadcast_to(rgb_to_lab(np.array([255, 255, 255])), lab.shape),
+            None,
+            np.zeros(image.shape[:2], bool),
+            None,
+        ),
+    )
+    rgb[6:94, 9:191] = 40
+    assert cv_anchors._quick_interior_fg_mask(rgb, rgb_to_lab(rgb), [])[50, 100]
+    rgb[:] = 255
+    rgb[:80] = 40
+    assert not cv_anchors._quick_interior_fg_mask(rgb, rgb_to_lab(rgb), [])[50, 100]

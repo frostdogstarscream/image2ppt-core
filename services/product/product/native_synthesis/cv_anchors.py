@@ -718,7 +718,8 @@ def _quick_interior_fg_mask(src_rgb: np.ndarray, src_lab: np.ndarray, ocr_lines:
         touches_bottom_or_sides = (by + bh >= h - 3) or (bx <= 2 and bx + bw >= w - 3)
         if touches_bottom_or_sides and by >= int(0.75 * h):
             continue
-        if bw * bh <= 0.72 * (w * h):
+        border_count = sum((bx < 4, by < 4, bx + bw > w - 4, by + bh > h - 4))
+        if bw * bh <= (0.88 if border_count < 3 else 0.72) * (w * h):
             fg[lbl == cid] = True
     return fg
 

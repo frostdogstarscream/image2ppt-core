@@ -560,6 +560,7 @@ def _inspect_ir_and_assets_exploded_view(
         'nogrp_lock_count': nogrp_locks,
         'sliver_count': len(sliver_ids),
         'sliver_ids': sliver_ids,
+        'duplicate_backing_names': [], 'duplicate_backing_count': 0,
         'ghost_png_count': len(ghost_ids),
         'ghost_png_names': ghost_ids,
         'washed_out_asset_count': len(washed_ids),
@@ -750,7 +751,7 @@ def evaluate_regional_gate(
     ir_nodes_by_id = {str(n.get('id', '')): n for n in ((ir or {}).get('nodes') or [])}
     inspected = None
     if pptx_path is not None and Path(pptx_path).is_file():
-        inspected = inspect_pptx(pptx_path, (w, h), slide=slide)
+        inspected = inspect_pptx(pptx_path, (w, h), slide=slide, source=src_rgb)
     active, owners, invalid_text = text_ownership(solved_measured, ir, inspected['objects'] if inspected else None)
     invalid_text -= sup_texts
     photo_nodes_z = {
@@ -1050,6 +1051,8 @@ def evaluate_regional_gate(
         try:
             pptx_sc = inspected
             pev = pptx_sc.get('exploded_view') or {}
+            ev_info['duplicate_backing_names'] = pev.get('duplicate_backing_names', [])
+            ev_info['duplicate_backing_count'] = len(ev_info['duplicate_backing_names'])
             ev_info['nogrp_lock_count'] = max(ev_info['nogrp_lock_count'], int(pev.get('nogrp_lock_count', 0)))
             ev_info['ghost_png_count'] = max(ev_info['ghost_png_count'], int(pev.get('ghost_png_count', 0)))
             ev_info['washed_out_asset_count'] = max(ev_info['washed_out_asset_count'], int(pev.get('washed_out_asset_count', 0)))
@@ -1078,6 +1081,9 @@ def evaluate_regional_gate(
         n_o = ir_nodes_by_id.get(onm)
         _emit_region((n_o or {}).get('bbox') or [0, 0, 120, 48], ['exploded_view_occluded_text'], [onm])
 
+    for name in ev_info['duplicate_backing_names']:
+        node = ir_nodes_by_id.get(name) or bundle_by_id.get(name) or {}
+        _emit_region(node.get('bbox') or [0,0,64,64], ['duplicate_backing'], [name])
     for gid in ev_info['ghost_png_names']:
         n_g = ir_nodes_by_id.get(gid) or bundle_by_id.get(gid)
         _emit_region((n_g or {}).get('bbox') or [0, 0, 64, 64], ['exploded_view_ghost_png'], [gid])
@@ -1694,8 +1700,10 @@ def verify_and_merge_patch_groups(
     sc2 = None
     if pass2_pptx_path is not None and Path(pass2_pptx_path).is_file():
         try:
-            sc2 = inspect_pptx(pass2_pptx_path, (w, h), slide=slide)
+            sc2 = inspect_pptx(pass2_pptx_path, (w, h), slide=slide, source=src_rgb)
             pev2 = sc2.get('exploded_view') or {}
+            ev2['duplicate_backing_names'] = pev2.get('duplicate_backing_names', [])
+            ev2['duplicate_backing_count'] = len(ev2['duplicate_backing_names'])
             ev2['nogrp_lock_count'] = max(ev2['nogrp_lock_count'], int(pev2.get('nogrp_lock_count', 0)))
             ev2['ghost_png_count'] = max(ev2['ghost_png_count'], int(pev2.get('ghost_png_count', 0)))
             ev2['text_punch_hole_count'] = max(ev2['text_punch_hole_count'], int(pev2.get('text_punch_hole_count', 0)))
@@ -1820,6 +1828,7 @@ def verify_and_merge_patch_groups(
         overlap_after = len(ov_after_list)
         patched_overlap_after = sum(1 for ov in ov_after_list if any(oid in oids_set for oid in ov['ids']))
 
+        backing_cnt = sum(name in oids_set for name in ev2['duplicate_backing_names'])
         ghost_cnt = sum(1 for nm in ev2['ghost_png_names'] if nm in oids_set)
         sliver_cnt = sum(1 for nm in ev2['sliver_ids'] if nm in oids_set)
         punch_cnt = sum(1 for nm in ev2['text_punch_hole_names'] if nm in oids_set)
@@ -1880,7 +1889,7 @@ def verify_and_merge_patch_groups(
         mae_ok = (mae_after <= mae_before - 0.5) or (has_text_fix and mae_after <= mae_before + 2.5)
         overlap_ok = (overlap_after <= overlap_before) and (patched_overlap_after == 0)
         exploded_ok = (
-            ghost_cnt == 0
+            backing_cnt == 0 and ghost_cnt == 0
             and sliver_cnt == 0
             and nogrp_cnt == 0
             and punch_cnt == 0
@@ -1905,6 +1914,8 @@ def verify_and_merge_patch_groups(
             reasons.append(f'dropped_live_asset({dropped_live_cnt})')
         if occluded_cnt > 0:
             reasons.append(f'occluded_text({occluded_cnt})')
+        if backing_cnt:
+            reasons.append(f'duplicate_backing({backing_cnt})')
         if not (ghost_cnt == 0 and sliver_cnt == 0 and nogrp_cnt == 0 and punch_cnt == 0 and picto_cnt == 0):
             reasons.append(f'safety_violation(ghost={ghost_cnt},sliver={sliver_cnt},nogrp={nogrp_cnt},punch={punch_cnt},picto={picto_cnt})')
 
@@ -1918,7 +1929,7 @@ def verify_and_merge_patch_groups(
             'overlap_before': overlap_before,
             'overlap_after': overlap_after,
             'patched_overlap_after': patched_overlap_after,
-            'exploded_view_violations': ghost_cnt + sliver_cnt + nogrp_cnt + punch_cnt + picto_cnt,
+            'exploded_view_violations': backing_cnt + ghost_cnt + sliver_cnt + nogrp_cnt + punch_cnt + picto_cnt,
             'accepted': accepted,
             'reject_reasons': reasons,
         }

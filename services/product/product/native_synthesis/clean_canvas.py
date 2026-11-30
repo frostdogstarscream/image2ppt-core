@@ -482,6 +482,44 @@ def _blend_donor_component(
     return res
 
 
+def _consistent_donor_interior(cand_d, comp, ring, bbox):
+    h, w = comp.shape
+    x0, y0, bw, bh = bbox
+    ry, rx = np.nonzero(ring)
+    rx0_p, ry0_p = max(0, x0 - 12), max(0, y0 - 12)
+    rx1_p, ry1_p = min(w, x0 + bw + 12), min(h, y0 + bh + 12)
+    gray_roi = cv2.cvtColor(cand_d[ry0_p:ry1_p, rx0_p:rx1_p], cv2.COLOR_RGB2GRAY)
+    gx_d = cv2.Sobel(gray_roi, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+    gy_d = cv2.Sobel(gray_roi, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    gmag = np.hypot(gx_d, gy_d)
+    c_roi = comp[ry0_p:ry1_p, rx0_p:rx1_p]
+    r_roi = ring[ry0_p:ry1_p, rx0_p:rx1_p]
+    g_in_p95 = float(np.percentile(gmag[c_roi], 95)) if c_roi.any() else 0.0
+    g_in_p99 = float(np.percentile(gmag[c_roi], 99)) if c_roi.any() else 0.0
+    g_ring_p95 = float(np.percentile(gmag[r_roi], 95)) if r_roi.any() else 0.0
+    ring_med_rgb = np.median(cand_d[ry, rx].astype(np.float32), axis=0)
+    in_dists = np.linalg.norm(cand_d[comp].astype(np.float32) - ring_med_rgb, axis=1)
+    in_dev_p90 = float(np.percentile(in_dists, 90))
+    in_dev_p99 = float(np.percentile(in_dists, 99))
+    ring_dev_p90 = float(
+        np.percentile(np.linalg.norm(cand_d[ry, rx].astype(np.float32) - ring_med_rgb, axis=1), 90)
+    )
+    outlier_m = np.zeros((ry1_p - ry0_p, rx1_p - rx0_p), dtype=np.uint8)
+    outlier_m[c_roi] = (
+        np.linalg.norm(cand_d[ry0_p:ry1_p, rx0_p:rx1_p][c_roi].astype(np.float32) - ring_med_rgb, axis=1)
+        > max(18.0, 2.5 * ring_dev_p90 + 8.0)
+    ).astype(np.uint8)
+    n_out, _, st_out, _ = cv2.connectedComponentsWithStats(outlier_m, 8)
+    max_out_cc = max((int(st_out[k_o, 4]) for k_o in range(1, n_out)), default=0)
+    return (
+        g_in_p95 <= max(8.5, 2.2 * g_ring_p95 + 4.5)
+        and g_in_p99 <= max(14.0, 2.5 * g_ring_p95 + 6.0)
+        and in_dev_p90 <= max(14.0, 2.2 * ring_dev_p90 + 6.0)
+        and in_dev_p99 <= max(24.0, 2.6 * ring_dev_p90 + 10.0)
+        and max_out_cc < 16
+    )
+
+
 def _try_donor_fill(
     work: np.ndarray,
     mask: np.ndarray,
@@ -560,33 +598,7 @@ def _try_donor_fill(
         # while rejecting isolated high-contrast sibling text/cards/lines/pins absent from the ring
         if chosen_donor is None:
             cand_d = matching[0][1]
-            rx0_p, ry0_p = max(0, x0 - 12), max(0, y0 - 12)
-            rx1_p, ry1_p = min(w, x0 + bw + 12), min(h, y0 + bh + 12)
-            gray_roi = cv2.cvtColor(cand_d[ry0_p:ry1_p, rx0_p:rx1_p], cv2.COLOR_RGB2GRAY)
-            gx_d = cv2.Sobel(gray_roi, cv2.CV_32F, 1, 0, ksize=3) / 8.0
-            gy_d = cv2.Sobel(gray_roi, cv2.CV_32F, 0, 1, ksize=3) / 8.0
-            gmag = np.hypot(gx_d, gy_d)
-            c_roi = comp[ry0_p:ry1_p, rx0_p:rx1_p]
-            r_roi = ring[ry0_p:ry1_p, rx0_p:rx1_p]
-            g_in_p95 = float(np.percentile(gmag[c_roi], 95)) if c_roi.any() else 0.0
-            g_in_p99 = float(np.percentile(gmag[c_roi], 99)) if c_roi.any() else 0.0
-            g_ring_p95 = float(np.percentile(gmag[r_roi], 95)) if r_roi.any() else 0.0
-            ring_med_rgb = np.median(cand_d[ry, rx].astype(np.float32), axis=0)
-            in_dists = np.linalg.norm(cand_d[comp].astype(np.float32) - ring_med_rgb, axis=1)
-            in_dev_p90 = float(np.percentile(in_dists, 90))
-            in_dev_p99 = float(np.percentile(in_dists, 99))
-            ring_dev_p90 = float(np.percentile(np.linalg.norm(cand_d[ry, rx].astype(np.float32) - ring_med_rgb, axis=1), 90))
-            outlier_m = np.zeros((ry1_p - ry0_p, rx1_p - rx0_p), dtype=np.uint8)
-            outlier_m[c_roi] = (np.linalg.norm(cand_d[ry0_p:ry1_p, rx0_p:rx1_p][c_roi].astype(np.float32) - ring_med_rgb, axis=1) > max(18.0, 2.5 * ring_dev_p90 + 8.0)).astype(np.uint8)
-            n_out, _, st_out, _ = cv2.connectedComponentsWithStats(outlier_m, 8)
-            max_out_cc = max((int(st_out[k_o, 4]) for k_o in range(1, n_out)), default=0)
-            if (
-                g_in_p95 <= max(8.5, 2.2 * g_ring_p95 + 4.5)
-                and g_in_p99 <= max(14.0, 2.5 * g_ring_p95 + 6.0)
-                and in_dev_p90 <= max(14.0, 2.2 * ring_dev_p90 + 6.0)
-                and in_dev_p99 <= max(24.0, 2.6 * ring_dev_p90 + 10.0)
-                and max_out_cc < 16
-            ):
+            if _consistent_donor_interior(cand_d, comp, ring, (x0, y0, bw, bh)):
                 chosen_donor = cand_d
 
         if chosen_donor is not None:
@@ -609,7 +621,7 @@ def _try_layerd_base_fill(
         return work, mask
     meta = json.loads(mf.read_text('utf-8'))
     layers = sorted(meta.get('layers', []), key=lambda r: int(r.get('z', 0)))
-    if not layers:
+    if not layers or int(layers[0].get('z', 0)) != 0:
         return work, mask
     base_file = Path(layer_dir) / layers[0]['file']
     if not base_file.is_file():
@@ -618,6 +630,13 @@ def _try_layerd_base_fill(
         base_rgba = np.asarray(im.convert('RGBA'))
     if base_rgba.shape[:2] != work.shape[:2] or float((base_rgba[..., 3] >= 240).mean()) < 0.70:
         return work, mask
+    upper = np.zeros(mask.shape, dtype=bool)
+    for layer in layers[1:]:
+        path = Path(layer_dir) / layer['file']
+        if int(layer.get('z', 0)) > 0 and path.is_file():
+            with Image.open(path) as image:
+                if image.size == (mask.shape[1], mask.shape[0]) and 'A' in image.getbands():
+                    upper |= np.asarray(image.getchannel('A')) > 8
     base_rgb = base_rgba[..., :3]
     out = work.copy()
     rem = mask.copy()
@@ -630,7 +649,17 @@ def _try_layerd_base_fill(
             continue
         x0, y0, bw, bh, _ = [int(v) for v in stats[idx]]
         mae = float(np.abs(base_rgb[ring].astype(np.float32) - out[ring].astype(np.float32)).mean())
-        if mae <= 6.0 and bool((base_rgba[comp, 3] >= 240).all()):
+        if mae > 6.0 or not (base_rgba[comp, 3] >= 240).all():
+            continue
+        source = work[comp].astype(np.float32)
+        background = np.median(work[ring], axis=0)
+        contrast = np.linalg.norm(source - background, axis=1) >= 18
+        change = np.linalg.norm(base_rgb[comp] - source, axis=1)
+        # Upper alpha alone cannot prove removal: LayerD can duplicate a feature on both layers.
+        peeled = (change >= 12) | (upper[comp] & (change > 5))
+        if np.any(contrast & ~peeled):
+            continue
+        if _consistent_donor_interior(base_rgb, comp, ring, (x0, y0, bw, bh)):
             out = _blend_donor_component(out, base_rgb, comp, ring, (x0, y0, bw, bh))
             rem[comp] = False
     return out, rem
