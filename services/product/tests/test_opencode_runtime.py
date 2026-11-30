@@ -1153,11 +1153,16 @@ def test_hierarchical_container_and_surface_staging(job, monkeypatch, tmp_path):
     texts = [n for n in ir_json['nodes'] if n['type'] == 'text']
     assert len(shapes) == 2 and len(cont_imgs) == 1 and len(texts) == 2
 
-    # Outer card has lower z than inner pill bar, and all containers sit below texts!
+    # PowerPoint groups occupy contiguous slots. Each label must remain in front
+    # of its own container; the two spatially separate groups can trade places.
     outer_s = max(shapes, key=lambda n: n['bbox'][2] * n['bbox'][3])
     inner_s = min(shapes, key=lambda n: n['bbox'][2] * n['bbox'][3])
-    assert outer_s['z'] < inner_s['z'] < min(n['z'] for n in texts)
-    assert cont_imgs[0]['z'] < min(n['z'] for n in texts)
+    labels = {n['text']: n for n in texts}
+    assert outer_s['z'] < inner_s['z'] < labels['InnerBarText']['z']
+    assert cont_imgs[0]['z'] < labels['TopBannerText']['z']
+    member_lists = [g['member_ids'] for g in ir_json['groups']]
+    assert [inner_s['id'], labels['InnerBarText']['id']] in member_lists
+    assert [cont_imgs[0]['id'], labels['TopBannerText']['id']] in member_lists
 
     # Base plate is now 100% blank canvas!
     plate_arr = np.array(Image.open(cand_ir.parent / 'source-plate.png').convert('RGB'))

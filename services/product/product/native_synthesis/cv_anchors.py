@@ -15,6 +15,7 @@ from PIL import Image
 
 from ..materialize import digest, write
 from .contracts import CVAnchor, CVAnchorPack, CleanedOCRLine, ThemePaletteSpec
+from .ocr_punctuation import recover_trailing_punctuation
 
 
 # ---------------------------------------------------------------------------
@@ -308,6 +309,14 @@ def _estimate_canvas_field_lab(
                 if cy_c + ch_c >= fh_sub - 4 and cw_c >= int(0.22 * w):
                     scenery_guard[footer_y:, :][lbl_c == cid] = True
     return f_rgb, f_lab, rgb_to_hex(ref_rgb), scenery_guard, False
+
+
+def matching_logo_bounds(first: Sequence[float], second: Sequence[float] | None) -> bool:
+    """A template logo can extend a local logo only when both identify the same region."""
+    if second is None:
+        return False
+    smaller = min(first[2] * first[3], second[2] * second[3])
+    return smaller > 0 and _inter_area(first, second) >= 0.5 * smaller
 
 
 def expand_logo_bbox_cc(src_rgb: np.ndarray, seed_bbox: Sequence[float]) -> list[float]:
@@ -1220,6 +1229,14 @@ def clean_ocr_lines(
             'score': float(raw.get('score', 1.0)),
         })
 
+    for row in work_rows:
+        box = row['clean_bbox']
+        punctuation = recover_trailing_punctuation(src_rgb, row['text'], box,
+            (peer['raw_bbox'] for peer in work_rows if peer is not row))
+        if punctuation is not None:
+            mark, ink_right = punctuation
+            row['text'] += mark
+            box[2] = max(box[2], ink_right - box[0])
     _deoverlap_ocr_rows_lab(src_lab, work_rows)
 
     split_anchors: list[CVAnchor] = []
@@ -1578,6 +1595,38 @@ _SHAPE_CATEGORIES = {
     'scenery',
 }
 _ASSET_CATEGORIES = {'logo', 'photo', 'embedded_ui', 'icon'}
+
+
+def dark_banner_surface_bbox(src_lab: np.ndarray, bbox: Sequence[float]) -> list[float]:
+    """Trim excess anchor height only when both horizontal edges cross the panel consistently."""
+    x, y, width, height = (round(v) for v in bbox)
+    original = list(bbox)
+    if height < 18 or width < 4 * height or y < 4 or y + height + 4 > src_lab.shape[0]:
+        return original
+    xs = np.rint(np.linspace(x + .06 * width, x + .94 * width, 77)).astype(int)
+    if xs[0] < 0 or xs[-1] >= src_lab.shape[1]:
+        return original
+    luminance = src_lab[y - 4:y + height + 4, xs, 0]
+    surface = np.percentile(luminance[4 + height//4:4 + 3*height//4], 25, axis=0)
+    exterior = np.minimum(np.median(luminance[:3], axis=0), np.median(luminance[-3:], axis=0))
+    contrast = (surface < 48) & (exterior - surface > 30)
+    dark = luminance < (surface + exterior) / 2
+    top = dark.argmax(axis=0)
+    bottom = len(dark) - dark[::-1].argmax(axis=0)
+    supported = contrast & dark.any(axis=0) & (top >= 3) & (bottom <= height + 5)
+    if supported.mean() < .85:
+        return original
+    first = int(np.median(top[supported]))
+    last = int(np.median(bottom[supported]))
+    aligned = supported & (abs(top - first) <= 1) & (abs(bottom - last) <= 1)
+    # Text may interrupt many columns. Require solid runs in other columns
+    # and the same two edges across the width, including the text columns.
+    if aligned.mean() < .85 or (aligned & (dark.sum(axis=0) == bottom - top)).mean() < .30:
+        return original
+    measured = last - first
+    if not (.72 * height <= measured <= height - max(4, .07 * height)):
+        return original
+    return [bbox[0], float(y - 4 + first), bbox[2], float(measured)]
 
 
 def _surface_polarity_hint(src_lab: np.ndarray, bbox: Sequence[float], excl: np.ndarray | None) -> str:
@@ -2186,6 +2235,12 @@ def build_cv_anchor_pack(
             ocr_line_count=n_ocr,
         ))
 
+    page_logos = [p['source_bbox'] for p, _ in asset_items
+                  if p['category_hint'] == 'logo' and p['source_bbox'][1] <= 0.16 * h]
+    if (theme.master_logo_bbox is None and page_logos
+            and all(matching_logo_bounds(page_logos[0], box) for box in page_logos[1:])):
+        theme.master_logo_bbox = list(page_logos[0])
+
     for idx_v, (prop, pmask) in enumerate(asset_items, 1):
         aid = f'v{idx_v:03d}'
         sb = prop['source_bbox']
@@ -2194,8 +2249,6 @@ def build_cv_anchor_pack(
             for sbb in stripped_bullets
         ):
             continue
-        if prop['category_hint'] == 'logo' and theme.master_logo_bbox is None and sb[1] <= 0.16 * h:
-            theme.master_logo_bbox = list(sb)
         bde = measure_boundary_de2000(src_lab, sb, fg_ink_union, is_ellipse=False)
         pol = _surface_polarity_hint(src_lab, sb, fg_ink_union)
         n_ocr = sum(1 for ln in cleaned_ocr if _inter_area(sb, ln.clean_bbox) >= 0.50 * max(1.0, ln.clean_bbox[2] * ln.clean_bbox[3]))

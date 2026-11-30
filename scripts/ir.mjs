@@ -39,11 +39,11 @@ export function validateIR(ir) {
   for(const node of ir.nodes) {
     expect(IR_NODE_TYPES.includes(node?.type), `${node?.id} 不支持的节点类型 ${node?.type}。`);
     const common='id type bbox z evidence_ids';
-    const byType={text:'text font bold color align wrap line_spacing_pt runs paragraphs text_override_reason source_text_bbox insets vertical_anchor',
+    const byType={text:'text font bold color align wrap line_spacing_pt character_spacing_pt runs paragraphs text_override_reason source_text_bbox insets vertical_anchor',
       shape:'geometry fill fill_opacity line corner_radius_px adj_px fill_gradient shadow custom_paths',
       image:'asset_id corner_radius_px clip_geometry crop',
-      table:'rows font column_tracks header_row banded_rows row_heights merges cell_styles borders',
-      chart:'chart_type title font categories series has_legend legend_position show_data_labels value_format bar_direction bar_grouping'};
+      table:'rows font column_tracks header_row banded_rows row_heights merges cell_styles borders transparent_cells',
+      chart:'chart_type title font categories series has_legend legend_position show_data_labels value_format bar_direction bar_grouping bar_layout'};
     fields(node,common+' '+(byType[node?.type]||''),'node');
     if(node.type==='text') {
       fields(node.font,'latin ea size_pt','font');
@@ -157,6 +157,7 @@ export function validateIR(ir) {
       expect(node.align===undefined || ['left','center','right'].includes(node.align), `${node.id} 对齐无效。`);
       expect(node.wrap===undefined || typeof node.wrap==='boolean', `${node.id} wrap 无效。`);
       if (node.line_spacing_pt!==undefined) expect(Number.isFinite(node.line_spacing_pt) && node.line_spacing_pt>0, `${node.id} 行距无效。`);
+      if (node.character_spacing_pt!==undefined) expect(Number.isFinite(node.character_spacing_pt) && node.character_spacing_pt>=-10 && node.character_spacing_pt<=20 && !node.runs && !node.paragraphs && !node.text.includes('\n'), `${node.id} 纯文本单行字距无效。`);
       if (node.insets!==undefined) expect(array(node.insets) && node.insets.length===4 && node.insets.every(v=>Number.isFinite(v) && v>=0), `${node.id} insets 必须是四个非负像素值。`);
       if (node.vertical_anchor!==undefined) expect(['top','middle','bottom'].includes(node.vertical_anchor), `${node.id} 垂直锚点无效。`);
       const texts=node.evidence_ids.map(id=>evidence.get(id)).filter(e=>e.kind==='text').map(e=>e.text);
@@ -243,6 +244,7 @@ export function validateIR(ir) {
       }
       if (node.header_row!==undefined) expect(typeof node.header_row==='boolean', `${node.id} header_row 必须为 boolean。`);
       if (node.banded_rows!==undefined) expect(typeof node.banded_rows==='boolean', `${node.id} banded_rows 必须为 boolean。`);
+      if (node.transparent_cells!==undefined) expect(typeof node.transparent_cells==='boolean', `${node.id} transparent_cells 无效。`);
       if (node.row_heights!==undefined) {
         expect(array(node.row_heights) && node.row_heights.length===rows.length && node.row_heights.every(v=>Number.isFinite(v) && v>0), `${node.id} row_heights 无效。`);
         expect(Math.abs(node.row_heights.reduce((a,b)=>a+b,0)-node.bbox[3]*ir.canvas.target_px[1]/ir.canvas.source_px[1])<=0.01, `${node.id} row_heights 总高不匹配。`);
@@ -264,7 +266,12 @@ export function validateIR(ir) {
         expect(array(node.cell_styles), `${node.id} cell_styles 无效。`);
         const styled=new Set();
         for(const s of node.cell_styles) {
-          fields(s,'row column fill color bold','cell style');
+          fields(s,'row column fill color bold insets font_size_pt align line_spacing_pt character_spacing_pt','cell style');
+          if(s.insets!==undefined) expect(array(s.insets) && s.insets.length===4 && s.insets.every(v=>Number.isFinite(v)&&v>=0), `${node.id} 单元格边距无效。`);
+          if(s.font_size_pt!==undefined) expect(Number.isFinite(s.font_size_pt)&&s.font_size_pt>0&&s.font_size_pt<=400, `${node.id} 单元格字号无效。`);
+          if(s.line_spacing_pt!==undefined) expect(Number.isFinite(s.line_spacing_pt)&&s.line_spacing_pt>0&&s.line_spacing_pt<=800, `${node.id} 单元格行距无效。`);
+          if(s.character_spacing_pt!==undefined) expect(Number.isFinite(s.character_spacing_pt)&&s.character_spacing_pt>=-10&&s.character_spacing_pt<=20, `${node.id} 单元格字符间距无效。`);
+          if(s.align!==undefined) expect(['left','center','right'].includes(s.align), `${node.id} 单元格对齐无效。`);
           expect(Number.isInteger(s.row) && Number.isInteger(s.column) && s.row>=0 && s.column>=0 && s.row<rows.length && s.column<cols, `${node.id} cell style 越界。`);
           const key=`${s.row}:${s.column}`;expect(!styled.has(key), `${node.id} cell style 重复。`);styled.add(key);
           if(s.fill!==undefined) expect(color(s.fill), `${node.id} cell fill 无效。`);
@@ -310,6 +317,25 @@ export function validateIR(ir) {
       if (node.value_format!==undefined) expect(typeof node.value_format==='string' && node.value_format.trim().length>0 && node.value_format.length<=64, `${node.id} value_format 无效。`);
       if (node.bar_direction!==undefined) expect(['column','bar'].includes(node.bar_direction), `${node.id} bar_direction 无效。`);
       if (node.bar_grouping!==undefined) expect(['clustered','stacked','percentStacked'].includes(node.bar_grouping), `${node.id} bar_grouping 无效。`);
+      if (node.bar_layout!==undefined) {
+        const layout=node.bar_layout;
+        fields(layout,'plot maximum gap_width point_colors point_gradients label_color category_color label_size_pt label_bold','bar layout');
+        expect(node.chart_type==='bar' && node.bar_direction==='bar' && node.series.length===1, `${node.id} 横条布局须有一个数据系列。`);
+        expect(array(layout.plot) && layout.plot.length===4 && layout.plot.every(v=>Number.isFinite(v)&&v>=0&&v<=1) &&
+          layout.plot[2]>0 && layout.plot[3]>0 && layout.plot[0]+layout.plot[2]<=1.0001 && layout.plot[1]+layout.plot[3]<=1.0001, `${node.id} 绘图区无效。`);
+        expect(Number.isFinite(layout.maximum)&&layout.maximum>0 && Number.isInteger(layout.gap_width)&&layout.gap_width>=0&&layout.gap_width<=500, `${node.id} 横条比例无效。`);
+        expect(array(layout.point_colors) && layout.point_colors.length===node.categories.length && layout.point_colors.every(color) && color(layout.label_color) && color(layout.category_color), `${node.id} 横条配色无效。`);
+        expect(Number.isFinite(layout.label_size_pt)&&layout.label_size_pt>0&&layout.label_size_pt<=400, `${node.id} 数据标签字号无效。`);
+        if(layout.label_bold!==undefined) expect(typeof layout.label_bold==='boolean', `${node.id} 数据标签字重无效。`);
+        if(layout.point_gradients!==undefined) {
+          expect(array(layout.point_gradients) && layout.point_gradients.length===node.categories.length, `${node.id} 横条渐变数量无效。`);
+          for(const gradient of layout.point_gradients) {
+            if(gradient===null) continue;
+            fields(gradient,'angle_deg colors','point gradient');
+            expect([0,90].includes(gradient.angle_deg) && array(gradient.colors) && gradient.colors.length===2 && gradient.colors.every(color), `${node.id} 横条渐变无效。`);
+          }
+        }
+      }
     } else if (node.type==='image') {
       useAsset(node.asset_id,node.id);
       if (node.corner_radius_px!==undefined) expect(Number.isFinite(node.corner_radius_px) && node.corner_radius_px>=0 && node.corner_radius_px<=Math.min(node.bbox[2],node.bbox[3])/2, `${node.id} 圆角半径无效。`);

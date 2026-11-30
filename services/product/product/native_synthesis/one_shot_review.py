@@ -772,6 +772,7 @@ def apply_refinement_patch(
         list(s_un.bbox) for s_un in bp.shapes
         if s_un.id in bbox_patched_shapes or s_un.id in touched_shapes
     ]
+    frozen_text_ids: set[str] = set()
     for t_un in bp.text_blocks:
         if t_un.id in touched_texts:
             continue
@@ -781,6 +782,8 @@ def apply_refinement_patch(
         if any(_inter_area(t_un.bbox, sb_t) >= 0.40 * max(1.0, float(t_un.bbox[2]) * float(t_un.bbox[3])) for sb_t in touched_shape_boxes):
             continue
         _lock(t_un.id, 'bbox', 'size_pt', 'color', 'align', 'bold')
+        if t_un.id in orig_tn_by_id:
+            frozen_text_ids.add(t_un.id)
 
     # Re-run Stage-2 constraint solver AFTER applying both shape and text patches to `bp`!
     updated = _call_stage2_solver(
@@ -792,6 +795,20 @@ def apply_refinement_patch(
         masks=eff_masks,
         locked_fields=locked_fields,
     )
+    # A fill lock reads the blueprint's color, which can be a single rough
+    # estimate even when the first pass measured a gradient from the image.
+    for sid, style in (base_state.get('shape_styles') or {}).items():
+        if sid not in touched_shapes and style.get('fill_gradient') and sid in updated['shape_styles']:
+            for field in ('fill', 'fill_opacity', 'fill_gradient'):
+                if field in style:
+                    updated['shape_styles'][sid][field] = style[field]
+    # The blueprint carries OCR ink boxes; the solved nodes carry the wider
+    # editable frames, fitted type, paragraphs and runs actually sent to PPT.
+    # Locking the OCR input alone would rebuild unrelated text at a new size.
+    updated['text_nodes'] = [
+        orig_tn_by_id[tn['id']] if tn['id'] in frozen_text_ids else tn
+        for tn in updated['text_nodes']
+    ]
 
     # Refresh pixel-level `fg_ink_mask` on updated blueprint (still strictly pixel-level, never rectangular!)
     fg_ink_up = build_pixel_fg_ink_mask(
@@ -1034,4 +1051,5 @@ def apply_refinement_patch(
         noop_state['rejected_patch_items'] = rejected_patch_items
         return noop_state, False
 
+    updated['text_styles'] = _style_measure._sync_text_styles_dict(updated['text_nodes'])
     return updated, True

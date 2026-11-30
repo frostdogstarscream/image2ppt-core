@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 import zipfile
 
 import cv2
@@ -40,7 +41,11 @@ from .cv_anchors import (
     rgb_to_lab,
 )
 from .one_shot_review import apply_refinement_patch, request_one_shot_patch
+from .source_context import source_scene_context
 from .regional_gate import (
+    _office_card_overflows,
+    _office_text_regressions,
+    _ioa,
     clone_measured_state,
     evaluate_regional_gate,
     normalize_asset_bundle,
@@ -62,21 +67,30 @@ def _normalize_canvas(
     dest_dir: Path,
     canonical_16_9: tuple[int, int] | None,
 ) -> Path:
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    # A filename is not a source identity. Keep its human-readable basename,
+    # but isolate different image bytes before storing any normalized derivative.
+    content_dir = dest_dir / digest(src_path)[:24]
+    content_dir.mkdir(parents=True, exist_ok=True)
     with Image.open(src_path) as im:
         w, h = im.size
         target = canonical_16_9
-        if target and (w, h) != target and abs((w / max(1, h)) - (target[0] / target[1])) <= 0.02:
-            out_p = dest_dir / f'{src_path.stem}_{target[0]}x{target[1]}.png'
-            im.convert('RGB').resize(target, Image.Resampling.LANCZOS).save(out_p)
+        resize = target and (w, h) != target and abs((w / max(1, h)) - (target[0] / target[1])) <= 0.02
+        filename = f'{src_path.stem}_{target[0]}x{target[1]}.png' if resize else f'{src_path.stem}.png'
+        out_p = content_dir / filename
+        if out_p.is_file():
             return out_p
-        if src_path.suffix.lower() != '.png':
-            out_p = dest_dir / f'{src_path.stem}.png'
-            im.convert('RGB').save(out_p)
-            return out_p
-    out_p = dest_dir / src_path.name
-    if not out_p.exists():
-        shutil.copy2(src_path, out_p)
+        with tempfile.NamedTemporaryFile(dir=content_dir, suffix='.png', delete=False) as temp:
+            tmp = Path(temp.name)
+        try:
+            if resize:
+                im.convert('RGB').resize(target, Image.Resampling.LANCZOS).save(tmp)
+            elif src_path.suffix.lower() == '.png':
+                shutil.copyfile(src_path, tmp)
+            else:
+                im.convert('RGB').save(tmp)
+            os.replace(tmp, out_p)
+        finally:
+            tmp.unlink(missing_ok=True)
     return out_p
 
 
@@ -382,6 +396,7 @@ def _run_stage6_synthesize_ir(
     ocr_lines: list[dict],
     out_dir: Path,
     ir_filename: str = 'slideir.json',
+    layout_data: dict | None = None,
 ) -> tuple[dict, Path]:
     fn = _synthesizer_mod.synthesize_slide_ir
     m_for_ir = clone_measured_state(measured)
@@ -422,6 +437,7 @@ def _run_stage6_synthesize_ir(
             extracted_assets=asset_bundle.assets,
             asset_bundle=asset_bundle,
             ocr_lines=ocr_lines,
+            layout_data=layout_data,
             out_dir=out_dir,
         )
         return ir, ir_path
@@ -441,6 +457,7 @@ def _run_stage6_synthesize_ir(
             extracted_assets=asset_bundle.assets,
             asset_bundle=asset_bundle,
             ocr_lines=ocr_lines,
+            layout_data=layout_data,
             out_dir=out_dir,
         )
         cand_path = out_dir / ir_filename
@@ -519,6 +536,7 @@ def refresh_clean_background_incremental(
     lama_client=None,
     anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
+    rel_out_path: str = 'pass2_cand/bg-clean.png',
 ) -> tuple[dict, dict]:
     """Incrementally refresh `pass2_cand/bg-clean.png` on `delta_erase` (`old_footprints ^ new_footprints`
     or exposed source remnants) without mutating `pass1/bg-clean.png`."""
@@ -544,12 +562,12 @@ def refresh_clean_background_incremental(
     p1_file = (wdir / str(p1_rel)) if p1_rel else None
 
     if delta_px == 0 and p1_file is not None and p1_file.is_file():
-        dst = wdir / 'pass2_cand' / 'bg-clean.png'
+        dst = wdir / rel_out_path
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p1_file, dst)
         return {
             **pass1_bg_result,
-            'asset_path': 'pass2_cand/bg-clean.png',
+            'asset_path': rel_out_path,
             'sha256': digest(dst),
         }, {'refreshed': False, 'delta_pixels': 0}
 
@@ -570,7 +588,7 @@ def refresh_clean_background_incremental(
         cand_measured,
         ocr_lines,
         wdir,
-        rel_out_path='pass2_cand/bg-clean.png',
+        rel_out_path=rel_out_path,
         donor_paths=donor_paths,
         layer_dir=layer_dir,
         lama_client=lama_client,
@@ -582,7 +600,7 @@ def refresh_clean_background_incremental(
     )
 
     # Localize update strictly to dilated `delta_mask` CCs so unrelated slide regions remain bit-identical to Pass 1!
-    cand_file = wdir / 'pass2_cand' / 'bg-clean.png'
+    cand_file = wdir / rel_out_path
     if p1_file is not None and p1_file.is_file() and cand_file.is_file() and delta_px > 0:
         p1_arr = np.asarray(Image.open(p1_file).convert('RGB'))
         c_arr = np.asarray(Image.open(cand_file).convert('RGB'))
@@ -603,6 +621,36 @@ def refresh_clean_background_incremental(
             fresh_bg['sha256'] = digest(cand_file)
 
     return fresh_bg, {'refreshed': True, 'delta_pixels': delta_px}
+
+
+def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
+    """Regenerate the backing and SlideIR for the objects actually being retained."""
+    base = page['pass1_state']
+    wdir = page['work_dir']
+    ocr_lines = page['ocr_data'].get('lines', [])
+    bg, _ = refresh_clean_background_incremental(
+        page['source_rgb'], base['measured'], base['asset_bundle'], base['bg_result'],
+        state['measured'], state['asset_bundle'], ocr_lines, wdir,
+        donor_paths=page['donor_paths'], layer_dir=page['layer_dir'], lama_client=page['lama_client'],
+        anchor_pack=page['anchor_pack'], masks=page['masks'],
+        rel_out_path=f'pass2_hybrid/{iteration}/bg-clean.png',
+    )
+    ir, ir_path = _run_stage6_synthesize_ir(
+        source_path=page['source_path'], source_sha256=page['source_sha256'], image_size=page['image_size'],
+        measured=state['measured'], bg_result=bg, asset_bundle=state['asset_bundle'],
+        ocr_lines=ocr_lines, out_dir=wdir, ir_filename='slideir.json', layout_data=page.get('layout_data'),
+    )
+    page.update(measured=state['measured'], asset_bundle=state['asset_bundle'],
+                extracted_assets=state['extracted_assets'], bg_result=bg, ir=ir, ir_path=ir_path)
+
+
+def _restore_first_pass(page: dict) -> None:
+    base = page['pass1_state']
+    path = page['work_dir'] / 'slideir.json'
+    shutil.copy2(base['ir_path'], path)
+    page.update(measured=clone_measured_state(base['measured']), asset_bundle=normalize_asset_bundle(base['asset_bundle']),
+                extracted_assets=copy.deepcopy(base['extracted_assets']), bg_result=copy.deepcopy(base['bg_result']),
+                ir=copy.deepcopy(base['ir']), ir_path=path)
 
 
 def _render_deck_with_provenance(
@@ -627,6 +675,36 @@ def _render_deck_with_provenance(
         if all(r.is_file() and f.is_file() and digest(r) == digest(f) for r, f in zip(renders, fallback_previews)):
             return renders, 'preview_fallback'
     return renders, 'preview_fallback'
+
+
+def _office_text_layouts(renders, backend, pptx_path, pages):
+    """Read actual line rectangles only for the rendered deck, page and coordinate system."""
+    layouts = {}
+    if backend != 'office_com':
+        return layouts
+    file_hash = digest(Path(pptx_path))
+    for index, (render, page) in enumerate(zip(renders, pages), 1):
+        receipt = Path(render).parent / f'page-{index:02d}-text.json'
+        if not receipt.is_file():
+            continue
+        try:
+            data = json.loads(receipt.read_text(encoding='utf-8'))
+            if (data.get('pptx_sha256') != file_hash or data.get('slide') != index
+                    or data.get('source_px') != list(page['image_size'])):
+                continue
+            objects = {}
+            for oid, obj in data['objects'].items():
+                boxes = []
+                for line in obj['lines']:
+                    left, top, right, bottom = (float(line[k]) for k in ('left','top','right','bottom'))
+                    if all(math.isfinite(v) for v in (left, top, right, bottom)) and right > left and bottom > top:
+                        boxes.append([left, top, right - left, bottom - top])
+                if boxes:
+                    objects[oid] = boxes
+            layouts[index] = objects
+        except (OSError, AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return layouts
 
 
 def reconstruct_page_native(
@@ -723,6 +801,15 @@ def reconstruct_page_native(
         fonts_data,
         masks=masks,
     )
+    # Source roles are captured before anchor fitting. An oversized output picture
+    # must never define its own exemption from the editable-text audit.
+    raw_plan = (bp_receipt or {}).get('blueprint')
+    if raw_plan and bp_receipt.get('source_sha256') == snap['source_sha256']:
+        context = source_scene_context(NativeSlideBlueprint.model_validate(raw_plan), snap['source_sha256'])
+    else:
+        context = {'source_sha256': snap['source_sha256'], 'panel_ids': [], 'embedded_ui': [], 'scenery': []}
+    write(wdir / 'native-source-context.json', context)
+    measured['source_panel_ids'] = context['panel_ids']
     pass1_measured = clone_measured_state(measured)
 
     extracted_assets, asset_bundle = _run_stage4_extract_assets(
@@ -758,6 +845,7 @@ def reconstruct_page_native(
         source_sha256=snap['source_sha256'],
         image_size=(w, h),
         measured=pass1_measured,
+        layout_data=layout_data,
         bg_result=bg_result,
         asset_bundle=asset_bundle,
         ocr_lines=ocr_lines,
@@ -857,6 +945,132 @@ def unpack_slide_zip(zip_path: str | Path, dest_dir: str | Path) -> list[Path]:
     return sorted(extracted, key=_natural_key)
 
 
+def _verify_calibrated_text(page, original, candidate, changes, before_lines, after_lines):
+    """Keep only changes whose actual Office ink improves without newly wrapping or colliding."""
+    original_nodes = {n['id']: n for n in page['ir']['nodes'] if n['type'] == 'text'}
+    proposed_nodes = {**original_nodes, **changes}
+    expected_rows = {key: len(lines) for key, lines in before_lines.items()}
+    regressions = _office_text_regressions(original_nodes, proposed_nodes, before_lines, after_lines, expected_rows)
+    old_spill = _office_card_overflows(page['measured'], before_lines, page.get('anchor_pack'))
+    new_spill = _office_card_overflows(page['measured'], after_lines, page.get('anchor_pack'))
+    source = page['source_rgb']
+    before_error = np.abs(original.astype(np.int16) - source)
+    after_error = np.abs(candidate.astype(np.int16) - source)
+    rejected = set()
+    def local_error(errors, boxes):
+        x = max(0, math.floor(min(b[0] for b in boxes)) - 3)
+        y = max(0, math.floor(min(b[1] for b in boxes)) - 3)
+        right = min(source.shape[1], math.ceil(max(b[0] + b[2] for b in boxes)) + 3)
+        bottom = min(source.shape[0], math.ceil(max(b[1] + b[3] for b in boxes)) + 3)
+        return errors[y:bottom, x:right].sum()
+
+    for key, node in changes.items():
+        if node['type'] == 'table':
+            cells = [f'{key}[{ri},{ci}]' for ri, row in enumerate(node['rows'], 1)
+                     for ci, text in enumerate(row, 1) if text]
+            for cell in cells:
+                old, new = before_lines.get(cell), after_lines.get(cell)
+                if (not old or not new or len(old) != len(new)
+                        or local_error(after_error, old + new) > local_error(before_error, old + new)):
+                    rejected.add(key)
+                    break
+            if local_error(after_error, [node['bbox']]) >= local_error(before_error, [node['bbox']]):
+                rejected.add(key)
+            continue
+        if (key in regressions or not after_lines.get(key) or len(after_lines[key]) != len(before_lines[key])
+                or new_spill.get(key, 0) > old_spill.get(key, 0) + 1):
+            rejected.add(key)
+            continue
+        for peer, lines in after_lines.items():
+            if peer == key or peer not in before_lines:
+                continue
+            overlap = max((_ioa(a, b) for a in after_lines[key] for b in lines), default=0)
+            if overlap >= .20:
+                previous = max((_ioa(a, b) for a in before_lines[key] for b in before_lines[peer]), default=0)
+                if overlap > previous + .10:
+                    rejected.add(key)
+                    break
+        boxes = [node['source_text_bbox'], *before_lines[key], *after_lines[key]]
+        if local_error(after_error, boxes) >= local_error(before_error, boxes):
+            rejected.add(key)
+    if not rejected and after_error.sum() > before_error.sum():
+        return set(changes)
+    return rejected
+
+
+def _calibrate_office_text(pages, compiled, renders, backend, directory, *, fit_spacing=False):
+    from .text_calibration import propose_text_calibration
+    from .table_calibration import propose_table_calibration
+    from .text_spacing import propose_text_spacing
+    from ..scorecard import fidelity
+    from ..tolerance_config import load_tolerance_config
+
+    layouts = _office_text_layouts(renders, backend, compiled['pptx'], pages)
+    if not layouts:
+        return compiled, renders, backend, {}
+    images = [np.asarray(Image.open(path).convert('RGB')) for path in renders]
+    changes = {}
+    for idx, page in enumerate(pages, 1):
+        if layouts.get(idx):
+            if fit_spacing:
+                proposals = propose_text_spacing(page['source_rgb'], images[idx-1], page['ir'], layouts[idx])
+            else:
+                proposals = propose_text_calibration(page['source_rgb'], images[idx-1], page['ir'], layouts[idx])
+                proposals.update(propose_table_calibration(page['source_rgb'], images[idx-1], page['ir'], layouts[idx]))
+            if proposals:
+                changes[idx] = proposals
+    # Check the complete candidate, then the surviving subset. A page that still
+    # regresses on the second attempt reverts in full before the final render.
+    stage = 'spacing' if fit_spacing else 'font'
+    thresholds = load_tolerance_config()['fidelity']
+    baseline_fidelity = {idx: fidelity(pages[idx-1]['source_rgb'], images[idx-1]) for idx in changes}
+    for attempt in range(3):
+        if not changes:
+            break
+        paths = []
+        for idx, page in enumerate(pages, 1):
+            path = page['ir_path']
+            if idx in changes:
+                ir = {**page['ir'], 'nodes': [changes[idx].get(n['id'], n) for n in page['ir']['nodes']]}
+                path = page['work_dir'] / f'{stage}-fit-{attempt}.json'
+                write(path, ir)
+            paths.append(path)
+        label = f'office_{stage}_{attempt}'
+        package = compile_slide_irs(paths, directory / f'{label}_compile')
+        pictures, method = _render_deck_with_provenance(package['pptx'], paths, directory / f'{label}_render', package['previews'])
+        measured = _office_text_layouts(pictures, method, package['pptx'], pages)
+        if len(pictures) != len(renders) or not measured:
+            break
+        bad = {}
+        for idx in changes:
+            if idx not in measured:
+                bad[idx] = set(changes[idx])
+                continue
+            image = np.asarray(Image.open(pictures[idx-1]).convert('RGB'))
+            rejected = _verify_calibrated_text(pages[idx-1], images[idx-1], image,
+                                               changes[idx], layouts[idx], measured[idx])
+            if not rejected:
+                before = baseline_fidelity[idx]
+                after = fidelity(pages[idx-1]['source_rgb'], image)
+                min_ssim = before['ssim'] if fit_spacing else min(before['ssim'], thresholds['hard_min_ssim'])
+                max_delta = before['delta_e2000_p95'] if fit_spacing else max(before['delta_e2000_p95'], thresholds['hard_max_delta_e2000_p95'])
+                if after['ssim'] < min_ssim or after['delta_e2000_p95'] > max_delta:
+                    rejected = set(changes[idx])
+            if rejected:
+                bad[idx] = rejected if attempt == 0 else set(changes[idx])
+        if not bad:
+            for idx, replacements in changes.items():
+                page = pages[idx-1]
+                page['ir'] = {**page['ir'], 'nodes': [replacements.get(n['id'], n) for n in page['ir']['nodes']]}
+                page['ir_path'] = paths[idx-1]
+            return package, pictures, method, {i: sorted(items) for i, items in changes.items()}
+        for idx, rejected in bad.items():
+            changes[idx] = {key: n for key,n in changes[idx].items() if key not in rejected}
+            if not changes[idx]:
+                del changes[idx]
+    return compiled, renders, backend, {}
+
+
 def reconstruct_deck_native(
     image_paths: list[str | Path],
     output_dir: str | Path,
@@ -925,6 +1139,7 @@ def reconstruct_deck_native(
         out_root / 'draft_render',
         fallback_previews=draft_comp['previews'],
     )
+    draft_lines = _office_text_layouts(draft_renders, draft_render_backend, draft_comp['pptx'], page_results)
 
     # Stage 5 Closed-Loop: Phase 5A Regional Gate -> Phase 5B Auto-Repair + 1:1 Crop-VLM -> `pass2_cand/` Staging
     review_records: list[dict] = []
@@ -933,6 +1148,7 @@ def reconstruct_deck_native(
     if len(draft_renders) == len(page_results):
         for idx, (res, rnd_p) in enumerate(zip(page_results, draft_renders), 1):
             pass1_rnd_rgb = np.asarray(Image.open(rnd_p).convert('RGB'))
+            res['pass1_state']['office_text_lines'] = draft_lines.get(idx, {})
             gate = evaluate_regional_gate(
                 res['source_rgb'],
                 pass1_rnd_rgb,
@@ -943,6 +1159,7 @@ def reconstruct_deck_native(
                 pptx_path=draft_comp['pptx'],
                 slide=idx,
                 work_dir=res['work_dir'],
+                office_text_lines=draft_lines.get(idx),
             )
             page_rev: dict = {
                 'page': idx,
@@ -957,11 +1174,12 @@ def reconstruct_deck_native(
                 continue
 
             # Phase 5B Step 1: Deterministic auto-repairs (0 VLM calls)
-            det_patch, det_meta = run_deterministic_auto_repairs(
+            det_patch, det_meta = _call_accepting_kwargs(run_deterministic_auto_repairs,
                 res['source_rgb'],
                 res['pass1_state'],
                 gate['failing_regions'],
                 res['anchor_pack'],
+                office_render=pass1_rnd_rgb if draft_render_backend == 'office_com' else None,
             )
             page_rev['auto_repairs'] = det_meta.get('repairs', [])
             rem_regions = det_meta.get('remaining_regions', [])
@@ -1040,6 +1258,7 @@ def reconstruct_deck_native(
                 source_sha256=res['source_sha256'],
                 image_size=res['image_size'],
                 measured=cand_measured,
+                layout_data=res.get('layout_data'),
                 bg_result=cand_bg,
                 asset_bundle=cand_bundle,
                 ocr_lines=ocr_lines_p,
@@ -1084,11 +1303,13 @@ def reconstruct_deck_native(
             out_root / 'pass2_cand_render',
             fallback_previews=cand_comp['previews'],
         )
+        cand_lines = _office_text_layouts(cand_renders, cand_render_backend, cand_comp['pptx'], page_results)
 
         for idx, cand_info in candidates_by_page.items():
             res = page_results[idx - 1]
             wdir = res['work_dir']
             p2_rnd_rgb = np.asarray(Image.open(cand_renders[idx - 1]).convert('RGB'))
+            cand_info['pass2_state']['office_text_lines'] = cand_lines.get(idx, {})
 
             ver = verify_and_merge_patch_groups(
                 res['source_rgb'],
@@ -1104,6 +1325,7 @@ def reconstruct_deck_native(
                 {
                     'group_id': g['group_id'],
                     'object_ids': g['object_ids'],
+                    'window': list(g['window']),
                     'mae_before': g['mae_before'],
                     'mae_after': g['mae_after'],
                     'accepted': g['accepted'],
@@ -1111,6 +1333,7 @@ def reconstruct_deck_native(
                 }
                 for g in ver['patch_groups']
             ]
+            cand_info['kept_groups'] = ver['accepted_groups']
             cand_info['review_entry']['accepted_group_count'] = len(ver['accepted_groups'])
             cand_info['review_entry']['rejected_group_count'] = len(ver['rejected_groups'])
 
@@ -1131,25 +1354,8 @@ def reconstruct_deck_native(
                 if any(i in candidates_by_page and i != idx for i in range(1, len(page_results) + 1)):
                     hybrid_recompile_needed = True
             else:
-                # Partial acceptance: accepted groups merged with Pass-1 rolled-back groups!
-                m_state = ver['merged_state']
-                merged_ir, merged_ir_path = _run_stage6_synthesize_ir(
-                    source_path=res['source_path'],
-                    source_sha256=res['source_sha256'],
-                    image_size=res['image_size'],
-                    measured=m_state['measured'],
-                    bg_result=m_state['bg_result'],
-                    asset_bundle=m_state['asset_bundle'],
-                    ocr_lines=res['ocr_data'].get('lines', []),
-                    out_dir=wdir,
-                    ir_filename='slideir.json',
-                )
-                res['measured'] = m_state['measured']
-                res['asset_bundle'] = m_state['asset_bundle']
-                res['extracted_assets'] = m_state['extracted_assets']
-                res['bg_result'] = m_state['bg_result']
-                res['ir'] = merged_ir
-                res['ir_path'] = merged_ir_path
+                _stage_verified_subset(res, ver['merged_state'], 0)
+                cand_info['hybrid'] = True
                 revised_any = True
                 hybrid_recompile_needed = True
 
@@ -1162,14 +1368,55 @@ def reconstruct_deck_native(
             final_renders = cand_renders
             final_render_backend = cand_render_backend
         else:
-            final_ir_paths = [r['ir_path'] for r in page_results]
-            final_comp = compile_slide_irs(final_ir_paths, out_root / 'final_compile')
-            final_renders, final_render_backend = _render_deck_with_provenance(
-                final_comp['pptx'],
-                final_ir_paths,
-                out_root / 'final_render',
-                fallback_previews=final_comp['previews'],
-            )
+            iteration = 0
+            while True:
+                final_ir_paths = [r['ir_path'] for r in page_results]
+                label = 'final' if iteration == 0 else f'final_verified_{iteration}'
+                final_comp = compile_slide_irs(final_ir_paths, out_root / f'{label}_compile')
+                final_renders, final_render_backend = _render_deck_with_provenance(
+                    final_comp['pptx'], final_ir_paths, out_root / f'{label}_render',
+                    fallback_previews=final_comp['previews'],
+                )
+                if len(final_renders) != len(page_results):
+                    raise RuntimeError('Missing page render for merged native repair')
+                final_lines = _office_text_layouts(final_renders, final_render_backend, final_comp['pptx'], page_results)
+                reduced = False
+                for idx, info in candidates_by_page.items():
+                    if not info.get('hybrid') or not info['kept_groups']:
+                        continue
+                    page = page_results[idx - 1]
+                    page['office_text_lines'] = final_lines.get(idx, {})
+                    with Image.open(final_renders[idx - 1]) as rendered:
+                        pixels = np.asarray(rendered.convert('RGB'))
+                    verification = verify_and_merge_patch_groups(
+                        page['source_rgb'], info['pass1_render_rgb'], pixels,
+                        page['pass1_state'], page, info['kept_groups'],
+                        pass2_pptx_path=final_comp['pptx'], slide=idx,
+                    )
+                    if not verification['any_rejected']:
+                        continue
+                    reduced = True
+                    info['kept_groups'] = verification['accepted_groups']
+                    review = info['review_entry']
+                    pruned = {g['group_id']:g['reject_reasons'] for g in verification['rejected_groups']}
+                    review.setdefault('merged_render_rejections', {}).update(pruned)
+                    for group in review['patch_groups']:
+                        if group['group_id'] in pruned:
+                            group.update(accepted=False, reject_reasons=pruned[group['group_id']])
+                    review['accepted_group_count'] = len(info['kept_groups'])
+                    review['rejected_group_count'] = len(review['patch_groups']) - len(info['kept_groups'])
+                    if info['kept_groups']:
+                        _stage_verified_subset(page, verification['merged_state'], iteration + 1)
+                    else:
+                        _restore_first_pass(page)
+                if not reduced:
+                    break
+                revised_any = any(info['kept_groups'] for info in candidates_by_page.values())
+                if not revised_any:
+                    final_comp, final_renders, final_render_backend = draft_comp, draft_renders, draft_render_backend
+                    break
+                # Every iteration removes at least one group, so retries terminate.
+                iteration += 1
 
         # Final Full-Slide Non-Degradation Guarantee: strictly forbid global MAE regression on REVISE pages!
         if revised_any and len(final_renders) == len(page_results):
@@ -1200,14 +1447,7 @@ def reconstruct_deck_native(
                     and p1_picto == 0
                     and cand_info['review_entry'].get('accepted_group_count', 0) > 0
                 ):
-                    p1s = res['pass1_state']
-                    shutil.copy2(wdir / 'pass1' / 'slideir.json', wdir / 'slideir.json')
-                    res['measured'] = clone_measured_state(p1s['measured'])
-                    res['asset_bundle'] = normalize_asset_bundle(p1s['asset_bundle'])
-                    res['extracted_assets'] = copy.deepcopy(p1s['extracted_assets'])
-                    res['bg_result'] = copy.deepcopy(p1s['bg_result'])
-                    res['ir'] = copy.deepcopy(p1s['ir'])
-                    res['ir_path'] = wdir / 'slideir.json'
+                    _restore_first_pass(res)
                     cand_info['review_entry']['reverted_to_pass1_non_degradation'] = True
                     cand_info['review_entry']['final_full_mae'] = round(p1_p_mae, 3)
                     reverted_pages.append(idx)
@@ -1236,12 +1476,32 @@ def reconstruct_deck_native(
         final_renders = draft_renders
         final_render_backend = draft_render_backend
 
+    calibrated = {}
+    spacing_changes = {}
+    calibration_error = None
+    if final_render_backend == 'office_com':
+        try:
+            final_comp, final_renders, final_render_backend, calibrated = _calibrate_office_text(
+                page_results, final_comp, final_renders, final_render_backend, out_root)
+            final_comp, final_renders, final_render_backend, spacing_changes = _calibrate_office_text(
+                page_results, final_comp, final_renders, final_render_backend, out_root, fit_spacing=True)
+        except (OSError, RuntimeError, ValueError) as error:
+            # Keep the already verified composition if the optional candidate
+            # cannot be compiled or opened by the local Office installation.
+            calibration_error = str(error)
+    for idx in calibrated.keys() | spacing_changes.keys():
+        page = page_results[idx-1]
+        page['ir_path'] = page['work_dir'] / 'slideir.json'
+        write(page['ir_path'], page['ir'])
     final_pptx = out_root / 'result.pptx'
     shutil.copy2(final_comp['pptx'], final_pptx)
     summary = {
         'pptx': str(final_pptx),
         'pptx_sha256': digest(final_pptx),
-        'revised': revised_any,
+        'revised': revised_any or bool(calibrated) or bool(spacing_changes),
+        'office_calibrated_text': calibrated,
+        'office_calibrated_spacing': spacing_changes,
+        **({'office_calibration_error': calibration_error} if calibration_error else {}),
         'render_backend': final_render_backend,
         'draft_render_backend': draft_render_backend,
         'final_render_backend': final_render_backend,

@@ -50,12 +50,14 @@ export async function buildSlide(presentation, {ir, info}, pageLabel) {
       // The cell style key is `typeface`; passing latin/ea here is silently
       // ignored, and `fontSize` is in pixels.
       table.cells.block({row:0,column:0,rowCount:node.rows.length,columnCount:node.rows[0].length})
-        .assign({textStyle:{typeface:node.font.ea,fontSize:node.font.size_pt*96/72},
-          ...(node.borders?{borders:{all:{style:'solid',color:'#'+node.borders.color,width:node.borders.width_pt*96/72}}}:{})});
+        .assign({textStyle:{typeface:node.font.ea,fontSize:node.font.size_pt*96/72}});
+      if (node.borders) {
+        table.borders.assign({style:'solid',fill:'#'+node.borders.color,width:node.borders.width_pt*96/72});
+      }
       if(node.row_heights) node.row_heights.forEach((height,index)=>{table.rows[index].height=height;});
       for(const m of node.merges||[]) table.merge({startRow:m.row,endRow:m.row+m.row_span-1,startColumn:m.column,endColumn:m.column+m.column_span-1});
       for(const s of node.cell_styles||[]) table.cells.block({row:s.row,column:s.column,rowCount:1,columnCount:1})
-        .assign({...(s.fill!==undefined?{fill:'#'+s.fill}:{}),textStyle:{typeface:node.font.ea,fontSize:node.font.size_pt*96/72,
+        .assign({...(s.fill!==undefined?{fill:'#'+s.fill}:{}),textStyle:{typeface:node.font.ea,fontSize:(s.font_size_pt??node.font.size_pt)*96/72,
           ...(s.color!==undefined?{color:'#'+s.color}:{}),...(s.bold!==undefined?{bold:s.bold}:{})}});
       continue;
     }
@@ -68,7 +70,7 @@ export async function buildSlide(presentation, {ir, info}, pageLabel) {
         series:node.series.map(s=>({name:s.name,values:s.values,...(s.color?{fill:'#'+s.color}:{})})),
         xAxis:{textStyle:typeface},
         yAxis:{textStyle:typeface,...(node.value_format?{numberFormatCode:node.value_format}:{})},
-        ...(node.show_data_labels!==undefined?{showDataLabels:node.show_data_labels}:{}),
+        ...(node.show_data_labels!==undefined?{dataLabels:{showValue:node.show_data_labels,textStyle:typeface}}:{}),
         ...((node.bar_direction||node.bar_grouping)?{barOptions:{
           ...(node.bar_direction?{direction:node.bar_direction}:{}),
           ...(node.bar_grouping?{grouping:node.bar_grouping}:{}),

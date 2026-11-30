@@ -6,13 +6,16 @@ audits its native objects using the standard library.
 import argparse
 import json
 import math
+import posixpath
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile, ZIP_DEFLATED
 
 NS = {"p": "http://schemas.openxmlformats.org/presentationml/2006/main",
-      "a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+      "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+      "c": "http://schemas.openxmlformats.org/drawingml/2006/chart",
+      "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
 for prefix, uri in NS.items():
     ET.register_namespace(prefix, uri)
 
@@ -74,6 +77,140 @@ def _replace_paragraphs(item, node, ir):
             text = ET.SubElement(element, q("a:t"), {"{http://www.w3.org/XML/1998/namespace}space": "preserve"})
             text.text = run["text"]
         paragraph.append(_text_properties("a:endParaRPr", spec))
+
+
+def _style_table_cells(item, node):
+    styles = {(s["row"], s["column"]): s for s in node.get("cell_styles", [])}
+    for r, row in enumerate(item.findall(".//a:tbl/a:tr", NS)):
+        for c, cell in enumerate(row.findall("a:tc", NS)):
+            style = styles.get((r,c), {})
+            props = cell.find("a:tcPr", NS)
+            if props is None:
+                props = ET.SubElement(cell, q("a:tcPr"))
+            if node.get("transparent_cells"):
+                # Preserve the original native row backgrounds, dividers and icon cut-outs under this table.
+                for elem in list(props):
+                    if elem.tag in {q("a:"+n) for n in ("lnL","lnR","lnT","lnB","solidFill","noFill","gradFill","blipFill","pattFill","grpFill")}:
+                        props.remove(elem)
+                for i, side in enumerate(("lnL", "lnR", "lnT", "lnB")):
+                    line = ET.Element(q("a:"+side))
+                    ET.SubElement(line,q("a:noFill"))
+                    props.insert(i,line)
+                ET.SubElement(props,q("a:noFill"))
+            if style.get("insets") is not None:
+                for key, px in zip(("marL","marR","marT","marB"),style["insets"]):
+                    props.set(key,str(round(9525*px)))
+                props.set("anchor","t")
+            for paragraph in cell.findall("a:txBody/a:p",NS):
+                if "character_spacing_pt" in style:
+                    spacing = str(round(style["character_spacing_pt"] * 100))
+                    for tag in ("a:rPr", "a:defRPr", "a:endParaRPr"):
+                        for run_properties in paragraph.iter(q(tag)):
+                            run_properties.set("spc", spacing)
+                if not ("align" in style or "line_spacing_pt" in style):
+                    continue
+                ppr = paragraph.find("a:pPr",NS)
+                if ppr is None:
+                    ppr = ET.Element(q("a:pPr"))
+                    paragraph.insert(0,ppr)
+                if "align" in style:
+                    ppr.set("algn",{"left":"l","right":"r","center":"ctr"}[style["align"]])
+                if "line_spacing_pt" in style:
+                    old = ppr.find("a:lnSpc",NS)
+                    if old is not None:
+                        ppr.remove(old)
+                    space=ET.Element(q("a:lnSpc"))
+                    ET.SubElement(space,q("a:spcPts"),val=str(round(style["line_spacing_pt"]*100)))
+                    ppr.insert(0,space)
+
+
+def _style_horizontal_chart(xml, node):
+    layout = node["bar_layout"]
+    area = xml.find(".//c:plotArea", NS)
+    bar = area.find("c:barChart",NS)
+    ser = bar.find("c:ser",NS)
+    # A manually sized native plot retains source spacing as the workbook updates.
+    old = area.find("c:layout",NS)
+    if old is not None:
+        area.remove(old)
+    new = ET.Element(q("c:layout"))
+    area.insert(0,new)
+    manual = ET.SubElement(new,q("c:manualLayout"))
+    ET.SubElement(manual,q("c:layoutTarget"),val="inner")
+    for tag in ("xMode","yMode","wMode","hMode"):
+        ET.SubElement(manual,q("c:"+tag),val="edge" if tag in ("xMode","yMode") else "factor")
+    for key,value in zip(("x","y","w","h"),layout["plot"]):
+        ET.SubElement(manual,q("c:"+key),val=str(value))
+    position = list(ser).index(ser.find("c:cat",NS))
+    for i,color in enumerate(layout["point_colors"]):
+        point=ET.Element(q("c:dPt"))
+        ET.SubElement(point,q("c:idx"),val=str(i))
+        shape=ET.SubElement(point,q("c:spPr"))
+        gradient=layout["point_gradients"][i] if layout.get("point_gradients") else None
+        if gradient is None:
+            ET.SubElement(ET.SubElement(shape,q("a:solidFill")),q("a:srgbClr"),val=color)
+        else:
+            fill=ET.SubElement(shape,q("a:gradFill"),rotWithShape="1")
+            stops=ET.SubElement(fill,q("a:gsLst"))
+            for j,hex_color in enumerate(gradient["colors"]):
+                ET.SubElement(ET.SubElement(stops,q("a:gs"),pos=str(100000*j)),q("a:srgbClr"),val=hex_color)
+            ET.SubElement(fill,q("a:lin"),ang=str(60000*gradient["angle_deg"]),scaled="0")
+        ser.insert(position+i,point)
+    labels=bar.find("c:dLbls",NS)
+    if labels is not None:
+        if node.get("value_format"):
+            labels.insert(0,ET.Element(q("c:numFmt"),formatCode=node["value_format"],sourceLinked="0"))
+        where=next((i for i,child in enumerate(labels) if child.tag==q("c:showLegendKey")),len(labels))
+        labels.insert(where,ET.Element(q("c:dLblPos"),val="outEnd"))
+    gap=bar.find("c:gapWidth",NS)
+    if gap is None:
+        gap=ET.Element(q("c:gapWidth"))
+        bar.insert(list(bar).index(bar.find("c:axId",NS)),gap)
+    gap.set("val",str(layout["gap_width"]))
+    cat=area.find("c:catAx",NS)
+    val=area.find("c:valAx",NS)
+    cat.find("c:scaling/c:orientation",NS).set("val","maxMin")
+    val.find("c:delete",NS).set("val","1")
+    scaling=val.find("c:scaling",NS)
+    ET.SubElement(scaling,q("c:max"),val=str(layout["maximum"]))
+    ET.SubElement(scaling,q("c:min"),val="0")
+    for axis in (cat,val):
+        style=axis.find("c:spPr",NS)
+        if style is not None:
+            for child in list(style):
+                style.remove(child)
+            ET.SubElement(ET.SubElement(style,q("a:ln")),q("a:noFill"))
+        for grid in ("majorGridlines","minorGridlines"):
+            el=axis.find("c:"+grid,NS)
+            if el is not None:
+                axis.remove(el)
+    for element,size,color in [(cat,node["font"]["size_pt"],layout["category_color"]),
+                               (labels,layout["label_size_pt"],layout["label_color"])]:
+        if element is None:
+            continue
+        for props in element.findall("c:txPr/a:p/a:pPr/a:defRPr",NS):
+            props.set("sz",str(round(size*100)))
+            if element is labels and "label_bold" in layout:
+                props.set("b","1" if layout["label_bold"] else "0")
+            for child in list(props):
+                if child.tag in (q("a:solidFill"),q("a:noFill")):
+                    props.remove(child)
+            fill=ET.Element(q("a:solidFill"))
+            ET.SubElement(fill,q("a:srgbClr"),val=color)
+            props.insert(0,fill)
+    # The chart frame can extend past its plot to accommodate long labels. Its padding must show the underlying slide.
+    for host in (area,xml):
+        shape=host.find("c:spPr",NS)
+        if shape is None:
+            shape=ET.Element(q("c:spPr"))
+            index=next((i for i,el in enumerate(host) if el.tag in (q("c:txPr"),q("c:externalData"),q("c:extLst"))),len(host))
+            host.insert(index,shape)
+        for child in list(shape):
+            if child.tag in (q("a:ln"),q("a:noFill"),q("a:solidFill"),q("a:gradFill")):
+                shape.remove(child)
+        shape.insert(0,ET.Element(q("a:noFill")))
+        ET.SubElement(ET.SubElement(shape,q("a:ln")),q("a:noFill"))
+    return xml
 
 
 def adapt_slide(xml, ir):
@@ -235,6 +372,7 @@ def adapt_slide(xml, ir):
                         ET.SubElement(av, q("a:gd"), {"name": "adj", "fmla": f"val {adj}"})
             continue
         if node["type"] == "table":
+            _style_table_cells(item,node)
             for rpr in item.findall(".//a:rPr", NS) + item.findall(".//a:defRPr", NS) + item.findall(".//a:endParaRPr", NS):
                 for key, field in [("a:latin", "latin"), ("a:ea", "ea")]:
                     font = rpr.find(key, NS)
@@ -258,6 +396,11 @@ def adapt_slide(xml, ir):
             if node.get("paragraphs"):
                 _replace_paragraphs(item, node, ir)
                 continue
+            if "character_spacing_pt" in node:
+                spacing = str(round(node["character_spacing_pt"] * 100))
+                for tag in ("a:rPr", "a:defRPr", "a:endParaRPr"):
+                    for run_properties in item.iter(q(tag)):
+                        run_properties.set("spc", spacing)
             if "line_spacing_pt" in node:
                 for paragraph in item.findall("p:txBody/a:p", NS):
                     props = paragraph.find("a:pPr", NS)
@@ -349,7 +492,17 @@ def adapt(source, target, irfiles):
         for index in range(1, len(irs) + 1):
             part = by_index[index]
             xml = ET.fromstring(package.read(part))
-            rewritten[part] = ET.tostring(adapt_slide(xml, irs[index - 1]), encoding="utf-8", xml_declaration=True)
+            ir = irs[index-1]
+            for node in (n for n in ir["nodes"] if n.get("bar_layout")):
+                frame=next(f for f in xml.findall(".//p:graphicFrame",NS) if f.find(".//p:cNvPr",NS).get("name")==node["id"])
+                rid=frame.find(".//c:chart",NS).get(q("r:id"))
+                folder=posixpath.dirname(part)
+                rels=ET.fromstring(package.read(posixpath.join(folder,"_rels",posixpath.basename(part)+".rels")))
+                target_ref=next(r.attrib["Target"] for r in rels if r.get("Id")==rid)
+                ch_part=posixpath.normpath(posixpath.join(folder,target_ref)).lstrip("/")
+                styled=_style_horizontal_chart(ET.fromstring(package.read(ch_part)),node)
+                rewritten[ch_part]=ET.tostring(styled,encoding="utf-8",xml_declaration=True)
+            rewritten[part] = ET.tostring(adapt_slide(xml, ir), encoding="utf-8", xml_declaration=True)
         with ZipFile(target, "x", compression=ZIP_DEFLATED) as output:
             for entry in package.infolist():
                 output.writestr(entry, rewritten.get(entry.filename) or package.read(entry.filename))

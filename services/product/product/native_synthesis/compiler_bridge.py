@@ -79,8 +79,11 @@ def render_pptx_slides_once(
         rendered = [out_root / f'page-{i:02d}-before.png' for i in range(1, len(ir_paths) + 1)]
         if all(p.is_file() for p in rendered):
             return rendered
-    except Exception:
-        pass
+    except Exception as error:
+        out_root.mkdir(parents=True, exist_ok=True)
+        (out_root / 'office-error.json').write_text(json.dumps({
+            'backend': 'preview_fallback', 'error_type': type(error).__name__, 'error': str(error),
+        }, ensure_ascii=False, indent=2), encoding='utf-8')
     out_root.mkdir(parents=True, exist_ok=True)
     out: list[Path] = []
     for i, fp in enumerate(fallback_previews, 1):

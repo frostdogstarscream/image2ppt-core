@@ -38,6 +38,7 @@ SCHEMA = 'PageScorecard/2'
 NS = {
     'p': 'http://schemas.openxmlformats.org/presentationml/2006/main',
     'a': 'http://schemas.openxmlformats.org/drawingml/2006/main',
+    'c': 'http://schemas.openxmlformats.org/drawingml/2006/chart',
     'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
     'rel': 'http://schemas.openxmlformats.org/package/2006/relationships',
 }
@@ -47,6 +48,7 @@ NATIVE_EDITABLE = EDITABLE
 MOVABLE_RASTER = ('asset', 'opaque_picture')
 PLATE_AREA_FRACTION = 0.90
 TRANSPARENT_FRACTION = 0.02
+NUMERIC_FIELD = re.compile(r'[+-]?\d+(?:[.,]\d+)*[%％]?')
 
 
 def _q(tag: str) -> str:
@@ -139,31 +141,90 @@ def _table_fields(element, record):
     return cells
 
 
+def _bar_chart_labels(archive, relationships, element, record):
+    """Visible row labels in the single-series horizontal chart emitted by the compiler."""
+    link = element.find('.//c:chart', NS)
+    part = relationships.get(link.get(_q('r:id'))) if link is not None else None
+    if not part or part not in archive.namelist():
+        return []
+    plot = ET.fromstring(archive.read(part)).find('.//c:plotArea', NS)
+    if plot is None:
+        return []
+    bars = plot.find('c:barChart', NS)
+    axis = plot.find('c:catAx', NS)
+    if bars is None or axis is None or bars.find("c:barDir[@val='bar']", NS) is None:
+        return []
+    series = bars.findall('c:ser', NS)
+    if len(series) != 1:
+        return []
+    ser = series[0]
+    cat_cache = ser.find('c:cat/c:strRef/c:strCache', NS)
+    if cat_cache is None:
+        return []
+    categories = {int(pt.get('idx')): pt.findtext('c:v', '', NS) for pt in cat_cache.findall('c:pt', NS)}
+    if set(categories) != set(range(len(categories))) or not categories:
+        return []
+    labels = bars.find('c:dLbls', NS)
+    reverse = axis.find("c:scaling/c:orientation[@val='maxMin']", NS) is not None
+    visible_axis = axis.find("c:delete[@val='1']", NS) is None and axis.find("c:tickLblPos[@val='none']", NS) is None
+    values = {}
+    if labels is not None and labels.find("c:showVal[@val='1']", NS) is not None and labels.find('c:dLbl', NS) is None:
+        fmt = labels.find('c:numFmt', NS)
+        if fmt is not None and re.fullmatch(r'0(?:\.0+)?%', fmt.get('formatCode', '')):
+            decimals = len(fmt.get('formatCode').partition('.')[2].rstrip('%'))
+            for point in ser.findall('c:val/c:numRef/c:numCache/c:pt', NS):
+                raw = point.findtext('c:v', '', NS)
+                try:
+                    number = float(raw)
+                except ValueError:
+                    continue  # Excel may cache an empty cell or #N/A.
+                if np.isfinite(number):
+                    values[int(point.get('idx'))] = format(number, f'.{decimals}%')
+    x, y, width, height = record['bbox']
+    manual = plot.find('c:layout/c:manualLayout', NS)
+    if manual is not None:
+        top, fraction = manual.find('c:y', NS), manual.find('c:h', NS)
+        if top is not None and fraction is not None and manual.find("c:hMode[@val='factor']", NS) is not None:
+            y += height * float(top.get('val'))
+            height *= float(fraction.get('val'))
+    step = height / len(categories)
+    result = []
+    for idx, category in categories.items():
+        row = idx if reverse else len(categories) - 1 - idx
+        for role, text in (('category', category if visible_axis else ''), ('value', values.get(idx))):
+            if text:
+                result.append({'name': f"{record['name']}[{idx+1},{role}]", 'text': text,
+                               'bbox': [x, y + row*step, width, step], 'exact_only': True})
+    return result
+
+
 def _native_fields(objects):
     return [o for o in objects if o['class']=='text'] + [
-        cell for o in objects if o['class']=='table' for cell in o.get('cells',())]
+        cell for o in objects if o['class']=='table' for cell in o.get('cells',())] + [
+        label for o in objects if o['class']=='chart' for label in o.get('chart_labels', ())]
 
 
-def _walk(tree, transform):
-    """Yield (element, kind, emu_bbox) in document (z) order, flattening groups."""
+def _walk(tree, transform, axis_aligned=True):
+    """Yield objects in drawing order with their frame and axis-alignment certainty."""
     sx, sy, ox, oy = transform
     for child in tree:
         tag = child.tag.split('}')[-1]
         if tag == 'grpSp':
             gx = child.find('p:grpSpPr/a:xfrm', NS)
             if gx is None:
-                yield from _walk(child, transform)
+                yield from _walk(child, transform, axis_aligned)
                 continue
             off, ext = gx.find('a:off', NS), gx.find('a:ext', NS)
             choff, chext = gx.find('a:chOff', NS), gx.find('a:chExt', NS)
             if None in (off, ext, choff, chext):
-                yield from _walk(child, transform)
+                yield from _walk(child, transform, False)
                 continue
             kx = float(ext.get('cx')) / max(1.0, float(chext.get('cx')))
             ky = float(ext.get('cy')) / max(1.0, float(chext.get('cy')))
             nx = float(off.get('x')) - float(choff.get('x')) * kx
             ny = float(off.get('y')) - float(choff.get('y')) * ky
-            yield from _walk(child, (sx * kx, sy * ky, ox + sx * nx, oy + sy * ny))
+            simple = not any(gx.get(attr, '0') not in ('0', 'false') for attr in ('rot', 'flipH', 'flipV'))
+            yield from _walk(child, (sx * kx, sy * ky, ox + sx * nx, oy + sy * ny), axis_aligned and simple)
             continue
         if tag not in ('sp', 'pic', 'graphicFrame', 'cxnSp'):
             continue
@@ -172,18 +233,22 @@ def _walk(tree, transform):
             continue
         x, y, w, h = box
         emu = (ox + sx * x, oy + sy * y, sx * w, sy * h)
+        xfrm = child.find('p:spPr/a:xfrm', NS)
+        aligned = axis_aligned and (xfrm is None or all(
+            xfrm.get(attr, '0') in ('0', 'false') for attr in ('rot', 'flipH', 'flipV')
+        ))
         if tag == 'pic':
-            yield child, 'picture', emu
+            yield child, 'picture', emu, aligned
         elif tag == 'graphicFrame':
             uri = ''
             data = child.find('a:graphic/a:graphicData', NS)
             if data is not None:
                 uri = data.get('uri', '')
-            yield child, 'table' if uri.endswith('/table') else 'chart', emu
+            yield child, 'table' if uri.endswith('/table') else 'chart', emu, aligned
         elif tag == 'cxnSp':
-            yield child, 'shape', emu
+            yield child, 'shape', emu, aligned
         else:
-            yield child, 'text' if _text_of(child) else 'shape', emu
+            yield child, 'text' if _text_of(child) else 'shape', emu, aligned
 
 
 def _picture_pixels(archive, rels, element, size_px):
@@ -261,6 +326,7 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1) -> d
         tree = root.find('p:cSld/p:spTree', NS)
         owner = np.zeros((height, width), np.uint8)  # index into CLASSES; 0 background
         owner_z = np.full((height, width), -1, np.int32)
+        opaque_z = np.full((height, width), -1, np.int32)
         objects = []
         plate_rgb = None
         nogrp_lock_count = sum(
@@ -274,7 +340,7 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1) -> d
         opaque_shape_boxes_z = []
         pic_alpha_records_z = []
         pic_boxes_z = []
-        for z, (element, kind, emu) in enumerate(_walk(tree, (1.0, 1.0, 0.0, 0.0))):
+        for z, (element, kind, emu, aligned) in enumerate(_walk(tree, (1.0, 1.0, 0.0, 0.0))):
             x0 = int(round(emu[0] * kx)); y0 = int(round(emu[1] * ky))
             x1 = int(round((emu[0] + emu[2]) * kx)); y1 = int(round((emu[1] + emu[3]) * ky))
             cnv = element.find('.//p:cNvPr', NS)
@@ -325,12 +391,14 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1) -> d
             elif kind == 'text':
                 record['text'] = _text_of(element)
                 text_boxes_z.append((z, [x0, y0, x1 - x0, y1 - y0]))
-                text_records_z.append((name, z, [x0, y0, x1 - x0, y1 - y0]))
+                text_records_z.append((name, z, [x0, y0, x1 - x0, y1 - y0], aligned))
             elif kind == 'shape':
                 if _shape_is_opaque_occluder(element):
                     opaque_shape_boxes_z.append((name, z, [x0, y0, x1 - x0, y1 - y0]))
             elif kind == 'table':
                 record['cells'] = _table_fields(element,record)
+            elif kind == 'chart':
+                record['chart_labels'] = _bar_chart_labels(archive, rels, element, record)
             record['class'] = cls
             objects.append(record)
             cx0, cy0 = max(0, x0), max(0, y0)
@@ -342,6 +410,20 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1) -> d
                 region = alpha[cy0 - y0:cy1 - y0, cx0 - x0:cx1 - x0]
             owner[cy0:cy1, cx0:cx1][region] = CLASSES.index(cls)
             owner_z[cy0:cy1, cx0:cx1][region] = z
+            # Only ordinary unrotated rectangles can prove complete occlusion from their bounds.
+            geom = element.find('p:spPr/a:prstGeom', NS)
+            if not aligned or (geom is not None and geom.get('prst') != 'rect') or element.find('p:spPr/a:custGeom', NS) is not None:
+                continue
+            opaque = opaque_z[cy0:cy1, cx0:cx1]
+            if kind == 'picture' and pixels is not None:
+                blip = element.find('p:blipFill/a:blip', NS)
+                if blip is not None and not len(blip):
+                    mask = pixels[cy0-y0:cy1-y0, cx0-x0:cx1-x0, 3] == 255
+                    opaque[mask] = z
+            elif kind in ('shape', 'text') and geom is not None:
+                fill = element.find('p:spPr/a:solidFill', NS)
+                if fill is not None and len(fill) == 1 and not len(fill[0]):
+                    opaque[:] = z
 
     ghost_names = [nm for nm, _, _, _, _, _, a_arr in asset_alpha_boxes if float((a_arr < 8).mean()) >= 0.94]
     washed_names = [
@@ -416,7 +498,11 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1) -> d
                     break
 
     occluded_text_names = []
-    for tname, tz, tb in text_records_z:
+    fully_covered_text_names = []
+    for tname, tz, tb, aligned in text_records_z:
+        x, y, w, h = tb
+        if aligned and 0 <= x < x+w <= width and 0 <= y < y+h <= height and np.all(opaque_z[y:y+h, x:x+w] > tz):
+            fully_covered_text_names.append(tname)
         t_area = max(1.0, float(tb[2]) * float(tb[3]))
         occluded = False
         for sname, sz, sb in opaque_shape_boxes_z:
@@ -453,6 +539,8 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1) -> d
         'occluded_text_count': len(occluded_text_names),
         'occluded_text_names': occluded_text_names,
     }
+    if fully_covered_text_names:
+        exploded_view['fully_covered_text_names'] = fully_covered_text_names
     return {'slide_count': len(parts), 'objects': objects, 'owner': owner, 'owner_z': owner_z, 'exploded_view': exploded_view}
 
 
@@ -588,44 +676,67 @@ def text_metrics(objects: list[dict], ocr_lines: list[dict], min_score: float = 
             non_logo_total += 1
             non_logo_chars += len(ref)
         ref_core = ref.strip('•·●▪◆▶➤|丨｜')
+        numeric_field = NUMERIC_FIELD.fullmatch(ref_core) is not None
         is_short_core = (
             (not excluded_from_non_logo)
             and not (in_icon_glyph and len(ref_core) <= 3)
-            and (2 <= len(ref_core) <= 6)
+            and (2 <= len(ref_core) <= 6 or (numeric_field and len(ref_core) == 1))
             and any(c.isalnum() for c in ref_core)
         )
         if is_short_core:
             short_total += 1
         best, best_ratio, best_iou = None, 0.0, 0.0
-        exact_short_hit = False
+        # OCR can join neighboring labels and their vertical divider into one
+        # line. Credit only a complete, spatially ordered set of exact labels.
+        segments = [s for s in re.split(r'[|丨｜]', ref) if s]
+        if len(segments) > 1:
+            neighbors = sorted(
+                (n for n in natives if _norm(n['text']) in segments
+                 and _overlap(lb, n['bbox']) >= 0.45 * max(1, n['bbox'][2] * n['bbox'][3])
+                 and lb[1] <= n['bbox'][1] + n['bbox'][3] / 2 <= lb[1] + lb[3]),
+                key=lambda n: n['bbox'][0],
+            )
+            if [_norm(n['text']) for n in neighbors] == segments:
+                best = {'name': ' + '.join(n['name'] for n in neighbors), 'text': ref}
+                best_ratio = 1.0
+                best_iou = min(1.0, sum(_overlap(lb, n['bbox']) for n in neighbors) / max(1.0, lb[2]*lb[3]))
+        exact_short_hit = is_short_core and best is not None
+        best_short_exact = exact_short_hit
         for nat in natives:
             ov = _overlap(lb, nat['bbox'])
             if ov <= 0.25 * lb[2] * lb[3]:
                 continue
             cand = _norm(nat['text'])
-            if is_short_core and ref_core in cand:
+            if nat.get('exact_only') and cand != ref_core:
+                continue
+            short_hit = is_short_core and (
+                ref_core in NUMERIC_FIELD.findall(cand) if numeric_field else ref_core in cand
+            )
+            if short_hit:
                 exact_short_hit = True
             if ov <= 0.3 * lb[2] * lb[3]:
                 continue
             # Partial match: a merged paragraph frame contains this OCR line.
             matcher = SequenceMatcher(None, ref, cand, autojunk=False)
             ratio = sum(block.size for block in matcher.get_matching_blocks()) / max(1, len(ref))
-            if ratio > best_ratio:
+            if ratio > 0 and (short_hit, ratio) > (best_short_exact, best_ratio):
                 union = lb[2] * lb[3] + nat['bbox'][2] * nat['bbox'][3] - ov
                 best, best_ratio, best_iou = nat, ratio, ov / max(1.0, union)
+                best_short_exact = short_hit
         if is_short_core:
             if exact_short_hit:
                 short_exact_matched += 1
             else:
                 truncated_short_texts.append({'ocr_text': ln['text'], 'matched_text': best['text'] if best else None, 'bbox': lb})
-        if best is not None and best_ratio >= 0.5:
+        matched = best is not None and best_ratio >= 0.5 and (not is_short_core or best_short_exact)
+        if matched:
             matched_lines += 1
             matched_chars += best_ratio * len(ref)
             ious.append(best_iou)
             if not excluded_from_non_logo:
                 non_logo_matched += 1
                 non_logo_matched_chars += best_ratio * len(ref)
-        rows.append({'ocr_text': ln['text'], 'bbox': lb, 'matched_object': best['name'] if best else None,
+        rows.append({'ocr_text': ln['text'], 'bbox': lb, 'matched_object': best['name'] if matched else None,
                      'char_ratio': round(best_ratio, 3), 'is_logo': is_logo, 'in_embedded_ui': in_embedded_ui})
     return {
         'reference': 'independent OCR lines (not a human inventory)',
@@ -748,6 +859,23 @@ def score_page(source_path: str | Path, pptx_path: str | Path, *, render_path: s
         render = np.asarray(Image.open(render_path).convert('RGB'))
         result['fidelity'] = fidelity(source, render)
         result['render'] = str(render_path)
+        # A later object may overlap empty margins of a perfectly legible label.
+        # Confirm a loss of visible strokes in the Office render before failing delivery.
+        overlap_names = set(inspected['exploded_view']['occluded_text_names'])
+        if overlap_names:
+            if render.shape != source.shape:
+                render = cv2.resize(render, (width, height), interpolation=cv2.INTER_AREA)
+            rendered_content = content_mask(render)
+            hidden = []
+            for obj in inspected['objects']:
+                if obj['class'] != 'text' or obj['name'] not in overlap_names:
+                    continue
+                x, y, w, h = obj['bbox']
+                roi = np.s_[max(0, y):max(0, min(height, y+h)), max(0, x):max(0, min(width, x+w))]
+                source_strokes = int(raw_content[roi].sum())
+                if source_strokes >= 12 and rendered_content[roi].sum() < 0.15 * source_strokes:
+                    hidden.append(obj['name'])
+            inspected['exploded_view']['render_hidden_text_names'] = hidden
     result['non_logo_native_line_recall'] = None
     if ocr is not None and ocr.get('scope')=='independent_non_logo_editable_lines':
         lines = ocr.get('lines', [])

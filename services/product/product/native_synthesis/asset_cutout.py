@@ -27,6 +27,7 @@ from .cv_anchors import (
     clean_ocr_lines,
     delta_e_cie2000,
     expand_logo_bbox_cc,
+    matching_logo_bounds,
     hex_to_rgb,
     measure_boundary_de2000,
     rgb_to_lab,
@@ -681,6 +682,7 @@ def _select_seed_components(
     *,
     max_gap: float = 34.0,
     min_area: int = 6,
+    confirmed_box: tuple[float, float, float, float] | None = None,
 ) -> np.ndarray:
     """Keep primary connected component near seed plus neighboring icon sub-strokes."""
     h, w = fg_mask.shape
@@ -706,7 +708,14 @@ def _select_seed_components(
         for c in cands:
             if c[0] in chosen:
                 continue
-            if c[5] > max_gap * 1.45:
+            # Detached rays, dots and accents can be distant from the seed but
+            # still close to the subject and wholly inside its visual anchor.
+            in_anchor = (
+                confirmed_box is not None
+                and confirmed_box[0] <= c[1] and confirmed_box[1] <= c[2]
+                and c[1] + c[3] <= confirmed_box[2] and c[2] + c[4] <= confirmed_box[3]
+            )
+            if c[5] > max_gap * 1.45 and not in_anchor:
                 continue
             for o in cands:
                 if o[0] not in chosen:
@@ -1416,9 +1425,28 @@ def _is_dark_or_vivid_surface(
     shape: NativeShapeSpec,
     style: dict | None,
     text_excl: np.ndarray,
+    icon_bbox: Sequence[float],
 ) -> bool:
     """Polarity-agnostic check for dark or vivid saturated container surfaces (where foreground icons
     are light/white or multi-polar white-disc composites)."""
+    # Large cards can contain photos or several surface colors. Measure the
+    # backdrop just outside this icon, within the parent, before using its style.
+    ix, iy, iw, ih = icon_bbox
+    sx, sy, sw, sh = shape.bbox
+    if sw * sh > 4 * iw * ih:
+        pad = max(3, min(10, round(min(iw, ih) * 0.20)))
+        left = max(0, math.ceil(sx), math.floor(ix) - pad)
+        top = max(0, math.ceil(sy), math.floor(iy) - pad)
+        right = min(source_lab.shape[1], math.floor(sx + sw), math.ceil(ix + iw) + pad)
+        bottom = min(source_lab.shape[0], math.floor(sy + sh), math.ceil(iy + ih) + pad)
+        if right > left and bottom > top:
+            ring = ~text_excl[top:bottom, left:right].copy()
+            ring[max(0, math.floor(iy) - top):max(0, math.ceil(iy + ih) - top),
+                 max(0, math.floor(ix) - left):max(0, math.ceil(ix + iw) - left)] = False
+            neighbors = source_lab[top:bottom, left:right][ring]
+            if len(neighbors) >= 12:
+                lightness, a, b = np.median(neighbors, axis=0)
+                return lightness < 60 or (math.hypot(a, b) >= 30 and lightness < 72)
     st = style or {}
     grad = st.get('fill_gradient')
     if isinstance(grad, dict) and len(grad.get('stops') or []) >= 2:
@@ -1698,6 +1726,69 @@ def _container_inner_mask(
     return np.array(mask_img, dtype=np.uint8) >= 128
 
 
+def _extract_light_disc_icon(
+    source_rgb: np.ndarray, source_lab: np.ndarray, bbox: Sequence[float], text_excl: np.ndarray,
+) -> tuple[np.ndarray, tuple[int, int, int, int], int] | None:
+    """Keep a low-contrast filled disc enclosing a strongly contrasting icon."""
+    x, y, w, h = bbox
+    if min(w, h) < 12 or max(w, h) > 120:
+        return None
+    cx, cy = x + w / 2, y + h / 2
+    radius = int(math.ceil(max(w, h) * 1.05))
+    height, width = source_rgb.shape[:2]
+    x0, y0 = max(0, int(cx) - radius), max(0, int(cy) - radius)
+    x1, y1 = min(width, int(cx) + radius + 1), min(height, int(cy) + radius + 1)
+    crop = source_rgb[y0:y1, x0:x1]
+    labs = source_lab[y0:y1, x0:x1]
+    valid = ~text_excl[y0:y1, x0:x1]
+    yy, xx = np.indices(crop.shape[:2])
+    distance = np.hypot(xx + x0 - cx, yy + y0 - cy)
+    exterior = (distance >= 0.90 * radius) & (distance <= radius) & valid
+    if exterior.sum() < 24:
+        return None
+    backing = np.median(labs[exterior], axis=0)
+    contrast = delta_e_cie2000(labs, backing)
+    if np.median(contrast[exterior]) > 3.0:
+        return None
+    contours, _ = cv2.findContours(((contrast >= 4.0) & valid).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        if cv2.pointPolygonTest(contour, (cx - x0, cy - y0), False) < 0:
+            continue
+        dx, dy, dw, dh = cv2.boundingRect(contour)
+        if not (0.86 <= dw / dh <= 1.16 and min(dw, dh) >= max(18.0, 0.90 * max(w, h))):
+            continue
+        if dx == 0 or dy == 0 or dx + dw >= crop.shape[1] or dy + dh >= crop.shape[0]:
+            continue
+        radial = np.hypot((xx - dx - (dw - 1) / 2) / (dw / 2), (yy - dy - (dh - 1) / 2) / (dh / 2))
+        measured = np.zeros(crop.shape[:2], dtype=np.uint8)
+        cv2.drawContours(measured, [contour], -1, 1, cv2.FILLED)
+        round_area = radial <= 1.0
+        if np.count_nonzero(round_area & (measured > 0)) < 0.93 * np.count_nonzero(round_area | (measured > 0)):
+            continue
+        outside_disc = (radial >= 1.06) & (radial <= 1.18) & valid
+        if not outside_disc.any() or np.median(contrast[outside_disc]) >= 3.0:
+            continue
+        annulus = (radial >= 0.70) & (radial <= 0.90)
+        rim_contrast = float(np.median(contrast[annulus]))
+        if not 4.0 <= rim_contrast <= 22.0 or np.mean(contrast[annulus] >= 4.0) < 0.82:
+            continue
+        disc_color = np.median(labs[annulus], axis=0)
+        if np.count_nonzero((radial < 0.72) & (delta_e_cie2000(labs, disc_color) >= 18.0)) < 20:
+            continue
+        # Preserve the original interior, including white holes in the glyph.
+        # Unmix only antialiased perimeter pixels against the exterior sample.
+        interior = cv2.erode(measured, np.ones((3, 3), np.uint8)) > 0
+        edge = cv2.dilate(measured, np.ones((3, 3), np.uint8)) > 0
+        alpha = np.where(interior, 1.0, np.where(edge, np.clip(contrast / rim_contrast, 0, 1), 0.0))
+        alpha[alpha < 0.10] = 0.0
+        bg_rgb = np.median(crop[exterior], axis=0)
+        rgb = np.clip((crop - (1 - alpha[..., None]) * bg_rgb) / np.maximum(alpha[..., None], 0.1), 0, 255)
+        rgba = np.dstack([np.rint(rgb).astype(np.uint8), np.rint(alpha * 255).astype(np.uint8)])
+        padded, box = _pad_transparent(rgba, (x0, y0, x1 - x0, y1 - y0), (width, height))
+        return padded, box, 0
+    return None
+
+
 def _extract_icon_zero_clip(
     source_rgb: np.ndarray,
     source_lab: np.ndarray,
@@ -1718,6 +1809,11 @@ def _extract_icon_zero_clip(
     bx, by, bw, bh = [float(v) for v in va.bbox]
     cx, cy = bx + bw * 0.5, by + bh * 0.5
 
+    def confirmed_local_bounds(origin_x: int, origin_y: int) -> tuple[float, float, float, float] | None:
+        if not (va.anchor_id or va.merge_anchor_ids):
+            return None
+        return (bx - origin_x - 2, by - origin_y - 2, bx + bw - origin_x + 2, by + bh - origin_y + 2)
+
     enclosing = [
         s for s in blueprint.shapes
         if s.bbox[0] - 8.0 <= cx <= s.bbox[0] + s.bbox[2] + 8.0
@@ -1737,7 +1833,7 @@ def _extract_icon_zero_clip(
 
     is_dark_parent = False
     if parent is not None:
-        is_dark_parent = _is_dark_or_vivid_surface(source_rgb, source_lab, parent, shape_styles.get(parent.id), text_excl)
+        is_dark_parent = _is_dark_or_vivid_surface(source_rgb, source_lab, parent, shape_styles.get(parent.id), text_excl, va.bbox)
 
     # Branch A: White icon inside saturated dark/blue circle_badge sphere (fall through to C/D if None!)
     if parent is not None and parent.role == 'circle_badge' and parent.geometry == 'ellipse' and is_dark_parent and parent.bbox[2] < 200.0:
@@ -1903,7 +1999,8 @@ def _extract_icon_zero_clip(
                         continue
                 clean_fg |= (labs == k)
 
-            kept = _select_seed_components(clean_fg, (cx - ex0, cy - ey0), max_gap=12.0, min_area=8)
+            kept = _select_seed_components(clean_fg, (cx - ex0, cy - ey0), max_gap=12.0, min_area=8,
+                                           confirmed_box=confirmed_local_bounds(ex0, ey0))
             if kept.any():
                 # Check whether `kept` is a solid white disc pad enclosing a colored inner glyph (`P07` 11 pills / `va_comp_ic`),
                 # vs a 2-4px hollow white outline icon (`P05 [AI]`, `P08 v_icon_target`, `P09 va_icon_header_2`)!
@@ -1985,6 +2082,10 @@ def _extract_icon_zero_clip(
                 return padded, fbox, raw_cut
 
     # Branch D: Colored/dark/light icon on card, subcard, dropdown_box, or pad
+    if parent is None or parent.geometry != 'ellipse':
+        disc = _extract_light_disc_icon(source_rgb, source_lab, va_box, text_excl)
+        if disc is not None:
+            return disc
     card_parent = next((s for s in enclosing if s.bbox[2] * s.bbox[3] >= 9000.0 and s.role != 'outer_group_frame'), parent)
     last_branch_d_cut = False
 
@@ -2213,7 +2314,8 @@ def _extract_icon_zero_clip(
             mx_s, my_s = float(np.median(xs_s)), float(np.median(ys_s))
             if math.hypot(mx_s - seed_lx, my_s - seed_ly) <= 46.0:
                 seed_lx, seed_ly = mx_s, my_s
-        kept = _select_seed_components(cand_fg, (seed_lx, seed_ly), max_gap=18.0, min_area=5)
+        kept = _select_seed_components(cand_fg, (seed_lx, seed_ly), max_gap=18.0, min_area=5,
+                                       confirmed_box=confirmed_local_bounds(ex0, ey0))
         if not kept.any():
             return None
 
@@ -2347,6 +2449,18 @@ def _trim_photo_border_bands(crop_rgb: np.ndarray) -> tuple[np.ndarray, int, int
         else:
             run = 0
 
+    if (x0, y0, x1, y1) != (0, 0, w, h):
+        # On pale illustrations a row can be mostly white while a continuous
+        # subject crosses it. Unlike a separator this stroke spans the cut.
+        light = (crop_rgb.min(axis=2) > 225) & (np.ptp(crop_rgb, axis=2) < 27)
+        if light.mean() >= .65:
+            paper = np.percentile(crop_rgb[light], 75, axis=0)
+            marks = np.max(np.abs(crop_rgb.astype(np.float32) - paper), axis=2) >= 12
+            _, labels, stats, _ = cv2.connectedComponentsWithStats(marks.astype(np.uint8))
+            inside = np.bincount(labels[y0:y1, x0:x1].ravel(), minlength=len(stats))
+            for label, (_, _, sw, sh, area) in enumerate(stats[1:], 1):
+                if max(sw, sh) >= .25 * min(w, h) and min(inside[label], area-inside[label]) >= 12:
+                    return crop_rgb, 0, 0, w, h
     return crop_rgb[y0:y1, x0:x1], x0, y0, x1 - x0, y1 - y0
 
 
@@ -3053,7 +3167,7 @@ def extract_visual_assets(
             va.id, va.bbox, getattr(va, 'anchor_id', None), getattr(va, 'merge_anchor_ids', ()),
         )
         if va.asset_kind == 'logo' and anchor_pack is not None and anchor_pack.theme.master_logo_bbox:
-            if base_box[1] <= 0.18 * h_img and base_box[0] >= 0.55 * w_img:
+            if base_box[1] <= 0.18 * h_img and matching_logo_bounds(base_box, anchor_pack.theme.master_logo_bbox):
                 base_box = _union_box(base_box, anchor_pack.theme.master_logo_bbox)
 
         if va.asset_kind == 'logo':

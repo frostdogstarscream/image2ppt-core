@@ -1,6 +1,9 @@
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -51,13 +54,22 @@ def test_compose_objects_handles_connector_shapes_without_batch_mismatch(tmp_pat
     out_dir = tmp_path / 'composed'
     ir_file.write_text(json.dumps(ir), encoding='utf-8')
     manifest.write_text(json.dumps([str(ir_file)]), encoding='utf-8')
-    proc = subprocess.run(
-        ['node', 'services/product/compose_objects.mjs', str(manifest), str(out_dir)],
-        capture_output=True, text=True, check=True,
-    )
+    entry = Path(__file__).resolve().parents[1] / 'compose_objects.mjs'
+    proc = subprocess.run(['node', str(entry), str(manifest), str(out_dir)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout[proc.stdout.find('{'):])
     assert payload['slide_count'] == 1
     assert 'pptx' in payload
+    pptx = Path(payload['pptx'])
+    with ZipFile(pptx) as package:
+        slide = ET.fromstring(package.read('ppt/slides/slide1.xml'))
+        assert any(node.get('name') == 's-001' for node in slide.findall('.//{*}cxnSp/{*}nvCxnSpPr/{*}cNvPr'))
+    quality = json.loads(Path(payload['quality']).read_text('utf-8'))
+    receipt = (pipeline.ROOT / quality['validation_receipt']).resolve()
+    assert json.loads(receipt.read_text('utf-8'))['finalSha256'] == digest(pptx)
+    assert not receipt.is_relative_to(pptx.parent)
+    if not out_dir.is_relative_to(pipeline.ROOT):
+        assert receipt.is_relative_to(out_dir)
 
 
 def test_runner_nudge_uses_opencode_prompt_endpoint(tmp_path):

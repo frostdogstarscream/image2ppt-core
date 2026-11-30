@@ -13,7 +13,7 @@ from PIL import Image
 
 from ..materialize import digest
 from .contracts import CVAnchorPack, NativeSlideBlueprint
-from .cv_anchors import delta_e_cie2000, expand_logo_bbox_cc, rgb_to_lab
+from .cv_anchors import delta_e_cie2000, expand_logo_bbox_cc, matching_logo_bounds, rgb_to_lab
 
 
 def _mask_bbox(mask: np.ndarray, box: Sequence[float], pad: int = 0) -> None:
@@ -363,6 +363,13 @@ def _compute_scenic_text_halo_mask(
 
     kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_halo + 1, 2 * r_halo + 1))
     dilated = cv2.dilate(stroke_local.astype(np.uint8), kern) > 0
+    # Anti-aliased fringes need a short unconditional halo. Beyond it erase
+    # only pixels carrying visible foreground, within the actual text box.
+    # A large title otherwise erases clean sky a full stroke height away.
+    fringe = cv2.dilate(stroke_local.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    visible = np.zeros_like(stroke_local)
+    visible[ty0-wy0:ty1-wy0, tx0-wx0:tx1-wx0] = de_t >= 3.0
+    dilated &= fringe | visible
     out[wy0:wy1, wx0:wx1] = dilated
     return out
 
@@ -745,6 +752,19 @@ def _band_smooth_fill_large_holes(
             pred = _fit_band_plane_rgb(work, ry, rx, by0, by1, wx0, wx1)
             if pred is None:
                 continue
+            # A flat majority across a wide band can hide a local horizon.
+            # Compare the fitted surface with clean pixels beside this hole.
+            use_rows = (ry >= by0) & (ry < by1)
+            sy, sx = ry[use_rows]-by0, rx[use_rows]-wx0
+            if not len(sy):
+                continue
+            bad = np.zeros(band_hole.shape, np.uint8)
+            bad[sy, sx] = np.max(np.abs(pred[sy, sx] - work[sy+by0, sx+wx0]), axis=1) > 6.
+            if bad.any():
+                # Leave pixels near a poorly predicted boundary for the local
+                # inpaint backend, with known neighbors available on both sides.
+                nearby_bad = cv2.dilate(bad, np.ones((31, 31), np.uint8)) > 0
+                band_hole &= ~nearby_bad
             sub_px = work[by0:by1, wx0:wx1]
             sub_px[band_hole] = pred[band_hole]
             rem[by0:by1, wx0:wx1][band_hole] = False
@@ -768,22 +788,27 @@ def _guard_lama_bright_band_smudge(
     gy_full = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) / 8.0
     grad_full = np.hypot(gx_full, gy_full)
 
-    band_h = 96
-    for by0 in range(0, h, band_h):
-        by1 = min(h, by0 + band_h)
-        band_dil = dil_mask[by0:by1, :]
-        if not band_dil.any():
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(dil_mask.astype(np.uint8), 8)
+    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    # The Sobel filter reaches one pixel into the hole at its boundary. Use
+    # neighbours whose gradients only depend on known background pixels.
+    unknown = cv2.dilate((dil_mask | erase_mask).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    for label in range(1, count):
+        x, y, width, height, _ = stats[label]
+        x0, y0 = max(0, x - 6), max(0, y - 6)
+        x1, y1 = min(w, x + width + 6), min(h, y + height + 6)
+        area = np.s_[y0:y1, x0:x1]
+        hole = labels[area] == label
+        ring = cv2.dilate(hole.astype(np.uint8), ring_kernel).astype(bool)
+        ry, rx = np.nonzero(ring & ~unknown[area])
+        if len(ry) < 48:
             continue
-        wy0 = max(0, by0 - 24)
-        wy1 = min(h, by1 + 24)
-        clean_win = ~erase_mask[wy0:wy1, :]
-        ry_l, rx_l = np.nonzero(clean_win)
-        if len(ry_l) < 48:
-            continue
-        ry = ry_l + wy0
-        rx = rx_l
+        ry += y0
+        rx += x0
         clean_L = in_lab[ry, rx, 0]
-        if float(np.percentile(clean_L, 10)) < 80.0:
+        # A dark panel next to the hole is evidence against extrapolating a
+        # bright page background across it, even on a predominantly white page.
+        if clean_L.min() < 80.0:
             continue
         if float(np.percentile(clean_L, 90) - np.percentile(clean_L, 10)) > 12.0:
             continue
@@ -791,14 +816,14 @@ def _guard_lama_bright_band_smudge(
             continue
         clean_rgb = out[ry, rx]
         p10_rgb = np.percentile(clean_rgb, 10, axis=0)
-        hole_rgb = out[by0:by1, :][band_dil]
+        hole_rgb = out[area][hole]
         darkened = np.any(hole_rgb < (p10_rgb[None, :] - 12.0), axis=1)
         if float(darkened.mean()) < 0.05:
             continue
-        pred = _fit_band_plane_rgb(out, ry, rx, by0, by1, 0, w)
+        pred = _fit_band_plane_rgb(out, ry, rx, y0, y1, x0, x1)
         if pred is not None:
-            sub_out = out[by0:by1, :]
-            sub_out[band_dil] = pred[band_dil]
+            repair = hole & np.any(out[area] < (p10_rgb - 12.0), axis=2)
+            out[area][repair] = pred[repair]
 
     return np.clip(np.rint(out), 0, 255).astype(np.uint8)
 
@@ -872,7 +897,7 @@ def build_clean_background(
     for a in blueprint.visual_assets:
         ub = _get_source_union_box(a.id, a.bbox, getattr(a, 'anchor_id', None), getattr(a, 'merge_anchor_ids', ()))
         if a.asset_kind == 'logo':
-            if anchor_pack is not None and anchor_pack.theme.master_logo_bbox and ub[1] <= 0.18 * h and ub[0] >= 0.55 * w:
+            if anchor_pack is not None and ub[1] <= 0.18 * h and matching_logo_bounds(ub, anchor_pack.theme.master_logo_bbox):
                 ub = _union_box(ub, anchor_pack.theme.master_logo_bbox)
             ub = _union_box(ub, expand_logo_bbox_cc(src_rgb, ub))
         asset_u_boxes[a.id] = ub
@@ -881,15 +906,15 @@ def build_clean_background(
         if not getattr(tb, 'intrinsic', False):
             _mask_bbox(all_seed_union, tb.bbox, pad=6)
 
-    # Fallback static scenery guard when no CVAnchorPack static_master_mask was provided
-    if static_master is None and bg.scenery_keep_bboxes:
-        fallback_keep = np.zeros((h, w), dtype=bool)
-        for kb in bg.scenery_keep_bboxes:
-            if isinstance(kb, (list, tuple)) and len(kb) == 4:
-                _mask_bbox(fallback_keep, kb, pad=0)
-        fallback_keep &= (~all_seed_union)
-        if fallback_keep.any():
-            static_master = fallback_keep
+    # Preserve declared scenery beyond the known foreground footprints. A
+    # deck-wide master mask can omit page-specific waves or decorations.
+    untouched_scenery = np.zeros((h, w), dtype=bool)
+    for kb in bg.scenery_keep_bboxes:
+        if len(kb) == 4:
+            _mask_bbox(untouched_scenery, kb, pad=0)
+    untouched_scenery &= ~all_seed_union
+    if static_master is None and untouched_scenery.any():
+        static_master = untouched_scenery
 
     erase_mask = np.zeros((h, w), dtype=bool)
 
@@ -933,19 +958,6 @@ def build_clean_background(
         if s.geometry == 'ellipse' and s.bbox[2] >= 400.0:
             aura = [ub[0] - 96.0, ub[1] - 22.0, ub[2] + 192.0, ub[3] + 62.0]
             _mask_bbox(erase_mask, aura, pad=0)
-
-    # Erase horizontal header band across table header pills + adjacent card columns (wipes fade-left bar)
-    hpills = [s for s in blueprint.shapes if s.role == 'header_pill']
-    cards = [s for s in blueprint.shapes if s.role in ('card', 'subcard') and s.bbox[2] >= 120.0]
-    if len(hpills) >= 2 and cards:
-        hp_y = sorted(hpills, key=lambda p: p.bbox[1])
-        same_band = [p for p in hp_y if abs(p.bbox[1] - hp_y[0].bbox[1]) <= 14.0]
-        if len(same_band) >= 2:
-            tx0 = min([shape_u_boxes[c.id][0] for c in cards] + [shape_u_boxes[p.id][0] for p in same_band]) - 10.0
-            tx1 = max([shape_u_boxes[c.id][0] + shape_u_boxes[c.id][2] for c in cards] + [shape_u_boxes[p.id][0] + shape_u_boxes[p.id][2] for p in same_band]) + 10.0
-            ty0 = min(shape_u_boxes[p.id][1] for p in same_band) - 8.0
-            ty1 = max(shape_u_boxes[p.id][1] + shape_u_boxes[p.id][3] for p in same_band) + 8.0
-            _mask_bbox(erase_mask, [tx0, ty0, tx1 - tx0, ty1 - ty0], pad=0)
 
     # 3. Stroke-Halo Erase for Scenic/Unparented Text (preserves >80% inter-stroke sky gradient!)
     if anchor_pack is not None:
@@ -994,7 +1006,9 @@ def build_clean_background(
             erase_mask |= _compute_scenic_text_halo_mask(src_rgb, src_lab, t_ub, est_h_line, None)
 
     if has_extra_erase:
+        untouched_scenery &= ~extra_erase_mask.astype(bool)
         erase_mask |= extra_erase_mask.astype(bool)
+    erase_mask &= ~untouched_scenery
 
     # 4. Hierarchical Infill:
     # (1) master_plate / sibling donors -> (2) LayerD z=0 -> (3) flat-ring smooth prefill -> (4) Big-LaMa / Telea
@@ -1033,6 +1047,8 @@ def build_clean_background(
         else:
             work = cv2.inpaint(work, rem_mask.astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
 
+    # Donor feathering and model dilation can also reach beyond erase_mask.
+    work[untouched_scenery] = src_rgb[untouched_scenery]
     rel_out = Path(out_filename)
     bg_file = out_root / rel_out
     bg_file.parent.mkdir(parents=True, exist_ok=True)

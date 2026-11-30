@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from ..parallel_office import _node_bleed_margin_px, _windows_disjoint
+from ..parallel_office import _node_bleed_margin_px
 from ..scorecard import inspect_pptx
 from .contracts import (
     AssetBundle,
@@ -177,8 +177,21 @@ def _lab_otsu_fg_bg(crop_lab: np.ndarray) -> tuple[float, float, np.ndarray]:
         return bg_ref_L, bg_ref_L, np.zeros((ch, cw), dtype=bool)
     m1 = float(np.median(L_arr[c1]))
     m0 = float(np.median(L_arr[c0]))
-    # Background class is the one closer to the perimeter border median L*
-    if abs(m1 - bg_ref_L) <= abs(m0 - bg_ref_L):
+    # Bold glyphs can cover most of a tightly cropped edge. The surrounding surface
+    # generally forms a single connected region between letters, even when its
+    # total pixel count is smaller than that of the ink.
+    connected_surface_areas = []
+    for mask in (c0, c1):
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=4)
+        boundary_labels = np.unique(np.concatenate((labels[0], labels[-1], labels[:, 0], labels[:, -1])))
+        boundary_labels = boundary_labels[boundary_labels != 0]
+        area = stats[boundary_labels, cv2.CC_STAT_AREA].max(initial=0)
+        connected_surface_areas.append(int(area))
+    dark_area, light_area = connected_surface_areas
+    light_background = abs(m1 - bg_ref_L) <= abs(m0 - bg_ref_L)
+    if max(dark_area, light_area) >= 1.5 * max(1, min(dark_area, light_area)):
+        light_background = light_area > dark_area
+    if light_background:
         fg_mask = c0
         L_fg, L_bg = m0, m1
     else:
@@ -191,6 +204,35 @@ def _lab_otsu_fg_bg(crop_lab: np.ndarray) -> tuple[float, float, np.ndarray]:
             return float(np.median(L_arr[de_m])), float(np.median(L_arr[~de_m])), de_m
         return bg_ref_L, bg_ref_L, np.zeros((ch, cw), dtype=bool)
     return L_fg, L_bg, fg_mask
+
+
+def _text_ink_region(lab, source_box, node=None):
+    """Sample the OCR ink and its immediate surface, independently of text-box padding."""
+    h, w = lab.shape[:2]
+    x, y, width, height = source_box if node is None else node['bbox']
+    if node is not None:
+        ink_width = min(width, source_box[2])
+        if node.get('align') == 'center':
+            x += (width - ink_width) / 2.0
+        elif node.get('align') == 'right':
+            x += width - ink_width
+        width = ink_width
+        # The outer edges of a PowerPoint text frame can extend past its colored
+        # backing. Use its inner lettering area with two pixels of surface context.
+        dx = max(0.0, min(12.0, 0.06 * width) - 2.0)
+        dy = max(0.0, 0.10 * height - 2.0)
+        x, y, width, height = x + dx, y + dy, width - 2 * dx, height - 2 * dy
+    else:
+        x, y, width, height = x - 2.0, y - 2.0, width + 4.0, height + 4.0
+    x, y, width, height = _clip_xywh([x, y, width, height], w, h)
+    region = np.s_[int(y):int(math.ceil(y + height)), int(x):int(math.ceil(x + width))]
+    fg, bg, strokes = _lab_otsu_fg_bg(lab[region])
+    return fg, bg, strokes, region
+
+
+def _visible_text_contrast(node, fg, bg, sign):
+    nominal = float(rgb_to_lab(np.array(hex_to_rgb(str(node.get('color') or '1F2937')), dtype=np.float32))[0])
+    return min(sign * (nominal - bg), sign * (fg - bg))
 
 
 def _is_ancestor(cid: str, anc_id: str, parent_of: dict[str, str]) -> bool:
@@ -522,6 +564,90 @@ def _inspect_ir_and_assets_exploded_view(
     }
 
 
+def _source_text_rows(bp, pack):
+    """Count physical source rows; an OCR engine can split one row into several words."""
+    if pack is None:
+        return {}
+    by_id = {line.id: line.clean_bbox for line in pack.ocr_lines}
+    counts = {}
+    for block in bp.text_blocks:
+        if not block.ocr_ids or not all(oid in by_id for oid in block.ocr_ids):
+            continue
+        bands = []
+        for _, top, _, height in sorted((by_id[oid] for oid in block.ocr_ids), key=lambda b: b[1]):
+            bottom = top + height
+            if not any(min(y1, bottom) - max(y0, top) >= 0.5 * min(height, y1-y0) for y0, y1 in bands):
+                bands.append((top, bottom))
+        counts[block.id] = len(bands)
+    return counts
+
+
+def _office_card_overflows(measured, office_lines, pack):
+    """Compare the actual multi-line text footprint with its source-backed card."""
+    if not office_lines or pack is None:
+        return {}
+    blueprint = measured['blueprint']
+    cards = {s.id: s.bbox for s in blueprint.shapes if s.role in ('card', 'subcard')}
+    source = {ln.id: ln.clean_bbox for ln in pack.ocr_lines}
+    parents = measured.get('parent_of') or {}
+    overflows = {}
+    for block in blueprint.text_blocks:
+        card = cards.get(parents.get(block.id) or block.parent_id)
+        lines = office_lines.get(block.id, [])
+        if not card or len(lines) < 2 or not block.ocr_ids or not all(oid in source for oid in block.ocr_ids):
+            continue
+        top, bottom = card[1], card[1] + card[3]
+        boxes = [source[oid] for oid in block.ocr_ids]
+        original_top = min(b[1] for b in boxes)
+        original_bottom = max(b[1] + b[3] for b in boxes)
+        tolerance = max(3.0, min(8.0, 0.18 * np.median([b[3] for b in boxes])))
+        overflow_top = min(top, original_top) - min(y for _, y, _, _ in lines)
+        overflow_bottom = max(y + h for _, y, _, h in lines) - max(bottom, original_bottom)
+        spill = max(overflow_top, overflow_bottom)
+        if spill > tolerance:
+            overflows[block.id] = round(float(spill), 2)
+    return overflows
+
+
+def _office_text_regressions(old_nodes, new_nodes, old_lines, new_lines, source_rows):
+    """Protect the drawn text footprint; PowerPoint may wrap outside the IR frame."""
+    regressions = {}
+    for tid, current in new_lines.items():
+        previous = old_lines.get(tid)
+        node = new_nodes.get(tid)
+        if not previous or previous == current or node is None:
+            continue
+        source_box = node.get('source_text_bbox') or node.get('orig_bbox') or node['bbox']
+        source_bottom = source_box[1] + source_box[3]
+        new_bottom = max(y + h for _, y, _, h in current)
+        old_bottom = max(y + h for _, y, _, h in previous)
+        allowed = source_rows.get(tid)
+        if allowed is None:
+            old_text = (old_nodes.get(tid) or {}).get('text')
+            if old_text and old_text == node.get('text'):
+                explicit = len(old_text.splitlines())
+                if explicit > 1 or new_bottom > source_bottom + 5:
+                    allowed = max(len(previous), explicit)
+        if allowed is not None and len(current) > max(allowed, len(previous)):
+            regressions[tid] = f'extra_rendered_line:{tid}({len(previous)}->{len(current)})'
+            continue
+        if new_bottom <= max(old_bottom, source_bottom) + 5:
+            continue
+        # Compare actual line rectangles with nearby labels. A larger bounding
+        # box with blank space above a heading is harmless; overlapping ink lines
+        # below its source frame are a real new collision.
+        for peer, peer_lines in new_lines.items():
+            if peer == tid or peer not in old_lines:
+                continue
+            spill = [box for box in current if box[1] + box[3] > source_bottom + 5]
+            current_overlap = max((_ioa(box, other) for box in spill for other in peer_lines), default=0)
+            previous_overlap = max((_ioa(box, other) for box in previous for other in old_lines[peer]), default=0)
+            if current_overlap >= 0.20 and current_overlap > previous_overlap + 0.10:
+                regressions[tid] = f'rendered_line_overlap:{tid}/{peer}'
+                break
+    return regressions
+
+
 def evaluate_regional_gate(
     src_rgb: np.ndarray,
     render_rgb: np.ndarray,
@@ -533,6 +659,7 @@ def evaluate_regional_gate(
     pptx_path: str | Path | None = None,
     slide: int = 1,
     work_dir: str | Path | None = None,
+    office_text_lines: dict | None = None,
 ) -> dict:
     """Phase 5A deterministic 0-VLM regional self-check gate."""
     h, w = src_rgb.shape[:2]
@@ -595,6 +722,9 @@ def evaluate_regional_gate(
     fg_ink_union = masks.get('fg_ink_union')
     polarity_failures = 0
     pictograph_failures = 0
+    source_rows = _source_text_rows(bp, pack) if office_text_lines else {}
+    office_wrap_ids = []
+    card_overflows = _office_card_overflows(solved_measured, office_text_lines, pack)
     ir_nodes_by_id = {str(n.get('id', '')): n for n in ((ir or {}).get('nodes') or [])}
     photo_nodes_z = {
         a.id: int(ir_nodes_by_id[a.id].get('z', 0))
@@ -611,33 +741,26 @@ def evaluate_regional_gate(
         src_bb = _clip_xywh(tn.get('source_text_bbox') or tn.get('orig_bbox') or tn['bbox'], w, h)
 
         t_trigs: list[str] = []
+        displayed = (office_text_lines or {}).get(tid)
+        if tid in card_overflows:
+            t_trigs.append('text_outside_card')
+        if displayed and tid in source_rows and len(displayed) > source_rows[tid]:
+            t_trigs.append('extra_rendered_line')
+            office_wrap_ids.append(tid)
         if contains_pictograph(txt):
             pictograph_failures += 1
             t_trigs.append('hallucinated_pictograph')
 
-        sx0, sy0 = int(src_bb[0]), int(src_bb[1])
-        sx1, sy1 = min(w, int(math.ceil(src_bb[0] + src_bb[2]))), min(h, int(math.ceil(src_bb[1] + src_bb[3])))
-        rx0, ry0 = int(rnd_bb[0]), int(rnd_bb[1])
-        rx1, ry1 = min(w, int(math.ceil(rnd_bb[0] + rnd_bb[2]))), min(h, int(math.ceil(rnd_bb[1] + rnd_bb[3])))
-
-        src_fg_m = np.zeros((max(1, sy1 - sy0), max(1, sx1 - sx0)), dtype=bool)
-        rnd_fg_m = np.zeros((max(1, ry1 - ry0), max(1, rx1 - rx0)), dtype=bool)
-        if sx1 - sx0 >= 6 and sy1 - sy0 >= 6 and rx1 - rx0 >= 6 and ry1 - ry0 >= 6:
-            L_fg_s, L_bg_s, src_fg_m = _lab_otsu_fg_bg(src_lab[sy0:sy1, sx0:sx1])
-            L_fg_r, L_bg_r, rnd_fg_m = _lab_otsu_fg_bg(rnd_lab[ry0:ry1, rx0:rx1])
-            nom_L = float(rgb_to_lab(np.array(hex_to_rgb(str(tn.get('color') or '1F2937')), dtype=np.float32))[0])
+        glyph_regions = []
+        if min(src_bb[2:]) >= 6 and min(rnd_bb[2:]) >= 6:
+            L_fg_s, L_bg_s, src_strokes, src_region = _text_ink_region(src_lab, src_bb)
+            L_fg_r, L_bg_r, rnd_strokes, rnd_region = _text_ink_region(rnd_lab, src_bb, tn)
+            glyph_regions = [(src_region, src_strokes), (rnd_region, rnd_strokes)]
             src_delta = L_fg_s - L_bg_s
             if abs(src_delta) >= 14.0:
                 pol_s = 1 if src_delta > 0 else -1
-                nom_delta = nom_L - L_bg_r
-                rnd_delta = L_fg_r - L_bg_r
-                pol_nom = 1 if nom_delta > 0 else (-1 if nom_delta < 0 else 0)
-                pol_rnd = 1 if rnd_delta > 0 else (-1 if rnd_delta < 0 else 0)
-                if pol_nom != pol_s or abs(nom_delta) < min(18.0, 0.50 * abs(src_delta)):
-                    polarity_failures += 1
-                    t_trigs.append('contrast_polarity_inversion')
-                elif abs(rnd_delta) < 8.0 or pol_rnd != pol_s:
-                    # Rendered box lacks visible contrasting strokes (e.g. occluded underneath photo)
+                contrast = _visible_text_contrast(tn, L_fg_r, L_bg_r, pol_s)
+                if contrast < min(18.0, 0.50 * abs(src_delta)):
                     polarity_failures += 1
                     t_trigs.append('contrast_polarity_inversion')
 
@@ -653,10 +776,8 @@ def evaluate_regional_gate(
         else:
             # Valid text node -> mask its glyph stroke edges for container/tile surface MAE checks
             k5 = np.ones((5, 5), np.uint8)
-            if sy1 > sy0 and sx1 > sx0 and src_fg_m.shape == (sy1 - sy0, sx1 - sx0):
-                glyph_mask[sy0:sy1, sx0:sx1] |= cv2.dilate(src_fg_m.astype(np.uint8), k5) > 0
-            if ry1 > ry0 and rx1 > rx0 and rnd_fg_m.shape == (ry1 - ry0, rx1 - rx0):
-                glyph_mask[ry0:ry1, rx0:rx1] |= cv2.dilate(rnd_fg_m.astype(np.uint8), k5) > 0
+            for region, strokes in glyph_regions:
+                glyph_mask[region] |= cv2.dilate(strokes.astype(np.uint8), k5) > 0
 
     if fg_ink_union is not None and fg_ink_union.shape == (h, w) and pictograph_failures == 0 and polarity_failures == 0:
         glyph_mask |= cv2.dilate(fg_ink_union.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
@@ -955,6 +1076,8 @@ def evaluate_regional_gate(
         'high_object_error_count': high_obj_error_count,
         'high_tile_error_count': tile_failures,
         'contrast_polarity_failures': polarity_failures,
+        'extra_rendered_line_ids': office_wrap_ids,
+        'text_outside_card_px': card_overflows,
         'hallucinated_pictograph_count': pictograph_failures,
         'raw_cut_edge_count': cut_edge_count,
         'missing_asset_count': missing_asset_count,
@@ -1146,7 +1269,7 @@ def build_disjoint_patch_groups(
     image_size: tuple[int, int],
     patch: CropRefinementPatch | RefinementPatch | None = None,
 ) -> list[dict]:
-    """Partition all modified, added, or dropped objects into spatially disjoint `PatchGroup` windows `W_k`."""
+    """Give each changed source object its own verification window. Replacement layers share a decision."""
     w, h = int(image_size[0]), int(image_size[1])
     m1, b1, _, _, _ = _unpack_state(pass1_state)
     m2, b2, _, _, _ = _unpack_state(pass2_state)
@@ -1155,7 +1278,6 @@ def build_disjoint_patch_groups(
     inv2 = _collect_object_inventory(m2, b2)
 
     explicit_ids: set[str] = set()
-    text_fix_ids: set[str] = set()
     if patch is not None:
         explicit_ids.update(sp.id for sp in (patch.shape_patches or []))
         explicit_ids.update(tp.id for tp in (patch.text_patches or []))
@@ -1165,12 +1287,12 @@ def build_disjoint_patch_groups(
         if isinstance(patch, CropRefinementPatch):
             explicit_ids.update(ap.id for ap in (patch.asset_patches or []))
             explicit_ids.update(aa.id for aa in (patch.added_assets or []))
-        for tp in (patch.text_patches or []):
-            if tp.text:
-                text_fix_ids.add(tp.id)
-        for at in (patch.added_texts or []):
-            if at.explicit_text or at.ocr_ids:
-                text_fix_ids.add(at.id)
+    pack = m1.get('anchor_pack') or m2.get('anchor_pack')
+    ocr = {line.id: line.text for line in pack.ocr_lines} if pack is not None else {}
+    verified_text = {}
+    for tb in m2['blueprint'].text_blocks:
+        if tb.ocr_ids and all(oid in ocr for oid in tb.ocr_ids):
+            verified_text[tb.id] = _norm_text(''.join(ocr[oid] for oid in tb.ocr_ids))
 
     src_bbs_1 = m1.get('source_bboxes') or {}
     src_bbs_2 = m2.get('source_bboxes') or {}
@@ -1203,77 +1325,50 @@ def build_disjoint_patch_groups(
         if wx1 <= wx0 or wy1 <= wy0:
             continue
 
-        is_tfix = oid in text_fix_ids
-        if not is_tfix and r2 is not None and r2['kind'] == 'text':
-            if r1 is None or _norm_text(r1.get('text', '')) != _norm_text(r2.get('text', '')):
-                if not contains_pictograph(r2.get('text', '')):
-                    is_tfix = True
+        expected = verified_text.get(oid)
+        is_tfix = bool(expected and r2 and r2['kind'] == 'text'
+                       and _norm_text(r2.get('text', '')) == expected
+                       and (r1 is None or _norm_text(r1.get('text', '')) != expected))
         changed_items.append((oid, (wx0, wy0, wx1, wy1), is_tfix))
 
     if not changed_items:
         return []
 
-    # Connected-component union of intersecting windows -> pairwise disjoint `W_k`!
-    n = len(changed_items)
-    parent = list(range(n))
+    # Padding is for measuring antialiasing and shadows. Its intersection with a
+    # neighbour is not evidence that the two changes must be accepted together.
+    # A generated raster/vector replacement, however, must follow its original.
+    owners = {oid: oid for oid, _, _ in changed_items}
 
-    def _find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
+    def root(oid):
+        while owners[oid] != oid:
+            owners[oid] = owners[owners[oid]]
+            oid = owners[oid]
+        return oid
 
-    def _union(i: int, j: int) -> None:
-        ri, rj = _find(i), _find(j)
-        if ri != rj:
-            parent[rj] = ri
+    for oid in owners:
+        native_id = oid.removeprefix('va_solid_').removeprefix('svec-')
+        if native_id in owners:
+            owners[root(oid)] = root(native_id)
+        for measured in (m1, m2):
+            parent = (measured.get('parent_of') or {}).get(oid) or (measured.get('host_of') or {}).get(oid)
+            if parent in owners and ((parent in inv1) != (parent in inv2)):
+                owners[root(oid)] = root(parent)
 
-    # Iteratively merge until all group bounding boxes are pairwise disjoint
-    merged_any = True
-    group_wins = [item[1] for item in changed_items]
-    while merged_any:
-        merged_any = False
-        roots: dict[int, tuple[int, int, int, int]] = {}
-        for idx in range(n):
-            r = _find(idx)
-            win = group_wins[idx]
-            if r not in roots:
-                roots[r] = win
-            else:
-                ow = roots[r]
-                roots[r] = (min(ow[0], win[0]), min(ow[1], win[1]), max(ow[2], win[2]), max(ow[3], win[3]))
-        r_keys = sorted(roots.keys())
-        for a_i in range(len(r_keys)):
-            for b_i in range(a_i + 1, len(r_keys)):
-                ra, rb = r_keys[a_i], r_keys[b_i]
-                if not _windows_disjoint(roots[ra], roots[rb]):
-                    _union(ra, rb)
-                    merged_any = True
-        for idx in range(n):
-            group_wins[idx] = roots[_find(idx)]
+    grouped = {}
+    for oid, window, text_fix in changed_items:
+        owner = root(oid)
+        group = grouped.setdefault(owner, {'window': window, 'object_ids': [], 'has_verified_text_fix': False})
+        left, top, right, bottom = group['window']
+        x0, y0, x1, y1 = window
+        group['window'] = (min(left, x0), min(top, y0), max(right, x1), max(bottom, y1))
+        group['object_ids'].append(oid)
+        group['has_verified_text_fix'] |= text_fix
 
-    grouped: dict[int, dict] = {}
-    for idx, (oid, _, is_tfix) in enumerate(changed_items):
-        r = _find(idx)
-        entry = grouped.setdefault(r, {
-            'window': group_wins[idx],
-            'object_ids': [],
-            'has_verified_text_fix': False,
-        })
-        entry['object_ids'].append(oid)
-        if is_tfix:
-            entry['has_verified_text_fix'] = True
-
-    out_groups: list[dict] = []
-    for seq, (_, g) in enumerate(sorted(grouped.items(), key=lambda kv: (kv[1]['window'][1], kv[1]['window'][0])), 1):
-        wx0, wy0, wx1, wy1 = g['window']
-        out_groups.append({
-            'group_id': f'pg-{seq:02d}',
-            'window': (int(wx0), int(wy0), int(wx1), int(wy1)),
-            'bbox': [float(wx0), float(wy0), float(wx1 - wx0), float(wy1 - wy0)],
-            'object_ids': g['object_ids'],
-            'has_verified_text_fix': bool(g['has_verified_text_fix']),
-        })
+    out_groups = []
+    for seq, group in enumerate(sorted(grouped.values(), key=lambda g: (g['window'][1], g['window'][0])), 1):
+        x0, y0, x1, y1 = group['window']
+        out_groups.append({**group, 'group_id': f'pg-{seq:02d}',
+                           'bbox': [float(x0), float(y0), float(x1 - x0), float(y1 - y0)]})
     return out_groups
 
 
@@ -1435,6 +1530,12 @@ def _merge_accepted_groups_into_state(
         suppressed_text_ids=list(dict.fromkeys(sup_t_merged)),
         discovered_dividers=divs_merged,
     )
+    for oid in accepted_ids:
+        if oid in (m2_orig.get('source_bboxes') or {}):
+            m_merged.setdefault('source_bboxes', {})[oid] = list(m2_orig['source_bboxes'][oid])
+        elif oid not in active_all_ids:
+            m_merged.get('source_bboxes', {}).pop(oid, None)
+
     m_merged['_asset_bundle'] = merged_bundle
     m_merged['extracted_assets'] = merged_assets
 
@@ -1552,22 +1653,60 @@ def verify_and_merge_patch_groups(
     r2_lab = rgb_to_lab(r2)
     tn1_by_id = {str(t['id']): t for t in (m1.get('text_nodes') or [])}
     tn2_by_id = {str(t['id']): t for t in (m2.get('text_nodes') or [])}
-    sh1_by_id = {s.id: s for s in m1['blueprint'].shapes}
-    sh2_by_id = {s.id: s for s in m2['blueprint'].shapes}
-    parent_of1 = m1.get('parent_of') or {}
-    parent_of2 = m2.get('parent_of') or {}
-    styles1 = m1.get('shape_styles') or {}
-    styles2 = m2.get('shape_styles') or {}
-    live_recs_1 = list(b1.assets) + [
-        {'id': n['id'], 'bbox': n['bbox']}
-        for n in ((ir1 or {}).get('nodes') or [])
-        if str(n.get('id', '')).startswith('svec-')
-    ]
-    live_recs_2 = list(b2.assets) + [
-        {'id': n['id'], 'bbox': n['bbox']}
-        for n in ((ir2 or {}).get('nodes') or [])
-        if str(n.get('id', '')).startswith('svec-')
-    ]
+    layout1 = pass1_state.get('office_text_lines') or {}
+    layout2 = pass2_state.get('office_text_lines') or {}
+    source_rows = _source_text_rows(m1['blueprint'], m1.get('anchor_pack')) if layout1 and layout2 else {}
+    layout_regressions = _office_text_regressions(tn1_by_id, tn2_by_id, layout1, layout2, source_rows)
+    previous_spill = _office_card_overflows(m1, layout1, m1.get('anchor_pack'))
+    for tid, spill in _office_card_overflows(m2, layout2, m2.get('anchor_pack')).items():
+        if spill > previous_spill.get(tid, 0) + 1.0:
+            layout_regressions[tid] = f'text_outside_card:{tid}({spill}px)'
+    # A PNG and its native vector representation have the same source identity.
+    # A newly recovered, unrelated picture must not compensate for a lost picture.
+    def live_assets(ir, bundle):
+        live = {str(rec['id']).removeprefix('svec-') for rec in bundle.assets if rec.get('id')}
+        nodes = (ir or {}).get('nodes') or []
+        live.update(n['id'][5:] for n in nodes if str(n.get('id', '')).startswith('svec-'))
+        return live
+
+    lost_assets = live_assets(ir1, b1) - live_assets(ir2, b2)
+    active_shapes = {s.id for s in m2['blueprint'].shapes if s.id not in b2.suppressed_shape_ids}
+    lost_assets = {aid for aid in lost_assets if not (aid.startswith('va_solid_') and aid[9:] in active_shapes)}
+    inventory1 = _collect_object_inventory(m1, b1)
+    inventory2 = _collect_object_inventory(m2, b2)
+    before_errors = np.abs(src_rgb.astype(np.float32) - r1).mean(axis=2)
+    after_errors = np.abs(src_rgb.astype(np.float32) - r2).mean(axis=2)
+    damaged_references = []
+    for oid, old in inventory1.items():
+        if old.get('suppressed'):
+            continue
+        box = (m1.get('source_bboxes') or {}).get(oid) or old['bbox']
+        x, y, width, height = _clip_xywh(box, w, h)
+        crop = np.s_[int(y):int(math.ceil(y + height)), int(x):int(math.ceil(x + width))]
+        before = float(before_errors[crop].mean())
+        if before <= 2.5 and float(after_errors[crop].mean()) > before + 2.5:
+            damaged_references.append((oid, box))
+
+    polarity_regressions = {}
+    for tid, new_text in tn2_by_id.items():
+        if tid in b2.suppressed_text_ids:
+            continue
+        old_text = tn1_by_id.get(tid)
+        src_box = new_text.get('source_text_bbox') or new_text.get('orig_bbox') or new_text['bbox']
+        fg, bg, _, _ = _text_ink_region(src_lab, src_box)
+        if abs(fg - bg) < 14.0:
+            continue
+        sign = 1.0 if fg > bg else -1.0
+        minimum = min(18.0, abs(fg - bg) * 0.5)
+        new_fg, new_bg, _, _ = _text_ink_region(r2_lab, src_box, new_text)
+        after = _visible_text_contrast(new_text, new_fg, new_bg, sign)
+        before = minimum
+        if old_text is not None:
+            old_fg, old_bg, _, _ = _text_ink_region(r1_lab, src_box, old_text)
+            before = _visible_text_contrast(old_text, old_fg, old_bg, sign)
+        if after < minimum and after < min(before, minimum) - 1.0:
+            polarity_regressions[tid] = new_text['bbox']
+
     evaluated: list[dict] = []
     accepted_groups: list[dict] = []
     rejected_groups: list[dict] = []
@@ -1581,12 +1720,16 @@ def verify_and_merge_patch_groups(
             gb = g['bbox']
             wx0, wy0 = max(0, int(math.floor(float(gb[0])))), max(0, int(math.floor(float(gb[1]))))
             wx1, wy1 = min(w, int(math.ceil(float(gb[0]) + float(gb[2])))), min(h, int(math.ceil(float(gb[1]) + float(gb[3]))))
+        for oid in g.get('object_ids', []):
+            for x, y, width, height in [*layout1.get(oid, []), *layout2.get(oid, [])]:
+                wx0, wy0 = min(wx0, math.floor(x)), min(wy0, math.floor(y))
+                wx1, wy1 = max(wx1, math.ceil(x + width)), max(wy1, math.ceil(y + height))
         win = (max(0, wx0), max(0, wy0), min(w, max(wx0 + 1, wx1)), min(h, max(wy0 + 1, wy1)))
         oids = [str(x) for x in (g.get('object_ids') or [])]
         oids_set = set(oids)
 
-        mae_before = float(np.abs(src_rgb[win[1]:win[3], win[0]:win[2]].astype(np.float32) - r1[win[1]:win[3], win[0]:win[2]].astype(np.float32)).mean())
-        mae_after = float(np.abs(src_rgb[win[1]:win[3], win[0]:win[2]].astype(np.float32) - r2[win[1]:win[3], win[0]:win[2]].astype(np.float32)).mean())
+        mae_before = float(before_errors[win[1]:win[3], win[0]:win[2]].mean())
+        mae_after = float(after_errors[win[1]:win[3], win[0]:win[2]].mean())
 
         ov_before_list = compute_sibling_overlaps(m1, b1, window=win)
         ov_after_list = compute_sibling_overlaps(m2, b2, window=win)
@@ -1607,71 +1750,41 @@ def verify_and_merge_patch_groups(
             if oid in tn2_by_id and contains_pictograph(str(tn2_by_id[oid].get('text') or ''))
         )
 
-        # Live Asset Monotonicity Gate (`pass2_dropped_live_assets == 0`)
-        win_xywh = [float(win[0]), float(win[1]), float(win[2] - win[0]), float(win[3] - win[1])]
-        live_1_win = sum(1 for r in live_recs_1 if r.get('bbox') and _inter_area(r['bbox'], win_xywh) >= 0.40 * max(1.0, float(r['bbox'][2]) * float(r['bbox'][3])))
-        live_2_win = sum(1 for r in live_recs_2 if r.get('bbox') and _inter_area(r['bbox'], win_xywh) >= 0.40 * max(1.0, float(r['bbox'][2]) * float(r['bbox'][3])))
-        dropped_live_cnt = max(0, live_1_win - live_2_win)
-        if dropped_live_cnt > 0 and mae_after <= mae_before - 1.5 and any(
-            oid in sh2_by_id and sh2_by_id[oid].geometry != 'rect' for oid in oids_set
-        ):
-            dropped_live_cnt = 0
+        dropped_ids = sorted(lost_assets.intersection(oid.removeprefix('svec-') for oid in oids))
+        dropped_live_cnt = len(dropped_ids)
 
-        # Contrast-polarity gate across patched text nodes & modified text nodes inside `win`
-        # (Use interior geometry-inset coordinates on slanted/rounded pills so exterior white corners never cause false-positive polarity rollbacks!)
-        polarity_inv_cnt = 0
-        for tid_chk, tn2 in tn2_by_id.items():
-            tn1 = tn1_by_id.get(tid_chk)
-            in_group_or_changed = (tid_chk in oids_set) or (
-                _inter_area(tn2['bbox'], win_xywh) > 0.0
-                and (tn1 is None or str(tn2.get('color') or '') != str(tn1.get('color') or ''))
-            )
-            if not in_group_or_changed:
+        # Check each member's own source extent as well as the padded window.
+        # A large improvement at the left edge cannot excuse damage to a member on the right.
+        regressed_ids = []
+        for oid in oids:
+            old = inventory1.get(oid)
+            new = inventory2.get(oid)
+            if old is None or new is None or old.get('suppressed'):
                 continue
-            src_tbb = tn2.get('source_text_bbox') or tn2.get('orig_bbox') or tn2['bbox']
-            rnd_tbb = tn2['bbox']
-            p_sh2 = sh2_by_id.get(parent_of2.get(tid_chk, ''))
-            x_inset = 0.0
-            if p_sh2 is not None and p_sh2.geometry in ('parallelogram', 'homePlate', 'round2DiagRect', 'ellipse', 'roundRect'):
-                if p_sh2.geometry in ('parallelogram', 'homePlate', 'round2DiagRect'):
-                    x_inset = max(4.0, float(p_sh2.adj_px or min(p_sh2.bbox[2] * 0.16, p_sh2.bbox[3] * 0.35)))
-                elif (p_sh2.corner_radius_px or 0.0) >= 8.0 or p_sh2.geometry == 'ellipse':
-                    x_inset = min(12.0, 0.12 * float(rnd_tbb[2]))
-            sx0_p = max(0, int(round(float(src_tbb[0]) + x_inset)))
-            sy0_p = max(0, int(round(float(src_tbb[1]) + 2.0)))
-            sx1_p = min(w, int(round(float(src_tbb[0]) + float(src_tbb[2]) - x_inset)))
-            sy1_p = min(h, int(round(float(src_tbb[1]) + float(src_tbb[3]) - 2.0)))
-            rx0_p = max(0, int(round(float(rnd_tbb[0]) + x_inset)))
-            ry0_p = max(0, int(round(float(rnd_tbb[1]) + 2.0)))
-            rx1_p = min(w, int(round(float(rnd_tbb[0]) + float(rnd_tbb[2]) - x_inset)))
-            ry1_p = min(h, int(round(float(rnd_tbb[1]) + float(rnd_tbb[3]) - 2.0)))
-            if sx1_p - sx0_p < 4 or sy1_p - sy0_p < 4 or rx1_p - rx0_p < 4 or ry1_p - ry0_p < 4:
+            object_box = (m1.get('source_bboxes') or {}).get(oid) or old['bbox']
+            x, y, width, height = _clip_xywh(object_box, w, h)
+            crop = np.s_[int(y):int(math.ceil(y + height)), int(x):int(math.ceil(x + width))]
+            object_before = float(before_errors[crop].mean())
+            object_after = float(after_errors[crop].mean())
+            if object_after > object_before + 2.5:
+                regressed_ids.append(oid)
+
+        # Attribute damage only to a changed object's actual footprint. Padding
+        # shared by independent neighbours must not make their decisions inseparable.
+        for neighbor, box in damaged_references:
+            if neighbor in oids_set:
                 continue
-            L_fg_s, L_bg_s, _ = _lab_otsu_fg_bg(src_lab[sy0_p:sy1_p, sx0_p:sx1_p])
-            if abs(L_fg_s - L_bg_s) >= 14.0:
-                _, L_bg_r, _ = _lab_otsu_fg_bg(r2_lab[ry0_p:ry1_p, rx0_p:rx1_p])
-                if p_sh2 is not None:
-                    p_fill2 = str((styles2.get(p_sh2.id) or {}).get('fill') or p_sh2.fill_color or '')
-                    if len(p_fill2) == 6 and p_fill2.lower() != 'none':
-                        L_bg_shape = float(rgb_to_lab(np.array(hex_to_rgb(p_fill2), dtype=np.float32))[0])
-                        if abs(L_bg_shape - L_bg_s) <= 25.0 and abs(L_bg_r - L_bg_shape) > 18.0:
-                            L_bg_r = L_bg_shape
-                nom_L = float(rgb_to_lab(np.array(hex_to_rgb(str(tn2.get('color') or '1F2937')), dtype=np.float32))[0])
-                nom_delta = nom_L - L_bg_r
-                if (nom_delta * (L_fg_s - L_bg_s)) <= 0.0 or abs(nom_delta) < 12.0:
-                    # Only block if this group actually introduced or worsened the inversion vs Pass-1
-                    was_untouched_bystander = False
-                    if tn1 is not None and str(tn2.get('color') or '') == str(tn1.get('color') or '') and tn2.get('bbox') == tn1.get('bbox'):
-                        p_sh1 = sh1_by_id.get(parent_of1.get(tid_chk, ''))
-                        p_fill1 = str((styles1.get(p_sh1.id) or {}).get('fill') or p_sh1.fill_color or '') if p_sh1 is not None else ''
-                        p_fill2 = str((styles2.get(p_sh2.id) or {}).get('fill') or p_sh2.fill_color or '') if p_sh2 is not None else ''
-                        if p_fill1 == p_fill2:
-                            _, L_bg_r1, _ = _lab_otsu_fg_bg(r1_lab[ry0_p:ry1_p, rx0_p:rx1_p])
-                            nom_d1 = nom_L - L_bg_r1
-                            if (nom_d1 * (L_fg_s - L_bg_s)) <= 0.0 or abs(nom_d1) < 12.0:
-                                was_untouched_bystander = True
-                    if not was_untouched_bystander:
-                        polarity_inv_cnt += 1
+            if any(_inter_area(box, rec['bbox']) > 0.0 for oid in oids
+                   for rec in (inventory1.get(oid), inventory2.get(oid)) if rec):
+                regressed_ids.append(neighbor)
+
+        polarity_ids = [
+            tid for tid, box in polarity_regressions.items()
+            if tid in oids_set or any(_inter_area(box, rec['bbox']) > 0.0 for oid in oids
+                                      for rec in (inventory1.get(oid), inventory2.get(oid)) if rec)
+        ]
+        polarity_inv_cnt = len(polarity_ids)
+        layout_issues = [layout_regressions[oid] for oid in oids if oid in layout_regressions]
 
         has_text_fix = bool(g.get('has_verified_text_fix', False)) and picto_cnt == 0 and polarity_inv_cnt == 0
         mae_ok = (mae_after <= mae_before - 0.5) or (has_text_fix and mae_after <= mae_before + 2.5)
@@ -1685,15 +1798,19 @@ def verify_and_merge_patch_groups(
             and occluded_cnt == 0
             and dropped_live_cnt == 0
             and polarity_inv_cnt == 0
+            and not regressed_ids
+            and not layout_issues
         )
 
-        reasons: list[str] = []
+        reasons: list[str] = list(layout_issues)
         if not mae_ok:
             reasons.append(f'mae_regressed({mae_before:.2f}->{mae_after:.2f})')
         if not overlap_ok:
             reasons.append(f'overlap_violation(before={overlap_before},after={overlap_after},patched={patched_overlap_after})')
         if polarity_inv_cnt > 0:
-            reasons.append('polarity_inversion')
+            reasons.append('polarity_inversion:' + ','.join(sorted(polarity_ids)))
+        if regressed_ids:
+            reasons.append('object_mae_regressed:' + ','.join(regressed_ids))
         if dropped_live_cnt > 0:
             reasons.append(f'dropped_live_asset({dropped_live_cnt})')
         if occluded_cnt > 0:

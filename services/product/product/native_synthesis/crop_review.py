@@ -31,6 +31,7 @@ from .contracts import (
 from .cv_anchors import (
     delta_e_cie2000,
     expand_logo_bbox_cc,
+    matching_logo_bounds,
     hex_to_rgb,
     measure_boundary_de2000,
     rgb_to_hex,
@@ -202,11 +203,74 @@ def merge_crop_patches(*patches: CropRefinementPatch | RefinementPatch | None) -
     )
 
 
+def _text_ink_offset(source, rendered, source_box, color):
+    """Find a small displacement of the same printed strokes in a real Office render."""
+    x, y, w, h = (round(v) for v in source_box)
+    radius = min(8, max(3, h // 4))
+    height, width = source.shape[:2]
+    if w < 15 or h < 9 or min(x, y) < radius or x+w+radius > width or y+h+radius > height:
+        return None
+    src = source[y-radius:y+h+radius, x-radius:x+w+radius]
+    out = rendered[y-radius:y+h+radius, x-radius:x+w+radius]
+    fg = np.frombuffer(bytes.fromhex(color), np.uint8)
+    lum = np.array([0.299, 0.587, 0.114])
+    src_gray = cv2.cvtColor(src, cv2.COLOR_RGB2GRAY)
+    out_gray = cv2.cvtColor(out, cv2.COLOR_RGB2GRAY)
+    contrast = float(np.median(src_gray) - fg @ lum)
+    if abs(contrast) < 35:
+        return None
+    op = cv2.MORPH_BLACKHAT if contrast > 0 else cv2.MORPH_TOPHAT
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    template = cv2.morphologyEx(src_gray, op, kernel)[radius:radius+h, radius:radius+w]
+    candidate = cv2.morphologyEx(out_gray, op, kernel)
+    if np.count_nonzero(template > 30) < 24 or np.count_nonzero(candidate > 30) < 24:
+        return None
+    scores = cv2.matchTemplate(candidate, template, cv2.TM_CCORR_NORMED)
+    _, best, _, (dx, dy) = cv2.minMaxLoc(scores)
+    if best < 0.62 or best - float(scores[radius, radius]) < 0.10:
+        return None
+    return radius - dx, radius - dy
+
+
+def _source_prefers_gradient(src_rgb, shape, style, excluded, flat_rgb) -> bool:
+    """Compare an existing native gradient and a proposed flat color on the same clean surface."""
+    gradient = style.get('fill_gradient') or {}
+    stops = gradient.get('stops') or []
+    if len(stops) < 2:
+        return False
+    x, y, width, height = shape.bbox
+    xs = np.linspace(0.08, 0.92, min(41, max(2, int(width))))
+    ys = np.linspace(0.08, 0.92, min(41, max(2, int(height))))
+    u, v = np.meshgrid(xs, ys)
+    xx, yy = np.floor(x + u * width).astype(int), np.floor(y + v * height).astype(int)
+    inside = (xx >= 0) & (xx < src_rgb.shape[1]) & (yy >= 0) & (yy < src_rgb.shape[0])
+    if shape.geometry == 'ellipse':
+        inside &= (2*u-1)**2 + (2*v-1)**2 < 0.85
+    u, v, xx, yy = u[inside], v[inside], xx[inside], yy[inside]
+    clean = ~excluded[yy, xx]
+    angle = math.radians(float(gradient.get('angle_deg', 0)))
+    dx, dy = math.cos(angle), math.sin(angle)
+    position = 0.5 + ((u-0.5)*dx + (v-0.5)*dy) / (abs(dx) + abs(dy))
+    offsets = [s['offset'] / 100000.0 for s in stops]
+    colors = np.array([hex_to_rgb(s['color']) for s in stops], dtype=float)
+    improvements = []
+    for band in ((0.05, 0.35), (0.65, 0.95)):
+        sample = clean & (position >= band[0]) & (position <= band[1])
+        if sample.sum() < 6:
+            return False
+        observed = np.median(src_rgb[yy[sample], xx[sample]], axis=0)
+        loc = np.median(position[sample])
+        expected = [np.interp(loc, offsets, colors[:, c]) for c in range(3)]
+        improvements.append(np.abs(observed - flat_rgb).mean() - np.abs(observed - expected).mean())
+    return min(improvements) >= -2 and np.mean(improvements) > 2
+
+
 def run_deterministic_auto_repairs(
     src_rgb: np.ndarray,
     pass1_state: dict,
     failing_regions: list[FailingRegion],
     anchor_pack: CVAnchorPack | None,
+    *, office_render: np.ndarray | None = None,
 ) -> tuple[CropRefinementPatch, dict]:
     """Phase 5B Step 1: Deterministic 0-VLM repairs for clipped edges, low-contrast/hollowed icons,
     high-MAE childless badges, `fg_ink_mask` surface fill errors, and sibling overlaps."""
@@ -289,7 +353,7 @@ def run_deterministic_auto_repairs(
                     continue
                 if va.asset_kind == 'logo':
                     exp_bb = expand_logo_bbox_cc(src_rgb, va.bbox)
-                    if pack is not None and pack.theme.master_logo_bbox and _inter_area(exp_bb, pack.theme.master_logo_bbox) > 0:
+                    if pack is not None and matching_logo_bounds(exp_bb, pack.theme.master_logo_bbox):
                         mb = pack.theme.master_logo_bbox
                         ux0, uy0 = min(exp_bb[0], mb[0]), min(exp_bb[1], mb[1])
                         ux1, uy1 = max(exp_bb[0] + exp_bb[2], mb[0] + mb[2]), max(exp_bb[1] + exp_bb[3], mb[1] + mb[3])
@@ -394,7 +458,7 @@ def run_deterministic_auto_repairs(
                         resolved_trigs.add('high_object_visual_error')
                         continue
 
-                    if fill_de >= 8.0:
+                    if fill_de >= 8.0 and not _source_prefers_gradient(src_rgb, sh, styles.get(sh.id, {}), sh_excl_b, med_rgb):
                         true_hex = rgb_to_hex(med_rgb)
                         _upsert_shape_patch(sh.id, fill_color=true_hex)
                         repair_log.append(f'auto_resample_fill:{sh.id}->{true_hex}')
@@ -418,7 +482,8 @@ def run_deterministic_auto_repairs(
                     sp_fields['anchor_id'] = anc_sh.id
                     sp_fields['bbox'] = list(anc_sh.source_bbox)
                 if cnt >= min_clean_px and float(delta_e_cie2000(med_lab, cur_lab)) >= 8.5 and sh.fill_mode != 'none':
-                    sp_fields['fill_color'] = rgb_to_hex(med_rgb)
+                    if not _source_prefers_gradient(src_rgb, sh, styles.get(sh.id, {}), sh_excl, med_rgb):
+                        sp_fields['fill_color'] = rgb_to_hex(med_rgb)
                 if sp_fields:
                     _upsert_shape_patch(sh.id, **sp_fields)
                     repair_log.append(f'auto_shape_patch:{sh.id}')
@@ -588,6 +653,22 @@ def run_deterministic_auto_repairs(
             remaining_regions.append(rem_reg)
         else:
             repaired_region_ids.append(reg.region_id)
+
+    if office_render is not None and office_render.shape == src_rgb.shape:
+        office_lines = pass1_state.get('office_text_lines') or {}
+        for tid, text_node in tn_by_id.items():
+            ink_box = text_node.get('source_text_bbox')
+            color = str(text_node.get('color') or '').lstrip('#')
+            if (tid in text_patches or not office_lines.get(tid) or not ink_box
+                    or len(color) != 6 or any(c not in '0123456789abcdefABCDEF' for c in color)):
+                continue
+            offset = _text_ink_offset(src_rgb, office_render, ink_box, color)
+            if offset:
+                x, y, tw, th = text_node['bbox']
+                dx, dy = offset
+                if 0 <= x+dx <= w-tw and 0 <= y+dy <= h-th:
+                    _upsert_text_patch(tid, bbox=[x+dx, y+dy, tw, th])
+                    repair_log.append(f'align_office_text_ink:{tid}')
 
     any_repairs = bool(asset_patches or added_assets or shape_patches or text_patches or dropped_ids)
     patch_out = CropRefinementPatch(

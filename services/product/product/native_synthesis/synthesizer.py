@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import copy
+import os
 from pathlib import Path
 import shutil
+from tempfile import NamedTemporaryFile
 
-from ..materialize import write
+from ..materialize import digest, write
 from .contracts import AssetBundle, NativeShapeSpec, NativeSlideBlueprint
 
 
@@ -207,6 +209,41 @@ def _unpack_asset_bundle(
     return assets_list, suppressed_shapes, suppressed_texts, dividers
 
 
+def _stage_source(source: Path, expected_sha: str, directory: Path) -> Path:
+    """Keep earlier IRs' source references intact when two inputs share a filename."""
+    preferred = directory / source.name
+    if not source.is_file():
+        source = preferred
+    if digest(source) != expected_sha:
+        raise ValueError('source image does not match its declared SHA-256')
+    if source.resolve() == preferred.resolve():
+        return preferred
+    candidates = (preferred, directory / f'source-{expected_sha}{source.suffix}')
+    for candidate in candidates:
+        if candidate.is_file() and digest(candidate) == expected_sha:
+            return candidate
+    with NamedTemporaryFile(dir=directory, prefix='.source-', delete=False) as handle:
+        staged = Path(handle.name)
+    try:
+        shutil.copyfile(source, staged)
+        if digest(staged) != expected_sha:
+            raise ValueError('source image changed while copying')
+        for candidate in candidates:
+            try:
+                # Publish complete bytes atomically without replacing an older binding.
+                if os.name == 'nt':
+                    staged.rename(candidate)
+                else:
+                    os.link(staged, candidate)
+                return candidate
+            except FileExistsError:
+                if digest(candidate) == expected_sha:
+                    return candidate
+        raise ValueError('bundled source already exists with a different SHA-256')
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def synthesize_slide_ir(
     source_path: str | Path,
     source_sha256: str,
@@ -218,17 +255,13 @@ def synthesize_slide_ir(
     ocr_lines: list[dict] | None = None,
     out_dir: str | Path = '.',
     asset_bundle: AssetBundle | dict | None = None,
+    layout_data: dict | None = None,
 ) -> tuple[dict, Path]:
     """Assemble validated SlideIR 0.1 JSON via topological DFS over the unified
     `shapes | host_photos` DAG without mutating `measured` or `extracted_assets`."""
-    del ocr_lines  # Preserved for backward-compatible signature
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
-    src_p = Path(source_path)
-    if src_p.is_file():
-        dst_src = out_root / src_p.name
-        if not dst_src.exists():
-            shutil.copy2(src_p, dst_src)
+    staged_source = _stage_source(Path(source_path), source_sha256, out_root)
 
     cw, ch = int(image_size[0]), int(image_size[1])
     eff_bundle = asset_bundle if asset_bundle is not None else measured.get('_asset_bundle')
@@ -277,7 +310,8 @@ def synthesize_slide_ir(
     # Build unified `host_of` DAG over `shapes | host_photos`
     raw_host_map: dict[str, str] = {}
     raw_parent_of: dict[str, str] = dict(measured.get('parent_of') or {})
-    if measured.get('host_of'):
+    has_measured_hosts = measured.get('host_of') is not None or measured.get('parent_of') is not None
+    if measured.get('host_of') is not None:
         raw_host_map.update(measured['host_of'])
     else:
         raw_host_map.update(raw_parent_of)
@@ -296,11 +330,17 @@ def synthesize_slide_ir(
         return None
 
     host_of: dict[str, str | None] = {}
+    measured_shape_ids = {s.id for s in bp.shapes}
     for s in local_shapes:
-        host_of[s.id] = _resolve_valid_host(s.id, s.host_id or s.parent_id)
+        # An unassigned measured object is a root. Only new dividers and legacy
+        # inputs lacking a containment result need their blueprint parent.
+        fallback = None
+        if not has_measured_hosts or s.id not in measured_shape_ids:
+            fallback = s.host_id or s.parent_id
+        host_of[s.id] = _resolve_valid_host(s.id, fallback)
     for a in assets_list:
         bp_va = bp_va_by_id.get(a['id'])
-        fb_p = bp_va.parent_id if bp_va is not None else None
+        fb_p = bp_va.parent_id if bp_va is not None and not has_measured_hosts else None
         host_of[a['id']] = _resolve_valid_host(a['id'], fb_p)
     for tn in local_texts:
         host_of[tn['id']] = _resolve_valid_host(tn['id'])
@@ -324,9 +364,6 @@ def synthesize_slide_ir(
         s_area = max(1.0, float(s.bbox[2]) * float(s.bbox[3]))
         cur_h = host_of.get(s.id)
         cur_area = _host_area(cur_h)
-        if s.host_id and s.host_id in photo_ids and _host_area(s.host_id) < cur_area:
-            host_of[s.id] = s.host_id
-            continue
         for ph in photos_sorted_small_first:
             pbox = ph['bbox']
             p_area = max(1.0, float(pbox[2]) * float(pbox[3]))
@@ -405,7 +442,7 @@ def synthesize_slide_ir(
                 return (0, -area, float(s.bbox[1]), float(s.bbox[0]))
             if s.role == 'divider_line' or s.geometry == 'line':
                 return (6, -area, float(s.bbox[1]), float(s.bbox[0]))
-            if _is_photo_descendant(obj_id) or s.host_id in photo_ids or s.id.startswith('sh_ppill_'):
+            if _is_photo_descendant(obj_id) or s.id.startswith('sh_ppill_'):
                 return (4, -area, float(s.bbox[1]), float(s.bbox[0]))
             if s.role == 'connector_arrow':
                 return (5, 0.0, float(s.bbox[1]), float(s.bbox[0]))
@@ -508,6 +545,12 @@ def synthesize_slide_ir(
                 child_ref = _emit_subtree(ck, cid)
                 if child_ref:
                     sub_members.append(child_ref)
+            if (s.id in measured.get('source_panel_ids', ()) and host_of.get(s.id) is None
+                    and len(sub_members) >= 3):
+                # The surrounding border is an independent slide decoration.
+                gid = _alloc_group_id(f'ui-{s.id}')
+                ir_groups.append({'id': gid, 'member_ids': sub_members[1:]})
+                return gid
             if len(sub_members) >= 2:
                 gid = _alloc_group_id(f'grp-{s.id}')
                 ir_groups.append({'id': gid, 'member_ids': sub_members})
@@ -734,7 +777,7 @@ def synthesize_slide_ir(
     bg_color = str(bg_result.get('color') or 'FFFFFF').lstrip('#').upper()
     ir = {
         'schema_version': '0.1',
-        'source_image': Path(source_path).name,
+        'source_image': staged_source.name,
         'source_sha256': source_sha256,
         'canvas': {
             'source_px': [cw, ch],
@@ -752,6 +795,8 @@ def synthesize_slide_ir(
         'groups': verified_groups,
         'unresolved_evidence_ids': [],
     }
+    from .data_graphics import promote_data_graphics
+    promote_data_graphics(ir, bp, layout_data, ocr_lines, staged_source)
     ir_path = out_root / 'slideir.json'
     write(ir_path, ir)
     return ir, ir_path

@@ -35,11 +35,17 @@ export async function compose(files, outputRoot, {exportBatchSize=0}={}) {
   const rt = await runtime();
   const { Presentation, PresentationFile } = rt.api;
   const stamp = new Date().toISOString().replace(/[:.]/g,'-') + '-' + randomUUID().slice(0,8);
-  const buildDir = path.join(ROOT, '.build', 'compose-' + stamp);
-  const output = path.join(path.resolve(outputRoot ?? path.join(ROOT, 'outputs')), stamp);
+  const destination = path.resolve(outputRoot ?? path.join(ROOT, 'outputs'));
+  const relative = path.relative(ROOT, destination);
+  const external = path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep);
+  // An explicit external destination is the workspace for that export. Stage the candidate and
+  // its private receipt there so the finalizer can keep every file within the same real boundary.
+  const workspace = external ? destination : ROOT;
+  const buildDir = path.join(workspace, '.build', 'compose-' + stamp);
+  const output = path.join(destination, stamp);
   await fs.mkdir(buildDir, {recursive:true});
   await fs.mkdir(output, {recursive:true});
-  const validationFile = path.join(buildDir, 'validation.json');
+  const validationFile = path.join(workspace, '.build', 'compose-' + stamp + '.validation.json');
   let finalInfo, final, previewDir, compareDir, exportReceipt, pages, compare;
   try {
     const presentation = Presentation.create({slideSize:{width:tw,height:th}});
@@ -62,7 +68,7 @@ export async function compose(files, outputRoot, {exportBatchSize=0}={}) {
     const tableOwners = loaded.flatMap(({ir}, index) => ir.nodes.some(n=>n.type==='table') ? [index+1] : []);
     const chartOwners = loaded.flatMap(({ir}, index) => ir.nodes.some(n=>n.type==='chart') ? [index+1] : []);
     const declaredFonts=[...new Set(loaded.flatMap(({ir})=>declaredFontFamilies(ir)))];
-    await finalizePresentation({workspaceDir:ROOT,candidatePath:candidate,finalPath:final,pythonExecutable:rt.python,
+    await finalizePresentation({workspaceDir:workspace,candidatePath:candidate,finalPath:final,pythonExecutable:rt.python,
       explicitTotalSlideCount:loaded.length,requiredNativeTableOwnerSlides:tableOwners,
       requiredNativeChartOwnerSlides:chartOwners,materializeLiteralChartWorkbooks:true,
       integrityValidatorPath:path.join(rt.skill,'container_tools/inspect_presentation_package_integrity.py'),

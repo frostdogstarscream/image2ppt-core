@@ -1,0 +1,231 @@
+"""Source-bounded reconstruction of faint artwork, UI screenshots and section frames."""
+from pathlib import Path
+import sys
+
+import cv2
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from product.native_synthesis.asset_cutout import _extract_icon_zero_clip, _select_seed_components, _trim_photo_border_bands
+from product.native_synthesis.blueprint import has_visible_ellipse_surface, sanitize_blueprint
+from product.native_synthesis.clean_canvas import _band_smooth_fill_large_holes, _compute_scenic_text_halo_mask, build_clean_background
+from product.native_synthesis.contracts import CropRefinementPatch, CVAnchorPack, FailingRegion, NativeSlideBlueprint
+from product.native_synthesis.crop_review import run_deterministic_auto_repairs
+from product.native_synthesis.cv_anchors import dark_banner_surface_bbox, rgb_to_lab
+from product.native_synthesis.one_shot_review import apply_refinement_patch
+from product.native_synthesis.style_measure import solve_style_and_layout
+
+
+def test_screenshot_anchor_does_not_take_another_cards_text():
+    original = [170, 35, 275, 250]
+    plan = NativeSlideBlueprint(
+        shapes=[dict(id='sidebar', role='card', bbox=[5, 35, 150, 250])],
+        visual_assets=[dict(id='screen', asset_kind='embedded_ui', bbox=original, anchor_id='screen-region')],
+        text_blocks=[dict(id='editable', parent_id='sidebar', ocr_ids=['left'], bbox=[30, 75, 85, 20])],
+    )
+    pack = CVAnchorPack(image_size=(500, 320), anchors=[dict(id='screen-region', source_bbox=[5, 35, 440, 250])])
+    lines = [dict(id='left', text='Funding', bbox=[30, 75, 85, 20]), dict(id='inside', text='Funding', bbox=[200, 75, 85, 20])]
+    result = sanitize_blueprint(plan, lines, pack.image_size, anchor_pack=pack)
+    assert result.visual_assets[0].bbox == original
+    assert result.visual_assets[0].anchor_id is None
+    assert [o.ocr_ids for o in result.text_blocks] == [['left']]
+
+
+def test_container_bounds_stay_on_their_own_row_and_visible_header_surface():
+    plan = NativeSlideBlueprint(shapes=[
+        dict(id='row1', role='outer_group_frame', bbox=[20, 20, 380, 60], grid_group='rows', anchor_id='cross-row'),
+        dict(id='row2', role='outer_group_frame', bbox=[20, 93, 380, 60], grid_group='rows'),
+        dict(id='header', role='header_pill', bbox=[25, 180, 260, 44], anchor_id='header-ink'),
+        dict(id='good', role='section_tag', bbox=[31, 251, 190, 38], anchor_id='true-edge'),
+    ])
+    pack = CVAnchorPack(image_size=(420, 300), anchors=[
+        dict(id='cross-row', source_bbox=[20, 20, 380, 133]),
+        dict(id='header-ink', source_bbox=[55, 187, 195, 28]),
+        dict(id='true-edge', source_bbox=[35, 254, 182, 32]),
+    ])
+    rgb = np.full((300, 420, 3), 250, dtype=np.uint8)
+    rgb[180:224, 25:285] = [35, 87, 172]
+    rgb[254:286, 35:217] = [75, 107, 141]
+    result = sanitize_blueprint(plan, [], pack.image_size, src_rgb=rgb, anchor_pack=pack)
+    shapes = {shape.id: shape for shape in result.shapes}
+    assert shapes['row1'].bbox == [20, 20, 380, 60] and shapes['row1'].anchor_id is None
+    assert shapes['header'].bbox == [25, 180, 260, 44] and shapes['header'].anchor_id is None
+    assert shapes['good'].bbox == [35, 254, 182, 32] and shapes['good'].anchor_id == 'true-edge'
+
+
+def test_dark_header_uses_two_source_edges_but_leaves_neighboring_cards_and_sloping_edges_alone():
+    source = np.full((160, 440, 3), 246, np.uint8)
+    box = [30, 40, 365, 65]
+    source[43:98, 30:395] = [15, 44, 78]
+    for x in range(50, 202, 12):
+        source[57:80, x:x+5] = 247
+    plan = NativeSlideBlueprint(shapes=[
+        dict(id='header', role='banner', geometry='round2SameRect', bbox=box, anchor_id='dark-edge'),
+        dict(id='neighbor', role='card', geometry='rect', bbox=[30, 111, 365, 32]),
+    ])
+    pack = CVAnchorPack(image_size=(440,160), anchors=[dict(id='dark-edge', source_bbox=box,
+                        category_hint='pill_or_banner', surface_polarity='dark', geometry_hint='roundRect')])
+    measured = solve_style_and_layout(source, pack, plan, [], {})
+    header = next(s for s in measured['blueprint'].shapes if s.id=='header')
+    assert header.bbox == measured['source_bboxes']['header'] == [30, 43, 365, 55]
+    assert header.geometry == 'round2SameRect'
+
+    attached = source.copy()
+    attached[98:131, 130:395] = [22, 54, 85]
+    assert dark_banner_surface_bbox(rgb_to_lab(attached), box) == box
+    slanted = source.copy()
+    for x in range(30, 395):
+        slanted[88 + (x-30)//35:106, x] = 246
+    assert dark_banner_surface_bbox(rgb_to_lab(slanted), box) == box
+    assert dark_banner_surface_bbox(rgb_to_lab(source), [30, 43, 365, 55]) == [30, 43, 365, 55]
+
+
+def test_weak_ellipse_is_preserved_but_gradient_without_a_disc_is_rejected():
+    canvas = np.full((180, 240, 3), [242, 247, 253], dtype=np.uint8)
+    box = [50, 30, 110, 110]
+    cv2.circle(canvas, (105, 85), 55, (231, 238, 249), -1)
+    cv2.circle(canvas, (105, 85), 17, (41, 102, 181), 3)
+    assert has_visible_ellipse_surface(rgb_to_lab(canvas), box)
+    plan = NativeSlideBlueprint(shapes=[dict(id='pad', role='circle_badge', geometry='ellipse', bbox=box)])
+    assert [s.id for s in sanitize_blueprint(plan, [], (240, 180), src_rgb=canvas).shapes] == ['pad']
+    gradient = np.repeat(np.linspace(185, 241, 240, dtype=np.uint8)[None, :, None], 180, axis=0)
+    gradient = np.repeat(gradient, 3, axis=2)
+    assert not has_visible_ellipse_surface(rgb_to_lab(gradient), box)
+
+
+def test_high_confidence_ocr_is_preserved_in_all_blueprint_correction_fields():
+    plan = NativeSlideBlueprint(
+        text_blocks=[
+            dict(id='body', ocr_ids=['one'], bbox=[10, 10, 80, 18], explicit_text='专属资源', ocr_correction='专属资源'),
+            dict(id='uncertain', ocr_ids=['two'], bbox=[10, 60, 120, 18]),
+        ],
+        ocr_corrections=[dict(ocr_id='one', corrected_text='专属资源'), dict(ocr_id='two', corrected_text='Road map')],
+    )
+    lines = [dict(id='one', text='专属系源', bbox=[10, 10, 80, 18], score=.999),
+             dict(id='two', text='Rood map', bbox=[10, 60, 120, 18], score=.81)]
+    result = sanitize_blueprint(plan, lines, (320, 180))
+    assert [(c.ocr_id, c.corrected_text) for c in result.ocr_corrections] == [('two', 'Road map')]
+    assert result.text_blocks[0].explicit_text == '专属系源'
+    assert result.text_blocks[0].ocr_correction is None
+    assert plan.text_blocks[0].explicit_text == '专属资源'
+
+
+def test_pale_artwork_is_not_severed_by_a_mostly_empty_row():
+    canvas = np.full((99, 451, 3), 254, np.uint8)
+    cv2.line(canvas, (5, 85), (444, 85), (205, 225, 248), 2)
+    cv2.rectangle(canvas, (148, 21), (187, 84), (191, 222, 247), 2)
+    cv2.line(canvas, (187, 33), (285, 78), (205, 225, 248), 2)
+    _, x, y, w, h = _trim_photo_border_bands(canvas)
+    assert (x, y, w, h) == (0, 0, 451, 99)
+
+
+def test_detached_rays_inside_anchor_are_kept_without_picking_up_neighboring_marks():
+    mask = np.zeros((100, 120), bool)
+    mask[36:75, 34:64] = True
+    mask[21:29, 47:51] = True
+    mask[15:21, 73:77] = True
+    result = _select_seed_components(mask, (49, 58), max_gap=14, confirmed_box=(24, 16, 67, 82))
+    assert result[21:29, 47:51].all()
+    assert not result[15:21, 73:77].any()
+
+
+def test_white_icon_on_dark_header_keeps_verified_rays_and_excludes_nearby_marks():
+    rgb = np.full((150, 320, 3), 252, np.uint8)
+    rgb[22:130, 12:308] = [65, 105, 187]
+    cv2.ellipse(rgb, (83, 92), (22, 22), 0, 180, 360, (255, 255, 255), 4)
+    cv2.rectangle(rgb, (59, 95), (107, 102), (255, 255, 255), -1)
+    cv2.line(rgb, (83, 52), (83, 61), (255, 255, 255), 3)
+    cv2.line(rgb, (73, 41), (73, 47), (255, 255, 255), 3)
+    plan = NativeSlideBlueprint(
+        shapes=[dict(id='header', role='header_pill', geometry='rect', bbox=[12, 22, 296, 108])],
+        visual_assets=[dict(id='icon', asset_kind='icon', parent_id='header', bbox=[47, 50, 72, 67],
+                            merge_anchor_ids=['dome', 'ray'])],
+    )
+    def alpha_for(icon):
+        rgba, (x, y, w, h), _ = _extract_icon_zero_clip(
+            rgb, rgb_to_lab(rgb), icon, plan, {'icon': 'header'}, {'header': plan.shapes[0]},
+            {'header': {'fill': '4169BB'}}, np.zeros(rgb.shape[:2], bool), [], [],
+        )
+        alpha = np.zeros(rgb.shape[:2], np.uint8)
+        alpha[y:y+h, x:x+w] = rgba[..., 3]
+        return alpha
+
+    verified = alpha_for(plan.visual_assets[0])
+    assert (verified[52:62, 83] > 200).all()
+    assert not verified[40:47, 72:75].any()
+    unverified = alpha_for(plan.visual_assets[0].model_copy(update={'merge_anchor_ids': []}))
+    assert not unverified[52:62, 83].any()
+
+
+def test_unrelated_repairs_preserve_measured_gradient_and_solid_resample_requires_pixel_evidence():
+    rgb = np.full((160, 460, 3), 249, np.uint8)
+    blue, cyan = (4, 72, 158), (45, 185, 245)
+    rgb[28:88, 20:390] = np.linspace(blue, cyan, 370)[None].round().astype(np.uint8)
+    plan = NativeSlideBlueprint(shapes=[
+        dict(id='header', role='header_pill', geometry='rect', bbox=[20, 28, 370, 60],
+             fill_color='09549F', fill_mode='linear_gradient', gradient_angle_deg=0),
+        dict(id='other', role='accent_bar', bbox=[30, 120, 160, 8], fill_color='DDDDDD'),
+    ])
+    pack = CVAnchorPack(image_size=(460, 160))
+    solved = solve_style_and_layout(rgb, pack, plan, [], {})
+    active = solved['shape_styles']['header']['fill_gradient']
+    assert active['stops'][0]['color'] != active['stops'][-1]['color']
+    unrelated = CropRefinementPatch(verdict='REVISE', shape_patches=[dict(id='other', fill_color='F9F9F9')])
+    updated, _ = apply_refinement_patch(rgb, solved, unrelated, [], {}, anchor_pack=pack)
+    assert updated['shape_styles']['header']['fill_gradient'] == active
+
+    failure = FailingRegion(region_id='r', bbox=plan.shapes[0].bbox, object_ids=['header'],
+                            triggers=['high_object_visual_error'], mae=30)
+    patch, _ = run_deterministic_auto_repairs(rgb, solved, [failure], pack)
+    assert not any(p.id == 'header' and p.fill_color for p in patch.shape_patches)
+    flat = rgb.copy()
+    flat[28:88, 20:390] = [45, 185, 245]
+    patch, _ = run_deterministic_auto_repairs(flat, solved, [failure], pack)
+    assert any(p.id == 'header' and p.fill_color == '2DB9F5' for p in patch.shape_patches)
+
+
+def test_large_scenic_text_keeps_the_horizon_outside_its_strokes():
+    img = np.full((220, 440, 3), [223, 238, 254], np.uint8)
+    img[141:] = [203, 229, 250]
+    cv2.rectangle(img, (115, 68), (138, 128), [13, 43, 96], -1)
+    mask = _compute_scenic_text_halo_mask(img, rgb_to_lab(img), [95, 45, 210, 91], 91)
+    assert mask[75:127, 119:133].all()
+    assert not mask[141:147, 113:141].any()
+
+
+def test_flat_band_infill_does_not_flatten_visible_local_color_step_at_hole():
+    back = np.full((240, 560, 3), [218, 236, 252], np.uint8)
+    back[119:124] = [192, 222, 245]
+    mask = np.zeros(back.shape[:2], bool)
+    mask[78:173, 100:448] = True
+    input_rgb = back.copy()
+    input_rgb[mask] = 32
+    filled, remaining = _band_smooth_fill_large_holes(input_rgb, mask, mask)
+    assert remaining[121, 104]
+    assert np.array_equal(filled[121, 98], back[121, 98])
+    uniform = np.full_like(back, [218, 236, 252])
+    covered = uniform.copy()
+    covered[mask] = 32
+    restored, remaining = _band_smooth_fill_large_holes(covered, mask, mask)
+    assert not remaining.any() and np.array_equal(restored, uniform)
+
+
+def test_declared_scenery_survives_object_growth_and_model_dilation(tmp_path):
+    image = np.full((220, 430, 3), 250, np.uint8)
+    for start in range(0, 30, 7):
+        cv2.line(image, (0, 157+start), (260, 125+start), (208, 228, 247), 3)
+    image[78:133, 24:385] = [56, 109, 172]
+    plan = NativeSlideBlueprint(
+        background=dict(mode='scenery_cleanplate', scenery_keep_bboxes=[[0, 115, 320, 84]]),
+        shapes=[dict(id='banner', bbox=[24, 78, 361, 55], role='banner')],
+    )
+    def fill(rgb, mask):
+        output = rgb.copy()
+        output[mask] = 250
+        return output
+    result = build_clean_background(image, plan, {}, [], tmp_path, lama_client=fill,
+                                    masks={'static_master_mask': np.zeros(image.shape[:2], bool)})
+    clean = np.array(Image.open(tmp_path / result['asset_path']).convert('RGB'))
+    assert np.array_equal(clean[143:196, :300], image[143:196, :300])
+    assert np.linalg.norm(clean[125, 150].astype(float) - image[125, 150]) > 30

@@ -15,6 +15,17 @@ function fixture() {
     nodes:[{id:'title',type:'text',bbox:[20,20,500,80],z:1,evidence_ids:['ev-title'],text:'收入增长 18%',font:{latin:'Arial',ea:'Microsoft YaHei',size_pt:24},color:'222222'}]};
 }
 
+test('plain single-line labels retain finite native tracking separately from paragraph styles',()=>{
+  const ir=fixture(), label=ir.nodes[0];
+  label.character_spacing_pt=1.25;
+  assert.doesNotThrow(()=>validateIR(ir));
+  label.character_spacing_pt=Infinity;
+  assert.throws(()=>validateIR(ir),/字距/);
+  label.character_spacing_pt=1;
+  label.runs=[{text:label.text,bold:true}];
+  assert.throws(()=>validateIR(ir),/字距/);
+});
+
 test('paragraphs preserve independent styles with matching source evidence',()=>{
   const x=fixture(),n=x.nodes[0];
   n.text='第一行\n第二行'; x.evidence[0].text=n.text;

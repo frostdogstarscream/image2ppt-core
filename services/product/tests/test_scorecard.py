@@ -1,10 +1,45 @@
 import io
+import json
 import zipfile
+import xml.etree.ElementTree as ET
 
 import numpy as np
 from PIL import Image
 
 from product import scorecard
+
+
+def test_ocr_column_separators_require_all_adjacent_labels_in_order():
+    labels = [
+        {'class': 'text', 'name': 'first', 'text': '资料查询', 'bbox': [10, 20, 60, 20]},
+        {'class': 'text', 'name': 'second', 'text': '数据分析', 'bbox': [80, 20, 60, 20]},
+        {'class': 'text', 'name': 'third', 'text': '督查督办', 'bbox': [150, 20, 60, 20]},
+    ]
+    source = [{'text': '丨资料查询丨数据分析丨督查督办', 'bbox': [5, 18, 212, 25]}]
+    assert scorecard.text_metrics(labels, source)['matched_lines'] == 1
+    assert scorecard.text_metrics(labels[:-1], source)['matched_lines'] == 0
+    swapped = [dict(labels[0], bbox=labels[1]['bbox']), dict(labels[1], bbox=labels[0]['bbox']), labels[2]]
+    assert scorecard.text_metrics(swapped, source)['matched_lines'] == 0
+
+
+def test_visible_chart_labels_follow_axis_order_and_display_format():
+    xml = f"""<c:chart xmlns:c="{scorecard.NS['c']}"><c:plotArea><c:barChart>
+      <c:barDir val="bar"/><c:ser><c:cat><c:strRef><c:strCache>
+      <c:pt idx="0"><c:v>第一项</c:v></c:pt><c:pt idx="1"><c:v>第二项</c:v></c:pt>
+      </c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache>
+      <c:pt idx="0"><c:v>0.35</c:v></c:pt><c:pt idx="1"><c:v>#N/A</c:v></c:pt>
+      </c:numCache></c:numRef></c:val></c:ser><c:dLbls><c:showVal val="1"/>
+      <c:numFmt formatCode="0%"/></c:dLbls></c:barChart><c:catAx><c:scaling>
+      <c:orientation val="maxMin"/></c:scaling></c:catAx></c:plotArea></c:chart>"""
+    node = ET.fromstring(f'<root xmlns:c="{scorecard.NS["c"]}" xmlns:r="{scorecard.NS["r"]}"><c:chart r:id="rId1"/></root>')
+    def labels(source):
+        with zipfile.ZipFile(io.BytesIO(), 'w') as package:
+            package.writestr('chart.xml', source)
+            return scorecard._bar_chart_labels(package, {'rId1':'chart.xml'}, node, {'name':'bars','bbox':[0,0,100,100]})
+    fields = labels(xml)
+    assert [(v['text'], v['bbox'][1]) for v in fields] == [('第一项',0),('35%',0),('第二项',50)]
+    hidden = xml.replace('showVal val="1"', 'showVal val="0"').replace('<c:catAx>', '<c:catAx><c:delete val="1"/>')
+    assert labels(hidden) == []
 
 P = 'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" ' \
     'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' \
@@ -145,3 +180,67 @@ def test_ciede2000_reference_pairs():
     lab1 = np.array([[50.0, 2.6772, -79.7751], [50.0, 3.1571, -77.2803], [50.0, 2.8361, -74.0200]])
     lab2 = np.array([[50.0, 0.0, -82.7485], [50.0, 0.0, -82.7485], [50.0, 0.0, -82.7485]])
     np.testing.assert_allclose(scorecard.ciede2000(lab1, lab2), [2.0425, 2.8615, 3.4412], atol=1e-4)
+
+
+def test_overlapping_pictures_only_hide_text_where_they_are_opaque(tmp_path):
+    _, source = _source(tmp_path)
+    deck = tmp_path / 'cover.pptx'
+    label = _sp('label', 10, 10, 80, 20, 'Title')
+    overlay = _pic('rC', 'overlay', 10, 10, 80, 20)
+    pixels = np.full((20, 80, 4), 255, np.uint8)
+    pixels[:, :40, 3] = 0
+    build_pptx(deck, (200, 100), [label, overlay], {'rC': _png(pixels)})
+    visible = scorecard.score_page(source, deck, render_path=source)['exploded_view']
+    assert visible['occluded_text_names'] == ['label']  # frame overlap alone
+    assert not visible.get('fully_covered_text_names') and not visible['render_hidden_text_names']
+
+    other_half = _pic('rL', 'left-overlay', 10, 10, 40, 20)
+    build_pptx(deck, (200, 100), [label, overlay, other_half],
+               {'rC': _png(pixels), 'rL': _png(np.full((20, 40, 4), 255, np.uint8))})
+    covered = scorecard.inspect_pptx(deck, (200, 100))['exploded_view']
+    assert covered['fully_covered_text_names'] == ['label']
+
+
+def test_delivery_rejects_wrong_label_and_equal_brightness_color_change(tmp_path):
+    from product.materialize import digest
+    from product.runtime.independent_review import audit_is_current, run_delivery_audit
+    from product.runtime.service import RuntimeService
+    from product.runtime.state import RuntimeState
+
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    source = inputs / 'source.png'
+    Image.new('RGB', (200, 100), (255, 0, 0)).save(source)
+    Image.new('RGB', (200, 100), (0, 130, 0)).save(tmp_path / 'page-01-before.png')
+    deck = tmp_path / 'result.pptx'
+    build_pptx(deck, (200, 100), [_sp('status', 4, 8, 80, 20, 'AXYZ')], {})
+    (tmp_path / 'request.json').write_text(json.dumps({'sources': [source.name]}))
+    ocr = tmp_path / 'ocr.json'
+    # With 75 misses in 1,100 lines, recomputing the rate from 50 saved examples
+    # would incorrectly put it above the 95% delivery threshold.
+    lines = [{'text': text, 'bbox': [4, 8, 80, 20]} for text in ['ABCD'] * 75 + ['AXYZ'] * 1025]
+    ocr.write_text(json.dumps({'lines': lines}))
+    current = {'pages': [{'snapshot': {'path': str(source), 'source_sha256': digest(source)}}],
+               'ocr': {'1': str(ocr)}, 'composition': {'artifacts': {'pptx': str(deck)},
+               'files': {str(deck): digest(deck)}, 'office': {'office_directory': str(tmp_path)}}}
+    audit = run_delivery_audit(RuntimeService(tmp_path.parent), RuntimeState(tmp_path), current,
+                               tmp_path / 'audit', use_vlm=False)
+    assert not audit['deterministic_passed']
+    assert audit_is_current(audit, current['composition'])
+    assert not audit_is_current({k:v for k,v in audit.items() if k != 'policy_sha256'}, current['composition'])
+    assert {defect['category'] for defect in audit['critical_defects']} == {
+        'low_non_logo_text_recall', 'severe_visual_divergence',
+    }
+    assert audit['pages'][0]['summary']['unmatched_ocr'][0]['ocr_text'] == 'ABCD'
+    assert audit['pages'][0]['summary']['non_logo_line_recall'] == round(1025 / 1100, 4)
+
+
+def test_short_data_labels_keep_their_words_and_whole_numeric_value():
+    frame = [0, 0, 100, 20]
+    for original, rendered, matches in [
+        ('ABCD', 'ABCX', False), ('35%', '135%', False), ('5', '15', False),
+        ('35%', '占比35%，同比12%', True), ('ABCD', '前缀 ABCD 后缀', True),
+    ]:
+        result = scorecard.text_metrics([{'class': 'text', 'name': 'label', 'text': rendered, 'bbox': frame}],
+                                        [{'text': original, 'bbox': frame}])
+        assert result['matched_lines'] == int(matches), (original, rendered)

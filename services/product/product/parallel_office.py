@@ -74,7 +74,8 @@ def _shape_sig_matches(got_sig, want_sig, *, geom_tol: float = 0.1, size_tol: fl
 def scale_text(tr, factor):
     """Scale absolute paragraph pitch together with glyph size in an edit probe."""
     for index in range(1, tr.Runs().Count+1):
-        tr.Runs(index).Font.Size = max(1.0, round(float(tr.Runs(index).Font.Size) * factor, 1))
+        font = tr.Runs(index).Font
+        font.Size = max(1.0, round(float(font.Size) * factor, 2))
     for index in range(1, tr.Paragraphs().Count+1):
         paragraph = tr.Paragraphs(index).ParagraphFormat
         for rule, spacing in (('LineRuleWithin', 'SpaceWithin'),
@@ -221,6 +222,7 @@ def _node_bleed_margin_px(node: dict) -> int:
 def inspect(pptx,irs,output,*,render_only=False,target_ids=None,actions=('delete','move-scale')):
     import os
     import pythoncom
+    from pywintypes import com_error
     import win32com.client
     pythoncom.CoInitialize()
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=False);pptx=Path(pptx).resolve();original=digest(pptx)
@@ -373,6 +375,63 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None,actions=('delete
             before_png=output/f'page-{i:02d}-before.png'
             slide.Export(str(before_png),'PNG',pw,ph)
             before_arrays[i]=np.array(Image.open(before_png).convert('RGB'))
+            # A text frame can fit on the slide while its last rendered line spills
+            # over the following heading. Record the actual lines in source pixels.
+            source_width, source_height = ir.get('canvas', {}).get('source_px', (pw, ph))
+            text_scale_x = source_width / float(deck.PageSetup.SlideWidth)
+            text_scale_y = source_height / float(deck.PageSetup.SlideHeight)
+            text_ids = {node['id'] for node in ir['nodes'] if node['type'] == 'text'}
+            tables = {node['id']: node['rows'] for node in ir['nodes'] if node['type'] == 'table'}
+            text_layout = {}
+
+            def record_lines(name, shape, expected=None, origin=(0., 0.)):
+                try:
+                    text_range = shape.TextFrame.TextRange
+                    lines = []
+                    for line_index in range(1, text_range.Lines().Count + 1):
+                        line = text_range.Lines(line_index, 1)
+                        left, top = origin[0] + float(line.BoundLeft), origin[1] + float(line.BoundTop)
+                        lines.append({'left': round(left * text_scale_x, 2), 'top': round(top * text_scale_y, 2),
+                                      'right': round((left + float(line.BoundWidth)) * text_scale_x, 2),
+                                      'bottom': round((top + float(line.BoundHeight)) * text_scale_y, 2)})
+                        if expected is not None:
+                            lines[-1]['text'] = str(line.Text).rstrip('\r\n\v')
+                    if expected is not None:
+                        expected_lines = [''.join(part.split()) for part in str(expected).splitlines()]
+                        observed_lines = [''.join(item['text'].split()) for item in lines]
+                        if ''.join(expected_lines) != ''.join(observed_lines):
+                            return
+                        # An equal line count can still contain a different word wrap after display scaling.
+                        if len(expected_lines) == len(observed_lines) and expected_lines != observed_lines:
+                            return
+                    text_layout[name] = {'lines': lines}
+                except (AttributeError, com_error):
+                    # Some Office-compatible applications do not expose line bounds.
+                    return
+
+            for shape in leaf_shapes(slide.Shapes):
+                name = str(shape.Name)
+                if name in text_ids:
+                    record_lines(name,shape)
+                if name not in tables:
+                    continue
+                try:
+                    table = shape.Table
+                    # PowerPoint returns line bounds in the cell's local frame. Use the actual Office
+                    # column widths and row heights because Office may expand a row to fit its contents.
+                    columns = [float(shape.Left)]
+                    for c in range(1, table.Columns.Count + 1):
+                        columns.append(columns[-1] + float(table.Columns(c).Width))
+                    row_top = float(shape.Top)
+                    for r, row in enumerate(tables[name], 1):
+                        for c, expected in enumerate(row, 1):
+                            record_lines(f'{name}[{r},{c}]', table.Cell(r,c).Shape, expected, (columns[c-1], row_top))
+                        row_top += float(table.Rows(r).Height)
+                except (AttributeError, com_error):
+                    continue
+            write(output / f'page-{i:02d}-text.json',
+                  {'pptx_sha256': original, 'slide': i, 'source_px': [source_width, source_height],
+                   'objects': text_layout})
             sig=signature(slide);targets=[] if render_only else [n['id'] for n in ir['nodes'] if n['id']!='source-plate'
                 and (target_ids is None or n['id'] in target_ids)]
             if not set(targets)<=set(sig):raise ValueError('compiled object inventory mismatch')

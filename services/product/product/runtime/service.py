@@ -1176,7 +1176,15 @@ class RuntimeService(ExplorationTools):
                 raise RuntimeConflict('composed artifacts changed')
         return composition
 
+    @staticmethod
+    def composed_objects(composition, page_number, page):
+        scene_path = composition.get('object_scenes', {}).get(str(page_number))
+        if scene_path is None:
+            return RuntimeService.graph(page).selected
+        return json.loads(Path(scene_path).read_text(encoding='utf-8'))['selected']
+
     def record_visual_review(self, state, current, directory, *, review):
+        from .independent_review import audit_is_current
         review = VisualReview.model_validate(review)
         required_checks = {'content', 'completeness', 'layout', 'residual', 'background', 'editing'}
         if set(review.checked) != required_checks or (review.passed and review.findings):
@@ -1185,7 +1193,8 @@ class RuntimeService(ExplorationTools):
         if composition['office']['status'] != 'PASS':
             raise ValueError('actual editing and residual evidence required')
         supplied_refs = {identifier: state.evidence(identifier)[1] for identifier in review.evidence_ids}
-        audit_passed = (current.get('independent_audit') or {}).get('passed') is True and review.passed
+        audit = current.get('independent_audit') or {}
+        audit_passed = review.passed and audit.get('passed') is True and audit_is_current(audit, composition)
         if audit_passed:
             for req in composition.get('required_evidence', []):
                 if req['id'] not in supplied_refs:
@@ -1216,7 +1225,7 @@ class RuntimeService(ExplorationTools):
             return {'status': 'REVIEW_REQUIRED', 'reason': 'current Office and OpenCode evidence required'}
         for reference in composition['required_evidence']:
             state.evidence(reference['id'])
-        raw_selected = [self.graph(page).selected for page in current['pages']]
+        raw_selected = [self.composed_objects(composition, i, page) for i, page in enumerate(current['pages'], 1)]
         editable = [
             {oid: rec for oid, rec in sel.items()
              if not (rec.get('region_crop') and rec.get('move_safety') == 'MOVE_UNSAFE')}
@@ -1249,13 +1258,13 @@ class RuntimeService(ExplorationTools):
         office_dir = Path(composition['office']['office_directory'])
         for index in range(1, len(current['pages'])+1):
             shutil.copyfile(office_dir/f'page-{index:02d}-before.png', delivery/f'page-{index:02d}.png')
-        # Ensure independent scorecard & optional stateless VLM audit match exact composition
-        from .independent_review import run_delivery_audit
+        # Re-run stale audits, including passes recorded before the scoring rules changed.
+        from .independent_review import audit_is_current, run_delivery_audit
         from .provider import has_independent_vlm_reviewer
         from ..tolerance_config import load_tolerance_config
         audit = current.get('independent_audit')
         has_vlm_creds = has_independent_vlm_reviewer(state.job)
-        if not audit or audit.get('composition_sha256') != key(composition):
+        if not audit_is_current(audit, composition):
             audit = run_delivery_audit(self, state, current, directory/'final-audit', use_vlm=has_vlm_creds)
         elif has_vlm_creds and all(p.get('vlm_audit', {}).get('status') == 'SKIPPED' for p in audit.get('pages', [])):
             audit = run_delivery_audit(self, state, current, directory/'final-audit', use_vlm=True)

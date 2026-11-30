@@ -26,7 +26,10 @@ def inspect_residuals(irfile,office_dir,page,output,*,target_ids=None):
     ir=json.loads(irfile.read_text(encoding='utf-8')) if irfile.is_file() else {'nodes':[]}
     node_z={n['id']:int(n.get('z',0)) for n in ir.get('nodes',[]) if isinstance(n,dict) and 'id' in n}
     node_bbox={n['id']:n.get('bbox') for n in ir.get('nodes',[]) if isinstance(n,dict) and 'id' in n}
-    records=list(scene['selected'].values());source=np.array(Image.open(irfile.parent/'source.png').convert('RGB'));proofs={};results=[]
+    source_file = (irfile.parent / ir.get('source_image', 'source.png')).resolve()
+    if not source_file.is_relative_to(irfile.parent.resolve()):
+        raise ValueError('IR source image escapes its bundle')
+    records=list(scene['selected'].values());source=np.array(Image.open(source_file).convert('RGB'));proofs={};results=[]
     targets=set(target_ids) if target_ids is not None else None
     rb=scene.get('raster_backing') or {}
     plate=None

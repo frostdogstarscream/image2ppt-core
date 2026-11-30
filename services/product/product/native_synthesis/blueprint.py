@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from collections import Counter
+from difflib import SequenceMatcher
 import json
 from pathlib import Path
 import re
 
+import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
@@ -28,6 +30,7 @@ from .cv_anchors import (
     clean_ocr_lines,
     delta_e_cie2000,
     expand_logo_bbox_cc,
+    matching_logo_bounds,
     measure_boundary_de2000,
     rgb_to_lab,
 )
@@ -325,7 +328,7 @@ def _load_static_master_mask(
     return None
 
 
-def _is_valid_ocr_typo_fix(raw_text: str, new_text: str) -> bool:
+def _is_valid_ocr_typo_fix(raw_text: str, new_text: str, *, score: float = 0.0) -> bool:
     """Allow localized 1-2 character OCR typo corrections & single glued bar digit strips ('103'->'03', '021'->'02')
     while blocking numeric hallucinations."""
     r = re.sub(r'\s+', '', raw_text or '')
@@ -336,12 +339,47 @@ def _is_valid_ocr_typo_fix(raw_text: str, new_text: str) -> bool:
         return False
     r_nums = re.findall(r'[\d%‰]+', r)
     n_nums = re.findall(r'[\d%‰]+', n)
-    if r_nums == n_nums:
-        return True
     # Permit stripping a single glued vertical-bar misread digit ('1'/'I' prefix on '103' or suffix on '021')
     if len(r) == len(n) + 1 and (r[1:] == n and r[0] in '1Il|丨｜' or r[:-1] == n and r[-1] in '1Il|丨｜'):
         return True
-    return False
+    if r_nums != n_nums:
+        return False
+    # A language-model suggestion alone is weak evidence against clear OCR ink.
+    if score >= 0.95:
+        return False
+    changes = SequenceMatcher(None, r, n, autojunk=False).get_opcodes()
+    return sum(max(j-i, v-u) for op, i, j, u, v in changes if op != 'equal') <= 2
+
+
+def has_visible_ellipse_surface(
+    src_lab: np.ndarray, bbox: list[float], fg_excl_mask: np.ndarray | None = None,
+) -> bool:
+    """Require a consistent inner/outer color step around a low-contrast disc."""
+    x, y, width, height = bbox
+    if min(width, height) < 16:
+        return False
+    cx, cy = x + width / 2, y + height / 2
+    x0, y0 = max(0, int(cx - width * .63)), max(0, int(cy - height * .63))
+    x1 = min(src_lab.shape[1], int(cx + width * .63) + 1)
+    y1 = min(src_lab.shape[0], int(cy + height * .63) + 1)
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    dx, dy = (xx - cx) / (width / 2), (yy - cy) / (height / 2)
+    radius = np.hypot(dx, dy)
+    usable = ~fg_excl_mask[y0:y1, x0:x1] if fg_excl_mask is not None else np.ones(radius.shape, bool)
+    inner = usable & (radius >= .78) & (radius <= .91)
+    outer = usable & (radius >= 1.06) & (radius <= 1.20)
+    local = src_lab[y0:y1, x0:x1]
+    steps = []
+    for quadrant in ((dx < 0) & (dy < 0), (dx >= 0) & (dy < 0), (dx < 0) & (dy >= 0), (dx >= 0) & (dy >= 0)):
+        inside, outside = local[quadrant & inner], local[quadrant & outer]
+        if min(len(inside), len(outside)) < 8:
+            return False
+        a, b = np.median(inside, axis=0), np.median(outside, axis=0)
+        if delta_e_cie2000(a, b) < 1.8:
+            return False
+        steps.append(a-b)
+    direction = np.mean(steps, axis=0)
+    return all(np.dot(step, direction) > .6 * np.linalg.norm(step) * np.linalg.norm(direction) for step in steps)
 
 
 def _is_clean_overlay_card_surface(src_lab: np.ndarray | None, bbox: list[float], ink_mask: np.ndarray | None) -> bool:
@@ -375,7 +413,17 @@ def _is_clean_overlay_card_surface(src_lab: np.ndarray | None, bbox: list[float]
     coefs, *_ = np.linalg.lstsq(A, pts.astype(np.float32), rcond=None)
     pred_lab = A @ coefs
     de_res = delta_e_cie2000(pts.astype(np.float32), pred_lab.astype(np.float32))
-    return float(np.percentile(de_res, 90)) <= 10.5 and float(np.percentile(de_res, 97)) <= 18.0
+    if np.percentile(de_res, 90) > 10.5 or np.percentile(de_res, 97) > 18.0:
+        return False
+    # A thin plot trace can cover less than 3% of the region but still encode
+    # its main content. Keep large connected marks left after removing glyph ink.
+    residual = np.zeros(use_m.shape, dtype=np.uint8)
+    residual[yy, xx] = de_res > 18.0
+    _, _, components, _ = cv2.connectedComponentsWithStats(residual, connectivity=8)
+    for _, _, width, height, area in components[1:]:
+        if width >= max(24, sw_s * 0.35) and height >= max(5, sh_s * 0.06) and area >= width:
+            return False
+    return True
 
 
 def _trim_text_bbox_against_obstacles(
@@ -512,15 +560,19 @@ def sanitize_blueprint(
             split_children_by_base.setdefault(base_oid, []).append(ln.id)
 
     logo_ocr_ids: set[str] = set()
+    accepted_corrections = []
     for corr in bp.ocr_corrections:
         target_ln = ocr_by_id.get(corr.ocr_id)
         if target_ln is None:
             continue
         if corr.is_logo_brand:
             logo_ocr_ids.add(corr.ocr_id)
+            accepted_corrections.append(corr)
             continue
-        if corr.corrected_text and _is_valid_ocr_typo_fix(target_ln.text, corr.corrected_text):
+        if corr.corrected_text and _is_valid_ocr_typo_fix(target_ln.text, corr.corrected_text, score=target_ln.score):
             target_ln.text = corr.corrected_text.strip()
+            accepted_corrections.append(corr)
+    bp.ocr_corrections = accepted_corrections
 
     # 2. Deduplicate IDs (preserving parent_id/host_id references) and snap `anchor_id` / `merge_anchor_ids` bboxes
     seen_ids: set[str] = set()
@@ -548,6 +600,8 @@ def sanitize_blueprint(
         if p_raw and len(ch_item.bbox) == 4:
             raw_children_by_parent.setdefault(p_raw, []).append(_clip_box(ch_item.bbox, w, h))
 
+    planned_shapes = [(s.id, s.role, s.parent_id, s.grid_group, _clip_box(s.bbox, w, h)) for s in bp.shapes]
+    independent_texts = [t for t in bp.text_blocks if t.parent_id and not t.intrinsic and t.ocr_ids]
     for s in bp.shapes:
         orig_raw_sid = s.id
         s.id = _uniq('s', s.id)
@@ -577,17 +631,31 @@ def sanitize_blueprint(
                 max_cy1 = max(cbb[1] + cbb[3] for cbb in ch_bbs)
                 if min_cy0 < cand_bb[1] - 6.0 or max_cy1 > cand_bb[1] + cand_bb[3] + 8.0:
                     slices_or_orphans_child = True
+            crosses_peer = s.role == 'outer_group_frame' and any(
+                peer_id != orig_raw_sid and role == s.role and parent == s.parent_id and group == s.grid_group
+                and _inter_area(peer, orig_bb) <= .10 * peer[2] * peer[3]
+                and _inter_area(peer, cand_bb) >= .45 * peer[2] * peer[3]
+                for peer_id, role, parent, group, peer in planned_shapes
+            )
+            # OCR component boxes can sit fully inside a colored section header.
+            shrinks_visible_header = False
+            if (src_lab is not None and s.role in ('header_pill', 'section_tag', 'banner')
+                    and cand_area < .78 * orig_area and _inter_area(cand_bb, orig_bb) >= .90 * cand_area):
+                planned_edge = measure_boundary_de2000(src_lab, orig_bb, fg_ink_mask)
+                anchor_edge = measure_boundary_de2000(src_lab, cand_bb, fg_ink_mask)
+                shrinks_visible_header = planned_edge >= 8.0 and planned_edge >= anchor_edge + 5.0
             bad_fragment = orig_area >= 36.0 and (
                 cand_area < 0.42 * orig_area
                 or cand_area > 2.6 * orig_area
                 or (_inter_area(cand_bb, orig_bb) <= 0.0 and orig_area >= 400.0)
                 or slices_or_orphans_child
+                or crosses_peer or shrinks_visible_header
             )
             if bad_fragment:
                 s.anchor_id = None
                 s.merge_anchor_ids = []
                 s.bbox_source = 'vlm_fallback'
-                if slices_or_orphans_child and ch_bbs:
+                if slices_or_orphans_child and ch_bbs and not (crosses_peer or shrinks_visible_header):
                     kid_u = _union_boxes(ch_bbs, w, h)
                     exp_u = [max(0.0, kid_u[0] - 8.0), max(0.0, kid_u[1] - 6.0), min(w, kid_u[0] + kid_u[2] + 8.0) - max(0.0, kid_u[0] - 8.0), min(h, kid_u[1] + kid_u[3] + 8.0) - max(0.0, kid_u[1] - 6.0)]
                     s.bbox = _union_boxes([orig_bb, cand_bb, exp_u], w, h)
@@ -624,10 +692,17 @@ def sanitize_blueprint(
             cand_va_bb = _union_boxes([anc.source_bbox for anc in bound_v], w, h)
             orig_va_area = max(1.0, orig_va_bb[2] * orig_va_bb[3])
             cand_va_area = max(1.0, cand_va_bb[2] * cand_va_bb[3])
+            swallows_editable_text = a.asset_kind == 'embedded_ui' and any(
+                t.parent_id != a.id and not _center_in(t.bbox, orig_va_bb)
+                and _inter_area(t.bbox, orig_va_bb) < .15 * t.bbox[2] * t.bbox[3]
+                and _inter_area(t.bbox, cand_va_bb) >= .60 * t.bbox[2] * t.bbox[3]
+                for t in independent_texts
+            )
             if a.asset_kind != 'logo' and orig_va_area >= 36.0 and (
                 cand_va_area < 0.42 * orig_va_area
                 or cand_va_area > 2.8 * orig_va_area
                 or (_inter_area(cand_va_bb, orig_va_bb) <= 0.0 and orig_va_area >= 400.0)
+                or swallows_editable_text
             ):
                 a.anchor_id = None
                 a.merge_anchor_ids = []
@@ -641,9 +716,7 @@ def sanitize_blueprint(
 
         # Snap top header logo to `master_logo_bbox` or outward CC extent (prevents clipping '5G++' wings)
         if a.asset_kind == 'logo' and a.bbox[1] <= 0.20 * h:
-            if master_logo_bb and len(master_logo_bb) == 4 and (
-                _inter_area(a.bbox, master_logo_bb) > 0.0 or a.bbox[0] >= 0.58 * w
-            ):
+            if matching_logo_bounds(a.bbox, master_logo_bb):
                 merged_l = _union_boxes([a.bbox, list(master_logo_bb)], w, h)
                 a.bbox = expand_logo_bbox_cc(src_rgb, merged_l) if src_rgb is not None else merged_l
             elif src_rgb is not None:
@@ -662,8 +735,10 @@ def sanitize_blueprint(
         t.ocr_ids = expanded_oids
         if t.ocr_correction and len(t.ocr_ids) == 1 and t.ocr_ids[0] in ocr_by_id:
             ln0 = ocr_by_id[t.ocr_ids[0]]
-            if _is_valid_ocr_typo_fix(ln0.text, t.ocr_correction):
+            if _is_valid_ocr_typo_fix(ln0.text, t.ocr_correction, score=ln0.score):
                 ln0.text = t.ocr_correction.strip()
+            else:
+                t.ocr_correction = None
 
     for item_r in (*bp.shapes, *bp.visual_assets, *bp.text_blocks):
         if getattr(item_r, 'parent_id', None) in id_remap:
@@ -688,6 +763,8 @@ def sanitize_blueprint(
         # Small compact overlay cards (`<= 6` lines, height `<= 38%` slide) require BOTH clean smooth surface
         # AND absence of horizontal isomorphic `embedded_ui` row siblings!
         anchor_cat = anchor_by_id[va.anchor_id].category_hint if (va.anchor_id and va.anchor_id in anchor_by_id) else None
+        if anchor_cat == 'chart_or_table':
+            continue
         has_ui_sibling = any(
             u.asset_kind == 'embedded_ui'
             and u.id != va.id
@@ -758,7 +835,7 @@ def sanitize_blueprint(
             )
             if s.bbox_source == 'vlm_fallback' and not s.anchor_id and is_small_pad:
                 bde = measure_boundary_de2000(src_lab, s.bbox, excl_for_pads, is_ellipse=(s.geometry == 'ellipse'))
-                if bde < 4.5:
+                if bde < 4.5 and not (s.geometry == 'ellipse' and has_visible_ellipse_surface(src_lab, s.bbox, excl_for_pads)):
                     dropped_parent_map[s.id] = s.parent_id
                     continue
             kept_shapes.append(s)
@@ -1035,8 +1112,10 @@ def sanitize_blueprint(
                 exp_s = tb.explicit_text.strip()
                 if ln_one.stripped_prefix and c_txt and exp_s != c_txt and exp_s.endswith(c_txt):
                     tb.explicit_text = c_txt
-                elif _is_valid_ocr_typo_fix(c_txt, exp_s) and not ln_one.stripped_prefix:
+                elif _is_valid_ocr_typo_fix(c_txt, exp_s, score=ln_one.score) and not ln_one.stripped_prefix:
                     ln_one.text = exp_s
+                elif c_txt and exp_s != c_txt and ln_one.score >= .95:
+                    tb.explicit_text = c_txt
         elif not (tb.explicit_text or '').strip():
             # Drops empty `TextBlockSpec`s including emoji-stripped blocks (`explicit_text='📚' -> None`)
             continue

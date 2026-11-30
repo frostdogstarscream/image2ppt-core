@@ -57,7 +57,7 @@ def assess(job, current):
         hits = [line['id'] for line in lines if _norm(line['text']) and any(
             _norm(line['text']) == _norm(obj['text']) and _overlap(line['bbox'],obj['bbox']) >
             .5*line['bbox'][2]*line['bbox'][3] for obj in fields)]
-        selected = read(row['scene'])['selected']
+        selected = RuntimeService.composed_objects(composition, page, row)
         actions = {}
         for action in office.get('office',{}).get('records',[]):
             if action.get('page')==page and action.get('saved_reopened') and action.get('outside_pixels')==0:
@@ -198,40 +198,68 @@ def ensure_baseline(job):
         return out
     step('prepare',lambda c,d:prepare_all(svc,state,c,d,sources=sources))
     _release_stage_caches(drop_ocr=True)
+    skip_office = bool(request.get('skip_office_item_checks')) or ('[skip-office-item-checks]' in str(request.get('goal', '')))
     if request.get('reconstruction_mode') == 'native_synthesis' or '[native-synthesis]' in str(request.get('goal', '')):
         from ..native_synthesis import reconstruct_deck_native
         input_files = [job / 'inputs' / n for n in request['sources']]
         ns_out = root / 'native-synthesis'
-        ns_summary = reconstruct_deck_native(input_files, ns_out, run_vlm_review=True, job=job)
         def _commit_ns(c, d):
-            c['pages'] = c.get('pages') or []
+            # Older jobs stored this minimal object list in pages[].scene and
+            # stopped during assessment. The prepared graph is still in its receipt.
+            if c.get('composition') and 'files' not in c['composition']:
+                prepared = read(state.operation_directory('host-stage0-prepare') / 'completed.json')['state']
+                for row, original in zip(c['pages'], prepared['pages'], strict=True):
+                    row['scene'] = original['scene']
+            ns_summary = reconstruct_deck_native(input_files, ns_out, run_vlm_review=True, job=job)
+            pptx = ns_summary['pptx']
+            if digest(pptx) != ns_summary['pptx_sha256']:
+                raise RuntimeConflict('native synthesis output changed')
+            if len(ns_summary['pages']) != len(sources):
+                raise RuntimeConflict('native synthesis returned a different page count')
+            binding = {pptx: ns_summary['pptx_sha256']}
+            object_scenes = {}
             for idx, page_info in enumerate(ns_summary['pages'], 1):
                 ir_p = Path(page_info['ir'])
                 ir_data = read(ir_p)
+                if ir_data['source_sha256'] != sources[idx-1]:
+                    raise RuntimeConflict('native synthesis input binding changed')
                 scene_p = ir_p.parent / 'scene.json'
                 selected = {
-                    n['id']: {'id': n['id'], 'kind': 'surface' if n['type'] == 'shape' else n['type'],
+                    n['id']: {'id': n['id'], 'kind': {'shape': 'surface', 'image': 'asset'}.get(n['type'], n['type']),
                               'bbox': n['bbox'], 'move_safety': 'MOVABLE'}
                     for n in ir_data.get('nodes', [])
                 }
-                write(scene_p, {'selected': selected})
+                write(scene_p, {'source_sha256': sources[idx-1], 'selected': selected})
                 row = svc.page(c, idx)
-                row.update(ir=str(ir_p), scene=str(scene_p))
+                row['ir'] = str(ir_p)
+                # Keep the prepared SceneGraph for subsequent reconstruction tools.
+                # The Office checks operate on the objects in the delivered IR.
+                object_scenes[str(idx)] = str(scene_p)
+                binding[str(ir_p)] = digest(ir_p)
+                binding[str(scene_p)] = digest(scene_p)
+            previews = ns_summary.get('renders', [])
+            binding.update({preview: digest(preview) for preview in previews})
             rnd_dir = Path(ns_summary['renders'][0]).parent if ns_summary.get('renders') else ns_out
             c['composition'] = {
-                'artifacts': {'pptx': ns_summary['pptx'], 'previews': ns_summary.get('renders', [])},
+                'artifacts': {'pptx': pptx, 'previews': previews},
+                'files': binding, 'object_scenes': object_scenes,
                 'office': {'status': 'NOT_RUN', 'office_directory': str(rnd_dir)},
             }
             return {'mode': 'native_synthesis', 'pages': len(ns_summary['pages']), 'revised': ns_summary.get('revised', False)}
-        step('native-synthesis', _commit_ns)
+        step('native-synthesis-bound', _commit_ns)
+        if not skip_office:
+            step('office',lambda c,d:svc.validate_office(state,c,d))
         current = state.read()
         score = assess(job, current)
         shutil.copyfile(current['composition']['artifacts']['pptx'], root / 'baseline.pptx')
         write(root / 'state.json', current)
         write(root / 'scorecard.json', score)
         files = ['baseline.pptx', 'state.json', 'scorecard.json']
-        for idx, rp in enumerate(ns_summary.get('renders', []), 1):
+        for idx, rp in enumerate(current['composition']['artifacts']['previews'], 1):
             rpath = Path(rp)
+            office_dir = current['composition']['office'].get('office_directory')
+            if office_dir and (Path(office_dir) / f'page-{idx:02d}-before.png').is_file():
+                rpath = Path(office_dir) / f'page-{idx:02d}-before.png'
             if rpath.is_file():
                 dst_n = f'page-{idx:02d}-before.png'
                 shutil.copyfile(rpath, root / dst_n)
@@ -241,7 +269,6 @@ def ensure_baseline(job):
                 'files': {n: digest(root / n) for n in files}}
         write(manifest, info)
         return info
-    skip_office = bool(request.get('skip_office_item_checks')) or ('[skip-office-item-checks]' in str(request.get('goal', '')))
     for page in range(1,len(sources)+1):
         def reconstruct(c,d):
             outcome = svc.batch_reconstruct_page(state,c,d,page=page,include_region_crops=False,verify_office=not skip_office)

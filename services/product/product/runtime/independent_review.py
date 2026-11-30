@@ -45,6 +45,16 @@ class VLMIndependentAuditReply(BaseModel):
     summary: str = Field(default='', max_length=2000)
 
 
+def _policy_digest(tolerance: dict) -> str:
+    return key({'tolerance': tolerance, 'audit': digest(__file__), 'scorecard': digest(scorecard.__file__)})
+
+
+def audit_is_current(report: dict | None, composition: dict) -> bool:
+    """A previous pass is reusable only for the same deck, scoring rules and limits."""
+    return bool(report and report.get('composition_sha256') == key(composition)
+                and report.get('policy_sha256') == _policy_digest(load_tolerance_config()))
+
+
 def compute_inventory_and_form_metrics(
     sc: dict,
     inventory: dict | None,
@@ -262,9 +272,17 @@ def run_delivery_audit(
             list(ub) for ub in (current.get('scene_relations', {}).get(str(idx), {}) or {}).get('embedded_ui_frames', [])
             if isinstance(ub, list) and len(ub) == 4
         )
+        source_context = {}
         if page_row.get('ir'):
+            context_file = Path(page_row['ir']).parent / 'native-source-context.json'
+            if context_file.is_file():
+                raw_context = json.loads(context_file.read_text('utf8'))
+                if raw_context.get('source_sha256') == page_row['snapshot']['source_sha256']:
+                    source_context = raw_context
+                    if not ui_boxes:
+                        ui_boxes.extend(source_context.get('embedded_ui', []))
             ui_f = Path(page_row['ir']).parent / 'embedded-ui-frames.json'
-            if ui_f.is_file():
+            if not source_context and ui_f.is_file():
                 try:
                     for ub in json.loads(ui_f.read_text('utf8')):
                         if isinstance(ub, list) and len(ub) == 4:
@@ -278,6 +296,8 @@ def run_delivery_audit(
             and len(el.get('bbox', [])) == 4
         ]
         page_role = (inv_data or {}).get('page_role')
+        if not scenery_boxes:
+            scenery_boxes = list(source_context.get('scenery', []))
         if not scenery_boxes and page_role in ('cover', 'section'):
             scenery_boxes = [
                 list(el['bbox']) for el in (inv_data or {}).get('elements', [])
@@ -324,11 +344,14 @@ def run_delivery_audit(
         ssim_val = float(fid.get('ssim', 1.0))
 
         if fid:
-            if ssim_val < float(fid_tol.get('hard_min_ssim', 0.72)):
+            hard_min_ssim = float(fid_tol.get('hard_min_ssim', 0.72))
+            hard_max_delta = float(fid_tol.get('hard_max_delta_e2000_p95', 26.0))
+            if ssim_val < hard_min_ssim or de_p95 > hard_max_delta:
                 all_critical.append({
                     'page': idx,
                     'category': 'severe_visual_divergence',
-                    'description': f'SSIM {ssim_val:.4f} fell below hard floor {fid_tol.get("hard_min_ssim", 0.72)}',
+                    'description': (f'SSIM {ssim_val:.4f} (minimum {hard_min_ssim}); '
+                                    f'dE00_p95 {de_p95:.2f} (maximum {hard_max_delta})'),
                 })
             elif de_p95 > float(fid_tol.get('max_delta_e2000_p95', 10.0)) or ssim_val < float(fid_tol.get('min_ssim', 0.85)):
                 all_warnings.append(
@@ -342,6 +365,14 @@ def run_delivery_audit(
 
         # Hard 2.5D exploded-view & recall integrity gates
         ev_info = sc.get('exploded_view') or {}
+        hidden_text = sorted(set(ev_info.get('fully_covered_text_names', [])) |
+                             set(ev_info.get('render_hidden_text_names', [])))
+        if hidden_text:
+            all_critical.append({
+                'page': idx,
+                'category': 'occluded_text',
+                'description': f'Native text hidden by later slide objects: {hidden_text[:6]}',
+            })
         if int(ev_info.get('text_punch_hole_count', 0)) > int(ev_tol.get('max_text_punch_hole_objects', 0)):
             all_critical.append({
                 'page': idx,
@@ -363,14 +394,7 @@ def run_delivery_audit(
         text_sc = sc.get('text') or {}
         non_logo_cnt = int(text_sc.get('non_logo_ocr_lines') or 0)
         if non_logo_cnt > 0:
-            unmatched_non_logo_outside_ui = [
-                u for u in text_sc.get('unmatched', [])
-                if not u.get('is_logo') and not u.get('in_embedded_ui') and not any(
-                    intersection(u.get('bbox', [0, 0, 0, 0]), ub) >= 0.70 * max(1.0, float(u['bbox'][2]) * float(u['bbox'][3]))
-                    for ub in ui_boxes if len(u.get('bbox', [])) == 4
-                )
-            ]
-            eff_recall = float(max(0, non_logo_cnt - len(unmatched_non_logo_outside_ui))) / float(non_logo_cnt)
+            eff_recall = text_sc['non_logo_matched_lines'] / non_logo_cnt
             min_recall = float(ev_tol.get('min_non_logo_line_recall', 0.95))
             if eff_recall < min_recall:
                 all_critical.append({
@@ -378,7 +402,7 @@ def run_delivery_audit(
                     'category': 'low_non_logo_text_recall',
                     'description': f'Non-logo OCR recall outside embedded UI fell to {eff_recall:.2%} (< {min_recall:.0%})',
                 })
-        max_plate_hard = float(fid_tol.get('max_succeeded_raster_plate_content_fraction', 0.35))
+        max_plate_hard = float(sc_tol.get('max_succeeded_raster_plate_content_fraction', 0.35))
         if non_logo_cnt > 4 and plate_frac > max_plate_hard:
             all_critical.append({
                 'page': idx,
@@ -443,6 +467,7 @@ def run_delivery_audit(
         'schema': 'IndependentDeliveryAudit/1',
         'tolerance_profile': tol.get('profile'),
         'composition_sha256': key(composition),
+        'policy_sha256': _policy_digest(tol),
         'deterministic_passed': deterministic_passed,
         'vlm_verified': vlm_verified,
         'vlm_unverified_reason': vlm_unverified_reason,

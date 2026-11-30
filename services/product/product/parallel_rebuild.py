@@ -651,8 +651,10 @@ def adapt(graph,directory):
     assets_by_id = {a['id']: a for a in ir['assets']}
     opaque_shapes = [
         n for n in ir['nodes']
-        if n.get('type') == 'shape' and n.get('fill') not in (None, 'none', '')
-        and float(n.get('fill_opacity') if n.get('fill_opacity') is not None else 1.0) >= 0.90
+        if n.get('type') == 'shape' and n.get('geometry') == 'rect'
+        and not n.get('corner_radius_px') and n.get('fill') not in (None, 'none', '')
+        and n.get('fill_opacity', 1.0) == 1.0
+        and all(stop.get('opacity', 1.0) == 1.0 for stop in (n.get('fill_gradient') or {}).get('stops', []))
         and len(n.get('bbox', [])) == 4
     ]
     sanitized_nodes = []
@@ -671,7 +673,7 @@ def adapt(graph,directory):
                 na = max(1.0, float(n['bbox'][2]) * float(n['bbox'][3]))
                 if any(
                     int(s.get('z', 0)) > int(n.get('z', 0))
-                    and _bbox_inter(n['bbox'], s['bbox']) >= 0.99 * na
+                    and _bbox_inter(n['bbox'], s['bbox']) >= na
                     for s in opaque_shapes
                 ):
                     drop_node = True
@@ -681,6 +683,9 @@ def adapt(graph,directory):
     if len(sanitized_nodes) != len(ir['nodes']):
         ir['nodes'] = sanitized_nodes
         used_asset_ids = {n['asset_id'] for n in ir['nodes'] if n.get('asset_id')}
+        removed_evidence = {ev for asset in ir['assets'] if asset['id'] not in used_asset_ids
+                            for ev in asset['contains_evidence_ids']}
+        ir['evidence'] = [e for e in ir['evidence'] if e['id'] not in removed_evidence]
         ir['assets'] = [a for a in ir['assets'] if a['id'] in used_asset_ids]
         node_by_id = {n['id']: n for n in ir['nodes']}
 
