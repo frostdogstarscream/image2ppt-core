@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import colorsys
 import copy
+import hashlib
 import math
 import re
 from statistics import median
@@ -646,6 +647,386 @@ def _render_analytic_style_patch(
     return np.broadcast_to(fill_rgb[None, None, :] * op + backdrop_rgb * (1.0 - op), (bh, bw, 3)).astype(np.float32).copy()
 
 
+# Normalized exterior step responses measured at 96 dpi with PowerPoint 16,
+# 1280x720 export, black shadow at 16% opacity on white. Negative distances
+# use the complementary half of the kernel.
+_OFFICE_SHADOW_KERNEL = {
+    0: [],
+    4: [0.3431, 0.1225, 0.0245],
+    8: [0.4167, 0.2941, 0.1716, 0.098, 0.049, 0.0245],
+    12: [0.4412, 0.3431, 0.2696, 0.1961, 0.1225, 0.0735, 0.049, 0.0245, 0.0245],
+    16: [0.4657, 0.3922, 0.3186, 0.2451, 0.1961, 0.1471, 0.1225, 0.0735, 0.049, 0.0245, 0.0245, 0.0245],
+    20: [
+        0.4657,
+        0.4167,
+        0.3431,
+        0.2941,
+        0.2451,
+        0.1961,
+        0.1716,
+        0.1225,
+        0.098,
+        0.0735,
+        0.049,
+        0.049,
+        0.0245,
+        0.0245,
+    ],
+    24: [
+        0.4657,
+        0.4167,
+        0.3676,
+        0.3431,
+        0.2941,
+        0.2451,
+        0.2206,
+        0.1716,
+        0.1471,
+        0.1225,
+        0.098,
+        0.0735,
+        0.049,
+        0.049,
+        0.0245,
+        0.0245,
+        0.0245,
+    ],
+}
+
+
+def _edge_strips(rgb, excluded, shape, depths):
+    """Sample parallel normals; each row is an independent tangent position."""
+    x, y, w, h = [int(round(v)) for v in shape.bbox]
+    for side in ('top', 'bottom', 'left', 'right'):
+        horizontal = side in ('top', 'bottom')
+        length = w if horizontal else h
+        inset = max(3, int(length * 0.2), int(shape.corner_radius_px or 0) + 2)
+        along = np.arange(inset, length - inset)[:, None]
+        if len(along) < 6:
+            continue
+        if horizontal:
+            xx = x + along
+            yy = y - depths - 1 if side == 'top' else y + h + depths
+        else:
+            yy = y + along
+            xx = x - depths - 1 if side == 'left' else x + w + depths
+        yy, xx = np.broadcast_arrays(yy, xx)
+        if xx.min() < 0 or yy.min() < 0 or xx.max() >= rgb.shape[1] or yy.max() >= rgb.shape[0]:
+            continue
+        valid = ~excluded[yy, xx].any(axis=1)
+        if valid.sum() >= 6:
+            yield side, rgb[yy[valid], xx[valid]].astype(float)
+
+
+def _ridge_outline(rgb, excluded, shape):
+    votes = {}
+    depths = np.arange(-7, 7)
+    for side, strip in _edge_strips(rgb, excluded, shape, depths):
+        train = np.median(strip[::2], axis=0)
+        held = np.median(strip[1::2], axis=0)
+        noise = np.median(np.abs(strip[:, :2] - train[:2])) + 0.05
+        best = None
+        for start in range(3, 10):
+            for width in (1, 2):
+                end = start + width
+                # Extrapolate the outer slow trend through the candidate band.
+                inner = np.median(train[:start], axis=0)
+                outer = train[end] + (train[end] - train[end + 1]) * (width + 1) / 2
+                peak = train[start:end].mean(axis=0)
+                # Both immediate neighbors must return to their fitted side of the step.
+                if np.linalg.norm(train[start - 1] - inner) > max(2.0, 3 * noise) or np.linalg.norm(
+                    train[end] - outer
+                ) > max(2.0, 3 * noise):
+                    continue
+                if np.dot(peak - inner, peak - outer) <= 0:
+                    continue
+                contrast = min(float(delta_e_rgb(peak, inner)), float(delta_e_rgb(peak, outer)))
+                if contrast < max(1.0, 3 * np.median(np.abs(np.diff(rgb_to_lab(train[:3]), axis=0)))):
+                    continue
+                baseline = np.minimum(
+                    abs(held[start:end] - inner).mean(axis=1), abs(held[start:end] - outer).mean(axis=1)
+                ).mean()
+                improvement = baseline - abs(held[start:end] - peak).mean()
+                if (
+                    improvement > noise
+                    and improvement >= 0.2 * baseline
+                    and (best is None or improvement * width > best[0])
+                ):
+                    best = improvement * width, width, peak
+        if best:
+            votes[side] = best
+    if len(votes) < 2:
+        return None
+    for a, b in [('top', 'bottom'), ('left', 'right')]:
+        if (
+            a in votes
+            and b in votes
+            and (votes[a][1] != votes[b][1] or delta_e_rgb(votes[a][2], votes[b][2]) > 3.5)
+        ):
+            return None
+    colors = [v[2] for v in votes.values()]
+    return {
+        'color': _hex(np.median(colors, axis=0)),
+        'width_pt': 0.75 * float(np.median([v[1] for v in votes.values()])),
+    }
+
+
+def _card_decoration(rgb, shape, excluded, style):
+    """Return source-owned decor pixels in a tight ROI and a safe rendering choice."""
+    x, y, w, h = [int(round(v)) for v in shape.bbox]
+    height, width = rgb.shape[:2]
+    x0, y0 = max(0, x - 52), max(0, y - 52)
+    x1, y1 = min(width, x + w + 52), min(height, y + h + 52)
+    if x0 >= x1 or y0 >= y1:
+        return {}
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    core = (xx >= x) & (xx < x + w) & (yy >= y) & (yy < y + h)
+    if shape.geometry == 'roundRect' and shape.corner_radius_px:
+        radius = min(shape.corner_radius_px, w / 2, h / 2)
+        core &= (
+            np.hypot(
+                np.maximum(0, abs(xx + 0.5 - x - w / 2) - w / 2 + radius),
+                np.maximum(0, abs(yy + 0.5 - y - h / 2) - h / 2 + radius),
+            )
+            <= radius
+        )
+    crop = rgb[y0:y1, x0:x1]
+    blocked = excluded[y0:y1, x0:x1]
+    support = np.zeros_like(core)
+    record = {}
+    if style.get('line'):
+        rim = core & ~(cv2.erode(core.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)) & ~blocked
+        color = _parse_hex(style['line'].get('color'))
+        if color and rim.any():
+            support[rim] = delta_e_rgb(crop[rim], color) <= 3.5
+    # Outward distances include a far band beyond twice the largest fitted blur.
+    strips = {}
+    for distance in (52, 36, 28, 20, 16):
+        for side, strip in _edge_strips(rgb, excluded, shape, np.arange(distance)):
+            strips.setdefault(side, strip)
+    profiles = {}
+    backgrounds = {}
+    for side, strip in strips.items():
+        base = np.median(strip[:, -4:], axis=(0, 1))
+        if np.percentile(abs(strip[:, -4:] - base), 95) > 3:
+            continue
+        backgrounds[side] = base
+        profiles[side] = np.median(strip, axis=0) - base
+    if len(profiles) >= 2:
+        baseline = np.stack(list(backgrounds.values())).mean(axis=0)
+        # Two independent long normals suffice when a page edge or neighbor
+        # truncates a third. A short direction must not cap every blur candidate.
+        usable_depth = sorted((len(profile) for profile in profiles.values()), reverse=True)[1]
+        long_sides = [side for side in profiles if len(profiles[side]) >= usable_depth]
+        far_base = np.median([backgrounds[side] for side in long_sides], axis=0)
+        fit_sides = [side for side in profiles
+                     if side in long_sides or np.max(abs(backgrounds[side] - far_base)) <= 1]
+        depth = min(32, min(len(profiles[side]) for side in fit_sides) - 4)
+        observed = np.stack([profiles[side][:depth] for side in fit_sides])
+        best = None
+        energy = np.square(observed).sum()
+        if energy >= 4 and np.max(abs(observed)) >= 1:
+            for blur, half in _OFFICE_SHADOW_KERNEL.items():
+                if usable_depth <= 2 * blur:
+                    continue
+                right = np.pad(half, (0, 64 - len(half)))
+                kernel = np.r_[1 - right[::-1], right]
+                for dx in (-3, 0, 3):
+                    for dy in (0, 3, 6):
+                        shifts = {'top': -dy, 'bottom': dy, 'left': -dx, 'right': dx}
+                        weights = np.array([kernel[64 + np.arange(depth) - shifts[side]] for side in fit_sides])[
+                            :, :, None
+                        ]
+                        norm = np.square(weights).sum()
+                        if norm <= 0:
+                            continue
+                        delta = (weights * observed).sum(axis=(0, 1)) / norm
+                        error = np.square(observed - weights * delta).sum()
+                        if best is None or error < best[0]:
+                            best = error, blur, dx, dy, delta
+        if best is not None:
+            err, blur, dx, dy, delta = best
+            opacity = float(
+                max(np.max(-delta / np.maximum(baseline, 1)), np.max(delta / np.maximum(255 - baseline, 1)), 0.02)
+            )
+            color = np.clip(baseline + delta / opacity, 0, 255)
+            neutral = np.ptp(delta) <= max(4.0, abs(delta).max() * 0.3)
+            shifts = {'top': -dy, 'bottom': dy, 'left': -dx, 'right': dx}
+            half = np.pad(_OFFICE_SHADOW_KERNEL[blur], (0, 64 - len(_OFFICE_SHADOW_KERNEL[blur])))
+            kernel = np.r_[1 - half[::-1], half]
+            prediction = np.stack(
+                [
+                    backgrounds[side] + kernel[64 + np.arange(depth) - shifts[side], None] * delta
+                    for side in fit_sides
+                ]
+            )
+            actual = np.stack([backgrounds[side] + profiles[side][:depth] for side in fit_sides])
+            de95 = np.percentile(delta_e_rgb(prediction.clip(0, 255), actual), 95)
+            if neutral and delta.mean() < 0 and err <= 0.75 * energy and de95 <= 3.5:
+                record['fitted_shadow'] = True
+                style['shadow'] = {
+                    'color': _hex(color),
+                    'opacity': min(1.0, opacity),
+                    'blur_px': blur,
+                    'offset_x_px': dx,
+                    'offset_y_px': dy,
+                }
+                dist = np.hypot(
+                    np.maximum.reduce([x + dx - xx, xx - (x + w - 1 + dx), np.zeros_like(xx)]),
+                    np.maximum.reduce([y + dy - yy, yy - (y + h - 1 + dy), np.zeros_like(yy)]),
+                )
+                support |= (
+                    ~core
+                    & ~blocked
+                    & (dist <= max(1, len(_OFFICE_SHADOW_KERNEL[blur])))
+                    & (np.abs(crop - baseline).max(axis=2) >= 1)
+                )
+            elif (
+                not neutral
+                and (shape.geometry == 'rect' or (shape.geometry == 'roundRect' and shape.corner_radius_px))
+                and len(profiles) == 4
+                and np.ptp(list(backgrounds.values()), axis=0).max() <= 2
+            ):
+                # Require a single connected, narrow glow against a uniform backing.
+                outside = ~core & (abs(crop - baseline).max(axis=2) > 2)
+                count, labels = cv2.connectedComponents((outside | core).astype(np.uint8))
+                connected = labels == labels[core][0] if core.any() else core
+                flat = style.get('fill') and style.get('fill') != 'none' and not style.get('fill_gradient')
+                if flat and (core & ~blocked).any():
+                    # Only registered ink and overlays can be discarded inside a
+                    # solid card. Preserve an ambiguous interior as a native gap.
+                    flat = np.percentile(delta_e_rgb(crop[core & ~blocked], _parse_hex(style['fill'])), 95) <= 3.5
+                if (
+                    flat
+                    and count == 2
+                    and outside.any()
+                    and not (blocked & outside).any()
+                    and not (outside[[0, -1]].any() or outside[:, [0, -1]].any())
+                ):
+                    # Solve the minimum valid matte against the known background.
+                    diff = crop.astype(float) - baseline
+                    alpha = (
+                        np.maximum(-diff / np.maximum(baseline, 1), diff / np.maximum(255 - baseline, 1))
+                        .max(axis=2)
+                        .clip(0, 1)
+                    )
+                    rgba = np.zeros((*core.shape, 4), np.uint8)
+                    rgba[:, :, :3] = np.clip(
+                        baseline + diff / np.maximum(alpha[:, :, None], 1 / 255), 0, 255
+                    ).round()
+                    rgba[:, :, 3] = np.where(outside, (alpha * 255).round(), 0)
+                    rgba[core] = [*_parse_hex(style['fill']), 255]
+                    by, bx = np.where(core | outside)
+                    cut = rgba[by.min() : by.max() + 1, bx.min() : bx.max() + 1].copy()
+                    a = cut[:, :, 3]
+                    if (
+                        min(a.shape) >= 14
+                        and np.mean(a < 8) < 0.88
+                        and (a >= 200).sum() / max(1, (a > 0).sum()) >= 0.35
+                    ):
+                        support |= outside & connected
+                        record.update(
+                            card_rgba=cut,
+                            card_bbox=[int(x0 + bx.min()), int(y0 + by.min()), cut.shape[1], cut.shape[0]],
+                        )
+            if 'card_rgba' not in record and not record.get('fitted_shadow'):
+                record['diagnostic'] = 'unfitted_shadow_gap'
+    if shape.has_shadow and 'card_rgba' not in record and not record.get('fitted_shadow'):
+        record['diagnostic'] = 'unfitted_shadow_gap'
+    by, bx = np.where(support)
+    if len(by):
+        roi = (int(x0 + bx.min()), int(y0 + by.min()), int(bx.max() - bx.min() + 1), int(by.max() - by.min() + 1))
+        mask = support[by.min() : by.max() + 1, bx.min() : bx.max() + 1].copy()
+    else:
+        roi = (x0, y0, 0, 0)
+        mask = np.empty((0, 0), bool)
+    record.update(
+        roi_bbox=roi, local_bool_mask=mask, digest=hashlib.sha256(str(roi).encode() + mask.tobytes()).hexdigest()
+    )
+    return record
+
+
+def measure_decoration(rgb, shape, blueprint, ink, style, previous=None, locks=None):
+    x, y, w, h = [int(round(v)) for v in shape.bbox]
+    x0, y0 = max(0, x - 52), max(0, y - 52)
+    x1, y1 = min(rgb.shape[1], x + w + 52), min(rgb.shape[0], y + h + 52)
+    excluded = ink.copy()
+    for peer in [*blueprint.shapes, *blueprint.visual_assets]:
+        if peer.id == shape.id or _inter(shape.bbox, peer.bbox) >= 0.95 * shape.bbox[2] * shape.bbox[3]:
+            continue
+        px, py, pw, ph = [int(round(v)) for v in peer.bbox]
+        excluded[max(0, py) : max(0, py + ph), max(0, px) : max(0, px + pw)] = True
+    crop = np.s_[y0:y1, x0:x1]
+    signature = hashlib.sha256(rgb[crop].tobytes() + excluded[crop].tobytes())
+    signature.update(
+        repr(
+            (
+                shape.bbox,
+                shape.geometry,
+                shape.role,
+                shape.stroke_color,
+                shape.stroke_width_pt,
+                shape.has_shadow,
+                shape.corner_radius_px,
+                style.get('fill'),
+                style.get('fill_gradient'),
+            )
+        ).encode()
+    )
+    fingerprint = signature.hexdigest()
+    if previous and previous.get('fingerprint') == fingerprint:
+        for field in ('line', 'shadow'):
+            style.pop(field, None)
+            if previous.get(field):
+                style[field] = copy.deepcopy(previous[field])
+        reused = copy.deepcopy(previous)
+        reused['locks'] = sorted((locks or {}).get(shape.id, ()))
+        return reused
+    record = {}
+    if shape.role in ('card', 'subcard'):
+        if min(w, h) >= 18 and not shape.stroke_color:
+            style.pop('line', None)
+            line = _ridge_outline(rgb, excluded, shape)
+            if line:
+                style['line'] = line
+        record = _card_decoration(rgb, shape, excluded, style)
+    elif style.get('line') and w > 0 and h > 0:
+        left, top = max(0, x), max(0, y)
+        right, bottom = min(rgb.shape[1], x + w), min(rgb.shape[0], y + h)
+        line_color = _parse_hex(style['line'].get('color'))
+        if line_color and right > left and bottom > top:
+            roi = (left, top, right - left, bottom - top)
+            local = np.s_[top:bottom, left:right]
+            mask = (~excluded[local]) & (delta_e_rgb(rgb[local], line_color) <= 3.5)
+            if shape.geometry != 'line' and min(w, h) > 4:
+                mask[2:-2, 2:-2] = False
+            record.update(
+                roi_bbox=roi,
+                local_bool_mask=mask,
+                digest=hashlib.sha256(str(roi).encode() + mask.tobytes()).hexdigest(),
+            )
+    if 'roi_bbox' not in record:
+        record.update(
+            roi_bbox=(x0, y0, 0, 0),
+            local_bool_mask=np.empty((0, 0), bool),
+            digest=hashlib.sha256(str((x0, y0, 0, 0)).encode()).hexdigest(),
+        )
+    record.update(
+        id=shape.id,
+        fingerprint=fingerprint,
+        source_roi_sha256=hashlib.sha256(rgb[crop].tobytes()).hexdigest(),
+        fill=style.get('fill'),
+        fill_gradient=copy.deepcopy(style.get('fill_gradient')),
+        measurement_bbox=list(shape.bbox),
+        geometry=shape.geometry,
+        confidence='source_supported' if record['local_bool_mask'].any() else 'no_decoration_support',
+        locks=sorted((locks or {}).get(shape.id, ())),
+        line=style.get('line'),
+        shadow=style.get('shadow'),
+    )
+    return record
+
+
 def _sample_shape_style(
     source_rgb: np.ndarray,
     shape: NativeShapeSpec,
@@ -655,6 +1036,7 @@ def _sample_shape_style(
     src_lab: np.ndarray | None = None,
     icons: list[VisualAssetSpec] | None = None,
     media_boxes: list[list[float]] | None = None,
+    measure_outline: bool = True,
     locked_fields: dict[str, set[str]] | None = None,
 ) -> tuple[dict, dict | None]:
     """Polarity-agnostic CIELAB fill, gradient, opacity, stroke, and shadow sampler.
@@ -820,6 +1202,7 @@ def _sample_shape_style(
         clean_int = interior
 
     # Honor explicit locked fill overrides immediately
+    out_l = {}
     if _is_locked(locked_fields, shape.id, 'fill_color') and _parse_hex(shape.fill_color):
         c0_l = shape.fill_color.upper()
         op_l = round(float(shape.fill_opacity), 3) if _is_locked(locked_fields, shape.id, 'fill_opacity') else 1.0
@@ -836,10 +1219,11 @@ def _sample_shape_style(
             out_l['adj_px'] = adj_px
         if shape.stroke_color and (shape.stroke_width_pt > 0 or _is_locked(locked_fields, shape.id, 'stroke_color')):
             out_l['line'] = {'color': shape.stroke_color.upper(), 'width_pt': max(0.75, float(shape.stroke_width_pt or 1.0))}
-        return out_l, None
+        # Decorations are measured independently of a fill lock.
 
     # 1. Thin accent bars (`min(bw, bh) <= 20` — polarity-agnostic, supports vivid, neon, charcoal, silver, white)
-    if min(bw, bh) <= 20 and shape.role in ('accent_bar', 'section_tag', 'card', 'subcard', 'banner', 'header_pill'):
+    if ((min(bw, bh) <= 20 and shape.role in ('accent_bar', 'section_tag', 'banner', 'header_pill'))
+            or (min(bw,bh)<18 and shape.role in ('card','subcard'))):
         if min(bw, bh) <= 10 and shape.role in ('accent_bar', 'section_tag'):
             pts_bar = patch.reshape(-1, 3).astype(np.float32)
             lab_bar = patch_lab.reshape(-1, 3)
@@ -870,7 +1254,7 @@ def _sample_shape_style(
             out_bar['corner_radius_px'] = r_px
         if adj_px is not None:
             out_bar['adj_px'] = adj_px
-        return out_bar, None
+        return {**out_bar, **out_l}, None
 
     # 2. Connector arrows — sample core pixels contrasting with exterior backdrop (ZERO `_rel_lum > 0.30` crush!)
     if shape.role == 'connector_arrow':
@@ -892,7 +1276,7 @@ def _sample_shape_style(
             out_ar['corner_radius_px'] = r_px
         if adj_px is not None:
             out_ar['adj_px'] = adj_px
-        return out_ar, None
+        return {**out_ar, **out_l}, None
 
     # 3. General containers, pills, frames, badges, dropdowns — polarity-agnostic Lab fitting
     yy, xx = np.nonzero(clean_int)
@@ -957,7 +1341,7 @@ def _sample_shape_style(
             out_fade['corner_radius_px'] = r_px
         if adj_px is not None:
             out_fade['adj_px'] = adj_px
-        return out_fade, None
+        return {**out_fade, **out_l}, None
 
     # Spatial gradient stop estimation without ANY light-surface min_l/max_l clamps
     if len(yy_t) >= 16:
@@ -1069,20 +1453,10 @@ def _sample_shape_style(
     elif shape.role in ('card', 'subcard', 'dropdown_box', 'outer_group_frame') and not shape.id.startswith('sh_ppill_'):
         if shape.stroke_color and shape.stroke_width_pt > 0:
             out['line'] = {'color': shape.stroke_color.upper(), 'width_pt': float(shape.stroke_width_pt)}
-        else:
-            # A visible outline must differ from both the fill and the exterior.
-            bdr_mask = np.zeros((bh, bw), dtype=bool)
-            bdr_mask[:2, :] = True
-            bdr_mask[-2:, :] = True
-            bdr_mask[:, :2] = True
-            bdr_mask[:, -2:] = True
-            bdr_mask &= ~base_excl
-            bdr_pts_lab = patch_lab[bdr_mask]
-            if len(bdr_pts_lab) >= 16:
-                contrasting = (delta_e_cie2000(bdr_pts_lab, med_lab) >= 5.0) & (delta_e_cie2000(bdr_pts_lab, ext_lab) >= 5.0)
-                if contrasting.mean() >= 0.60:
-                    b_col = _hex(np.median(patch[bdr_mask][contrasting], axis=0))
-                    out['line'] = {'color': b_col, 'width_pt': 0.8}
+        elif measure_outline:
+            line = _ridge_outline(source_rgb, fg_exclusion, shape)
+            if line:
+                out['line'] = line
     elif shape.stroke_color and shape.stroke_width_pt > 0:
         out['line'] = {'color': shape.stroke_color.upper(), 'width_pt': float(shape.stroke_width_pt)}
 
@@ -1106,6 +1480,9 @@ def _sample_shape_style(
         if de_p90 > 14.0 or mae > 18.0:
             suspect_info = {'mae': round(mae, 2), 'de2000_p90': round(de_p90, 2), 'suspect': True}
 
+    if out_l and 'fill_gradient' not in out_l:
+        out.pop('fill_gradient', None)
+    out.update(out_l)
     return out, suspect_info
 
 
@@ -4811,6 +5188,7 @@ def solve_style_and_layout(
     *,
     masks: dict[str, np.ndarray] | None = None,
     ink_masks: dict[str, np.ndarray] | None = None,
+    previous_decorations: dict | None = None,
     locked_fields: dict[str, set[str]] | None = None,
 ) -> dict:
     """Stage 2 Immutable Single-Pass Constraint Solver:
@@ -5342,6 +5720,7 @@ def solve_style_and_layout(
     # 4. Sample shape styles with pixel-level `fg_ink_mask` & flag `shape_recon_suspect` (`<=160px`)
     shape_styles: dict[str, dict] = {}
     shape_recon_suspect: dict[str, dict] = {}
+    decorations = {}
 
     for s in bp.shapes:
         s_src_bb = source_bboxes.get(s.id)
@@ -5363,16 +5742,24 @@ def solve_style_and_layout(
             s,
             fg_ink_mask,
             sample_bbox=s_samp_bb,
+            measure_outline=s.role not in ('card','subcard'),
             src_lab=src_lab,
             icons=icon_specs,
             media_boxes=s_media_boxes,
             locked_fields=lf,
         )
+        decorations[s.id] = measure_decoration(src_rgb, s, bp, fg_ink_mask, st_dict,
+                                               (previous_decorations or {}).get(s.id), lf)
         shape_styles[s.id] = st_dict
         if suspect is not None:
             shape_recon_suspect[s.id] = suspect
 
     _unify_grid_styles(bp.shapes, shape_styles, locked_fields=lf)
+    for shape in bp.shapes:
+        style = shape_styles[shape.id]
+        record = decorations[shape.id]
+        if record['fill'] != style.get('fill') or record.get('fill_gradient') != style.get('fill_gradient'):
+            decorations[shape.id] = measure_decoration(src_rgb, shape, bp, fg_ink_mask, style, locks=lf)
 
     # 5. Unified containment DAG (`parent_of` + `host_of`) & joint obstacle typography calibration
     shape_by_id = {s.id: s for s in bp.shapes}
@@ -5454,6 +5841,7 @@ def solve_style_and_layout(
         'text_styles': _sync_text_styles_dict(text_nodes),
         'source_bboxes': source_bboxes,
         'shape_recon_suspect': shape_recon_suspect,
+        'decorations': decorations,
         'masks': local_masks,
         'anchor_pack': pack,
         '_locked_fields': lf,
@@ -5470,6 +5858,7 @@ def refine_and_measure(
     anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
     ink_masks: dict[str, np.ndarray] | None = None,
+    previous_decorations: dict | None = None,
     locked_fields: dict[str, set[str]] | None = None,
     fonts_manifest: dict | None = None,
 ) -> dict:
@@ -5484,5 +5873,6 @@ def refine_and_measure(
         use_fonts,
         masks=masks,
         ink_masks=ink_masks,
+        previous_decorations=previous_decorations,
         locked_fields=locked_fields,
     )

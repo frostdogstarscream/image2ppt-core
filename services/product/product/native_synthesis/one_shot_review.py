@@ -364,13 +364,14 @@ def _call_stage2_solver(
     *,
     anchor_pack: CVAnchorPack | None,
     masks: dict[str, np.ndarray] | None,
+    previous_decorations: dict | None = None,
     locked_fields: dict[str, set[str]],
 ) -> dict:
     solve_fn = getattr(_style_measure, 'solve_style_and_layout', None)
     if callable(solve_fn) and anchor_pack is not None:
         sig = inspect.signature(solve_fn)
         kw = {}
-        for k, v in (('masks', masks), ('ink_masks', masks), ('locked_fields', locked_fields)):
+        for k, v in (('masks', masks), ('ink_masks', masks), ('previous_decorations', previous_decorations), ('locked_fields', locked_fields)):
             if k in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
                 kw[k] = v
         return solve_fn(source_rgb, anchor_pack, bp, ocr_lines, fonts_manifest, **kw)
@@ -378,7 +379,7 @@ def _call_stage2_solver(
     ref_fn = _style_measure.refine_and_measure
     sig = inspect.signature(ref_fn)
     kw = {}
-    for k, v in (('anchor_pack', anchor_pack), ('masks', masks), ('ink_masks', masks), ('locked_fields', locked_fields)):
+    for k, v in (('anchor_pack', anchor_pack), ('masks', masks), ('ink_masks', masks), ('previous_decorations', previous_decorations), ('locked_fields', locked_fields)):
         if k in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
             kw[k] = v
     return ref_fn(source_rgb, bp, ocr_lines, fonts_manifest, **kw)
@@ -793,6 +794,7 @@ def apply_refinement_patch(
         fonts_manifest,
         anchor_pack=pack,
         masks=eff_masks,
+        previous_decorations=base_state.get('decorations'),
         locked_fields=locked_fields,
     )
     # A fill lock reads the blueprint's color, which can be a single rough
@@ -1051,5 +1053,13 @@ def apply_refinement_patch(
         noop_state['rejected_patch_items'] = rejected_patch_items
         return noop_state, False
 
+    for shape in updated['blueprint'].shapes:
+        record = updated.get('decorations', {}).get(shape.id)
+        style = updated['shape_styles'].get(shape.id)
+        if record and style and (record.get('fill') != style.get('fill')
+                                 or record.get('measurement_bbox') != shape.bbox
+                                 or record.get('fill_gradient') != style.get('fill_gradient')):
+            updated['decorations'][shape.id] = _style_measure.measure_decoration(
+                source_rgb, shape, updated['blueprint'], fg_ink_up, style, locks=locked_fields)
     updated['text_styles'] = _style_measure._sync_text_styles_dict(updated['text_nodes'])
     return updated, True

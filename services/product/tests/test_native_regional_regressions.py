@@ -212,3 +212,29 @@ def test_office_refinement_rejects_new_wrap_or_a_worse_neighbor():
     assert _verify_calibrated_text(page, previous, candidate, replacements, lines, lines) == {'side'}
     wrapped = {**lines,'title':[[7,7,20,9],[7,17,20,9]]}
     assert 'title' in _verify_calibrated_text(page, previous, candidate, replacements, lines, wrapped)
+
+
+def test_office_obstacle_gate_uses_added_ink_and_table_carrier():
+    from product.native_synthesis.pipeline import _verify_calibrated_text
+
+    source = np.full((80, 140, 3), 255, np.uint8)
+    previous = source.copy()
+    previous[20:28, 20:36] = 0
+    text = dict(id='t', type='text', text='t', bbox=[10, 18, 72, 14], source_text_bbox=[35, 20, 18, 8], z=3)
+    old = {'t': [[15, 20, 18, 8]]}
+    new = {'t': [[35, 20, 18, 8]]}
+    for obj in [
+        dict(id='icon', type='image', bbox=[38, 18, 20, 20], z=2),
+        dict(id='sep', type='shape', geometry='line', bbox=[44, 5, 1, 60], z=2),
+        dict(id='logo', type='image', bbox=[52, 0, 80, 75], z=2),
+    ]:
+        page = {'source_rgb': source, 'measured': {}, 'ir': {'nodes': [text, obj]}}
+        candidate = source.copy()
+        candidate[20:28, 52:53] = 244
+        assert _verify_calibrated_text(page, previous, candidate, {'t': text}, old, new) == {'t'}
+    table = dict(id='tab', type='table', rows=[['x']], transparent_cells=True, bbox=[10, 12, 65, 26], z=2)
+    card = dict(id='bg', type='shape', geometry='rect', bbox=[4, 6, 90, 60], z=1)
+    page = {'source_rgb': source, 'measured': {}, 'ir': {'nodes': [card, table]}}
+    assert not _verify_calibrated_text(
+        page, previous, source, {'tab': table}, {'tab[1,1]': old['t']}, {'tab[1,1]': new['t']}
+    )

@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import copy
 import os
+import hashlib
+import numpy as np
+from PIL import Image
 from pathlib import Path
 import shutil
 from tempfile import NamedTemporaryFile
@@ -531,11 +534,52 @@ def synthesize_slide_ir(
             s = shape_by_id[obj_id]
             st = local_shape_styles.get(s.id) or {'fill': s.fill_color or 'FFFFFF', 'fill_opacity': s.fill_opacity}
             ir_node = _shape_to_ir_node(s, st, z_seq, f'ev-{s.id}', (cw, ch))
+            record = measured.get('decorations', {}).get(s.id, {})
+            rgba = record.get('card_rgba')
+            if rgba is not None:
+                alpha = rgba[:, :, 3]
+                # Check at the only emission point, including 14--19 px strips.
+                if (
+                    min(alpha.shape) >= 14
+                    and np.mean(alpha < 8) < 0.88
+                    and np.any(alpha == 255)
+                    and (alpha >= 200).sum() / max(1, (alpha > 0).sum()) >= 0.35
+                ):
+                    key = hashlib.sha256(rgba.tobytes() + str(rgba.shape).encode()).hexdigest()
+                    path = out_root / 'assets' / f'card-{key}.png'
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if not path.exists():
+                        with NamedTemporaryFile(dir=path.parent, prefix='.card-', delete=False) as handle:
+                            staged = Path(handle.name)
+                        try:
+                            Image.fromarray(rgba).save(staged, format='PNG')
+                            os.replace(staged, path)
+                        finally:
+                            staged.unlink(missing_ok=True)
+                    ir_assets.append(
+                        {
+                            'id': f'ast-card-{s.id}',
+                            'path': path.relative_to(out_root).as_posix(),
+                            'purpose': 'module',
+                            'sha256': digest(path),
+                            'contains_evidence_ids': [],
+                            'description': 'Text-free card with integral glow',
+                        }
+                    )
+                    ir_node = {
+                        'id': s.id,
+                        'type': 'image',
+                        'bbox': record['card_bbox'],
+                        'z': z_seq,
+                        'evidence_ids': [f'ev-{s.id}'],
+                        'asset_id': f'ast-card-{s.id}',
+                    }
             ir_evidence.append({
                 'id': f'ev-{s.id}',
                 'kind': 'shape',
                 'bbox': _clamp_canvas_bbox(s.bbox, cw, ch) if s.geometry == 'line' else list(ir_node['bbox']),
-                'description': f'Native {s.role} ({s.geometry})',
+                'description': (f'Text-free raster {s.role} with integral glow' if ir_node['type']=='image'
+                                else f'Native {s.role} ({s.geometry})'),
             })
             ir_nodes.append(ir_node)
             z_seq += 1
@@ -795,6 +839,11 @@ def synthesize_slide_ir(
         'groups': verified_groups,
         'unresolved_evidence_ids': [],
     }
+    for sid,record in measured.get('decorations', {}).items():
+        if record.get('diagnostic') and sid in shape_by_id:
+            ir['review_notes'].append(f"{sid}: {record['diagnostic']}")
+        if record.get('card_rgba') is not None and any(n['id']==sid and n['type']=='image' for n in ir_nodes):
+            ir['review_notes'].append(f"{sid}: raster card with integral glow; native text retained")
     from .data_graphics import promote_data_graphics
     promote_data_graphics(ir, bp, layout_data, ocr_lines, staged_source)
     ir_path = out_root / 'slideir.json'

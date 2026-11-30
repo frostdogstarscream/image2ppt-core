@@ -159,3 +159,104 @@ def test_repair_candidate_retains_solved_text_outside_the_patch():
     assert nodes['intro'] == intro
     assert candidate['text_styles']['intro']['bbox'] == intro['bbox']
     assert nodes['caption']['font']['size_pt'] == 15.0
+
+
+def test_faint_border_height_cutoff_and_two_adjacent_edges():
+    from product.native_synthesis.style_measure import _sample_shape_style
+
+    for height in (17, 18, 20, 21):
+        rgb = np.full((140, 220, 3), 250, np.uint8)
+        x, y, w = 36, 48, 144
+        rgb[y : y + height, x : x + w] = 248
+        rgb[y, x : x + w] = rgb[y : y + height, x + w - 1] = (236, 238, 241)  # AA #E5E7EB
+        rgb[y : y + height, x : x + 4] = (53, 98, 174)
+        rgb[y + height : y + height + 3, x : x + w] = 244
+        shape = NativeShapeSpec(id='row', role='card', geometry='rect', bbox=[x, y, w, height])
+        excluded = np.zeros(rgb.shape[:2], bool)
+        excluded[y : y + height, x : x + 4] = True  # Registered left accent.
+        style, _ = _sample_shape_style(rgb, shape, excluded)
+        assert ('line' in style) == (height >= 18)
+
+
+def test_locked_card_reuses_only_source_supported_decorations():
+    from product.native_synthesis.style_measure import _sample_shape_style, measure_decoration
+
+    rgb = np.full((210, 280, 3), 255, np.uint8)
+    rgb[76:132, 72:208] = [228, 231, 235]
+    rgb[77:131, 73:207] = 248
+    for offset, shade in enumerate((242, 245, 248, 252, 254)):
+        rgb[132 + offset, 74:206] = shade
+    shape = NativeShapeSpec(id='row', role='card', geometry='rect', bbox=[72, 76, 136, 56], fill_color='EEEEEE')
+    bp = NativeSlideBlueprint(shapes=[shape])
+    ink = np.zeros(rgb.shape[:2], bool)
+    style, _ = _sample_shape_style(rgb, shape, ink, locked_fields={'row': {'fill_color'}})
+    first = measure_decoration(rgb, shape, bp, ink, style)
+    assert style['fill'] == 'EEEEEE' and style['line'] and style['shadow']
+    copy_style = {'fill': style['fill']}
+    cached = measure_decoration(rgb, shape, bp, ink, copy_style, first)
+    assert all(copy_style[k] == style[k] for k in ('line', 'shadow'))
+    assert cached['digest'] == first['digest'] and cached['local_bool_mask'].size < ink.size
+
+    pack = CVAnchorPack(image_size=(rgb.shape[1], rgb.shape[0]))
+    original = solve_style_and_layout(rgb, pack, bp, [], {})
+    patch = CropRefinementPatch(verdict='REVISE', shape_patches=[dict(id='row', fill_color='F8F8F8')])
+    updated, changed = apply_refinement_patch(rgb, original, patch, [], {}, anchor_pack=pack)
+    assert changed
+    for field in ('line', 'shadow'):
+        assert updated['shape_styles']['row'][field] == original['shape_styles']['row'][field]
+        assert updated['decorations']['row'][field] == updated['shape_styles']['row'][field]
+
+
+def test_glow_card_uses_one_solid_core_asset_or_native_gap(tmp_path):
+    from PIL import Image
+    from product.materialize import digest
+    from product.native_synthesis.synthesizer import synthesize_slide_ir
+    from product.native_synthesis.style_measure import _card_decoration
+
+    source = np.full((230, 320, 3), 255, np.uint8)
+    x, y, w, h = 85, 75, 150, 80
+    for offset in range(8, 0, -1):
+        source[y - offset : y + h + offset, x - offset : x + w + offset] = [255, 120 + offset * 12, 250]
+    source[y : y + h, x : x + w] = 238
+    source[y + 25 : y + 35, x + 15 : x + 50] = 0
+    shape = NativeShapeSpec(id='card', role='card', geometry='rect', bbox=[x, y, w, h])
+    style = {'fill': 'EEEEEE', 'fill_opacity': 1}
+    ink = np.zeros(source.shape[:2], bool)
+    record = _card_decoration(source, shape, ink, style)
+    card = record['card_rgba']
+    ox, oy, _, _ = record['card_bbox']
+    assert np.all(card[y - oy : y + h - oy, x - ox : x + w - ox] == [238, 238, 238, 255])
+    path = tmp_path / 'input.png'
+    Image.fromarray(source).save(path)
+    measured = {
+        'blueprint': NativeSlideBlueprint(shapes=[shape]),
+        'shape_styles': {'card': style},
+        'text_nodes': [
+            dict(
+                id='label',
+                bbox=[100, 100, 65, 18],
+                text='Native',
+                font=dict(latin='Arial', ea='Arial', size_pt=12),
+                color='000000',
+                source_text_bbox=[100, 100, 55, 14],
+            )
+        ],
+        'parent_of': {'label': 'card'},
+        'decorations': {'card': record},
+    }
+
+    def emit():
+        return synthesize_slide_ir(
+            path, digest(path), (320, 230), (320, 230), measured, {'color': 'FFFFFF'}, out_dir=tmp_path / 'out'
+        )[0]
+
+    ir = emit()
+    assert [(n['id'], n['type']) for n in ir['nodes']] == [('card', 'image'), ('label', 'text')]
+    assert ir['groups'][0]['member_ids'] == ['card', 'label']
+    for alpha in (5, 40, 51):
+        measured['decorations']['card'] = {**record, 'card_rgba': np.full((16, 100, 4), alpha, np.uint8)}
+        assert not emit()['assets']
+    # Overlapping foreign artwork makes extraction unsafe.
+    ink[74, 100:110] = True
+    unsafe = _card_decoration(source, shape, ink, style)
+    assert 'card_rgba' not in unsafe and unsafe['diagnostic'] == 'unfitted_shadow_gap'

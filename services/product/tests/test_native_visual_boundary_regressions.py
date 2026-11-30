@@ -229,3 +229,66 @@ def test_declared_scenery_survives_object_growth_and_model_dilation(tmp_path):
     clean = np.array(Image.open(tmp_path / result['asset_path']).convert('RGB'))
     assert np.array_equal(clean[143:196, :300], image[143:196, :300])
     assert np.linalg.norm(clean[125, 150].astype(float) - image[125, 150]) > 30
+
+
+def test_clean_plate_owns_aa_but_preserves_nearby_icons_and_close_cards(tmp_path):
+    for gap in (8, 10, 14, 20):
+        src = np.full((128, 256, 3), 255, np.uint8)
+        for x in range(28, 128):
+            fill = np.array([25, x, 180])
+            src[38:68, x] = fill
+            for delta, opacity in enumerate((0.55, 0.22), 1):
+                src[38 - delta, x] = src[67 + delta, x] = np.rint(fill * opacity + 255 * (1 - opacity))
+        src[74:94, 28:128] = [22, 66, 160]
+        ix = 128 + gap
+        src[42:68, ix : ix + 26] = [221, 0, 40]
+        bbox = [ix, 42, 26, 26]
+        # Alternate between an unregistered residual and an unextracted asset,
+        # including a late erase request which overlaps the declared icon.
+        declared = gap in (10, 20)
+        extra = np.zeros(src.shape[:2], bool)
+        if declared:
+            extra[42:68, ix : ix + 26] = True
+        bp = NativeSlideBlueprint(
+            background={'mode': 'scenery_cleanplate', 'primary_color': 'FFFFFF'},
+            shapes=[
+                dict(id='pill', role='header_pill', bbox=[28, 38, 100, 30]),
+                dict(id='card', role='card', bbox=[28, 72, 100, 22]),
+            ],
+            visual_assets=[dict(id='red', asset_kind='icon', bbox=bbox)] if declared else [],
+        )
+        result = build_clean_background(
+            src,
+            bp,
+            {},
+            [],
+            tmp_path,
+            confirmed_asset_ids=set(),
+            extra_erase_mask=extra,
+            master_plate=np.full_like(src, 255),
+        )
+        clean = np.asarray(Image.open(tmp_path / result['asset_path']))
+        assert np.array_equal(clean[42:68, ix : ix + 26], src[42:68, ix : ix + 26])
+        assert clean[36:94, 30:126].min() == 255
+
+
+def test_rounded_gradient_edge_ramp_tracks_curved_normals(tmp_path):
+    rgb = np.full((135, 240, 3), 255, np.uint8)
+    y, x = np.indices(rgb.shape[:2])
+    distance = np.hypot(np.maximum(abs(x + 0.5 - 108) - 48, 0), y + 0.5 - 62) - 16
+    opacity = np.clip(1 - distance / 2.0, 0, 1)
+    fill = np.stack([x * 0.45 + 22, x * 0.15 + 100, np.full_like(x, 162)], axis=2)
+    rgb[:] = np.rint(255 + (fill - 255) * opacity[:, :, None])
+    rgb[48:74, 180:206] = [230, 25, 65]
+    bp = NativeSlideBlueprint(
+        background={'mode': 'scenery_cleanplate', 'primary_color': 'FFFFFF'},
+        shapes=[
+            dict(id='pill', role='header_pill', geometry='roundRect', bbox=[44, 46, 128, 32], corner_radius_px=16)
+        ],
+    )
+    result = build_clean_background(
+        rgb, bp, {'pill': {'corner_radius_px': 16}}, [], tmp_path, master_plate=np.full_like(rgb, 255)
+    )
+    clean = np.asarray(Image.open(tmp_path / result['asset_path']))
+    assert np.array_equal(clean[48:74, 180:206], rgb[48:74, 180:206])
+    assert np.max(np.abs(clean[opacity > 0.05].astype(int) - 255)) == 0

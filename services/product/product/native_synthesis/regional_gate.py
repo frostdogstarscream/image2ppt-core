@@ -1194,6 +1194,8 @@ def _collect_object_inventory(measured: dict, bundle: AssetBundle) -> dict[str, 
                 round(float(st.get('fill_opacity', 1.0)), 3) if st.get('fill_opacity') is not None else 1.0,
                 json.dumps(st.get('fill_gradient'), sort_keys=True) if st.get('fill_gradient') else '',
                 json.dumps(st.get('line'), sort_keys=True) if st.get('line') else '',
+                json.dumps(st.get('shadow'), sort_keys=True),
+                (measured.get('decorations', {}).get(s.id) or {}).get('digest'),
                 st.get('corner_radius_px'),
                 st.get('adj_px'),
                 s.id in sup_s,
@@ -1415,6 +1417,23 @@ def _merge_accepted_groups_into_state(
             seen_sids.add(s2.id)
             if s2.id in (m2_orig.get('shape_styles') or {}):
                 m_merged.setdefault('shape_styles', {})[s2.id] = copy.deepcopy(m2_orig['shape_styles'][s2.id])
+    records = m_merged.setdefault('decorations', {})
+    for sid in accepted_ids:
+        records.pop(sid, None)
+        if sid in m2_orig.get('decorations', {}):
+            records[sid] = copy.deepcopy(m2_orig['decorations'][sid])
+    m_merged['_refresh_decorations'] = [
+        shape.id
+        for shape in new_shapes
+        if shape.role in ('card', 'subcard')
+        and any(
+            _inter_area(
+                [shape.bbox[0] - 52, shape.bbox[1] - 52, shape.bbox[2] + 104, shape.bbox[3] + 104],
+                [x, y, r - x, b - y],
+            )
+            for x, y, r, b in accepted_windows
+        )
+    ]
     bp1.shapes = new_shapes
 
     # 2. Merge text_blocks & text_nodes

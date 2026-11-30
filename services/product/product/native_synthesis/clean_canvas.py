@@ -176,6 +176,12 @@ def _expand_footprint_and_shadow(
     ubox: Sequence[float],
     excl_other_seeds: np.ndarray,
     *,
+    neighbor_core: np.ndarray | None = None,
+    global_protect_mask: np.ndarray | None = None,
+    known_core: np.ndarray | None = None,
+    residual_protect: np.ndarray | None = None,
+    geometry: str | None = None,
+    radius: float | None = None,
     grow_x: int = 40,
     grow_y: int = 36,
     shadow_sweep_px: int = 28,
@@ -189,15 +195,15 @@ def _expand_footprint_and_shadow(
     ux0, uy0, uw, uh = [float(v) for v in ubox[:4]]
     ux1, uy1 = ux0 + uw, uy0 + uh
 
-    margin_x = max(grow_x, shadow_sweep_px + 8)
-    margin_y = max(grow_y, shadow_sweep_px + 8)
+    margin_x = max(grow_x, shadow_sweep_px + 8, base_pad)
+    margin_y = max(grow_y, shadow_sweep_px + 8, base_pad)
     wx0 = max(0, int(math.floor(ux0)) - margin_x)
     wy0 = max(0, int(math.floor(uy0)) - margin_y)
     wx1 = min(w, int(math.ceil(ux1)) + margin_x)
     wy1 = min(h, int(math.ceil(uy1)) + margin_y)
     if wx1 <= wx0 + 2 or wy1 <= wy0 + 2:
         out = np.zeros((h, w), dtype=bool)
-        _mask_bbox(out, ubox, pad=base_pad)
+        _mask_bbox(out, ubox, pad=0)
         return out
 
     wh, ww = wy1 - wy0, wx1 - wx0
@@ -216,26 +222,24 @@ def _expand_footprint_and_shadow(
     seed_core = np.zeros((wh, ww), dtype=bool)
     seed_core[max(0, sy0):min(wh, sy1), max(0, sx0):min(ww, sx1)] = True
 
-    # Sample object's own color distribution inside seed_core to prevent flooding into unrelated wide scenery
-    obj_fg_in = seed_core & ((de_ext >= 4.5) | (l2_ext >= 12.0))
-    has_obj_color = int(obj_fg_in.sum()) >= 16
-    if has_obj_color:
-        obj_pts = win_lab[obj_fg_in]
-        q_lo = np.percentile(obj_pts, 20, axis=0)
-        q_hi = np.percentile(obj_pts, 80, axis=0)
-        obj_med = np.median(obj_pts, axis=0)
-        de_to_obj = np.minimum(
-            delta_e_cie2000(win_lab, obj_med),
-            np.minimum(delta_e_cie2000(win_lab, q_lo), delta_e_cie2000(win_lab, q_hi)),
-        )
-    else:
-        de_to_obj = np.zeros((wh, ww), dtype=np.float32)
-
-    near_seed = np.zeros((wh, ww), dtype=bool)
-    near_seed[
-        max(0, sy0 - 20):min(wh, sy1 + 20),
-        max(0, sx0 - 20):min(ww, sx1 + 20),
-    ] = True
+    contour_distance = None
+    if geometry in ('roundRect', 'ellipse'):
+        yy, xx = np.indices(seed_core.shape)
+        cx, cy = (sx0 + sx1) / 2, (sy0 + sy1) / 2
+        hw, hh = max(0.5, (sx1 - sx0) / 2), max(0.5, (sy1 - sy0) / 2)
+        if geometry == 'ellipse':
+            seed_core &= ((xx + 0.5 - cx) / hw) ** 2 + ((yy + 0.5 - cy) / hh) ** 2 <= 1
+        elif radius is not None:
+            r = max(0.0, min(float(radius), hw, hh))
+            contour_distance = (
+                np.hypot(
+                    np.maximum(0, np.abs(xx + 0.5 - cx) - hw + r), np.maximum(0, np.abs(yy + 0.5 - cy) - hh + r)
+                )
+                - r
+            )
+            seed_core &= contour_distance <= 0
+    if not seed_core.any():
+        return np.zeros((h, w), bool)
 
     grow_box = np.zeros((wh, ww), dtype=bool)
     grow_box[
@@ -244,32 +248,50 @@ def _expand_footprint_and_shadow(
     ] = True
 
     fg_cand = grow_box & ((de_ext >= 4.5) | (l2_ext >= 12.0))
-    if has_obj_color:
-        fg_cand &= (near_seed | (de_to_obj <= 26.0))
+    # Classify disconnected residuals before any operation can bridge a gap.
+    roi = np.s_[wy0:wy1, wx0:wx1]
+    blocked = np.zeros_like(seed_core)
+    if neighbor_core is not None:
+        # Count every owner, then subtract the current object's own rectangular
+        # contribution before testing its curved silhouette.
+        own_box = np.zeros_like(seed_core)
+        own_box[sy0:sy1, sx0:sx1] = True
+        blocked |= (neighbor_core[roi] > own_box.astype(np.uint16)) & ~seed_core
+    if global_protect_mask is not None:
+        blocked |= global_protect_mask[roi]
+    fg_cand &= ~blocked
+    _, labels = cv2.connectedComponents(fg_cand.astype(np.uint8), connectivity=8)
+    attached = np.isin(labels, np.unique(labels[seed_core & fg_cand])) & fg_cand
 
-    if static_guard is not None and master_plate is not None:
-        mp_win = master_plate[wy0:wy1, wx0:wx1].astype(np.float32)
-        already_clean_master = static_guard[wy0:wy1, wx0:wx1] & (np.abs(win_rgb - mp_win).max(axis=2) <= 4.5) & (~seed_core)
-        fg_cand &= (~already_clean_master)
-    elif static_guard is not None:
-        # Without master_plate, only grow beyond near_seed into static_guard if color matches object
-        fg_cand &= (~(static_guard[wy0:wy1, wx0:wx1] & (~near_seed) & (de_to_obj > 18.0)))
-
-    fg_closed = cv2.morphologyEx(fg_cand.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) > 0
-    n_cc, lbl, _, _ = cv2.connectedComponentsWithStats(fg_closed.astype(np.uint8), 8)
-    footprint = seed_core.copy()
-    seed_dil = cv2.dilate(seed_core.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
-    for cid in range(1, n_cc):
-        comp = lbl == cid
-        if (comp & seed_dil).any():
-            footprint |= comp
-
-    # Dilate solid footprint by base_pad to cover anti-aliased borders and rounded arcs cleanly
-    if base_pad > 0:
-        k_base = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * base_pad + 1, 2 * base_pad + 1))
-        footprint_padded = cv2.dilate(footprint.astype(np.uint8), k_base) > 0
-    else:
-        footprint_padded = footprint.copy()
+    # Nearest inner sample supplies the local foreground endpoint of the AA ramp.
+    yy, xx = np.indices(seed_core.shape)
+    nx = np.clip(xx, max(0, sx0), max(0, sx1 - 1))
+    ny = np.clip(yy, max(0, sy0), max(0, sy1 - 1))
+    if geometry in ('roundRect', 'ellipse'):
+        _, nearest = cv2.distanceTransformWithLabels(
+            (~seed_core).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+        )
+        inner_y, inner_x = np.nonzero(seed_core)
+        ny, nx = inner_y[nearest - 1], inner_x[nearest - 1]
+    distance = contour_distance if contour_distance is not None else np.hypot(xx - nx, yy - ny)
+    direction = win_rgb[ny, nx] - bg_rgb
+    length_sq = (direction * direction).sum(axis=2)
+    t = ((win_rgb - bg_rgb) * direction).sum(axis=2) / np.maximum(length_sq, 1)
+    aa = (distance > 0) & (distance <= 2) & (length_sq >= 144) & (t >= 0.05) & (t <= 1.05) & ~blocked
+    if aa.any():
+        projected = bg_rgb[aa] + np.clip(t[aa], 0, 1)[:, None] * direction[aa]
+        aa[aa] = delta_e_cie2000(win_lab[aa], rgb_to_lab(projected)) <= 3.5
+    # Only ramps that touch the inner edge own their outer samples.
+    _, ramps = cv2.connectedComponents((seed_core | aa).astype(np.uint8), connectivity=8)
+    footprint = seed_core | (aa & np.isin(ramps, np.unique(ramps[seed_core])))
+    if global_protect_mask is not None:
+        residual = fg_cand & ~attached & ~footprint
+        if known_core is not None:
+            residual &= ~known_core[roi]
+        padding = cv2.dilate(residual.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        if residual_protect is None:
+            residual_protect = global_protect_mask
+        residual_protect[roi] |= padding & ~seed_core & ~(known_core[roi] if known_core is not None else seed_core)
 
     # +28px monotonic radial drop-shadow sweep around object footprint
     shadow_mask = np.zeros((wh, ww), dtype=bool)
@@ -286,7 +308,7 @@ def _expand_footprint_and_shadow(
             gy_s = cv2.Sobel(gray_w, cv2.CV_32F, 0, 1, ksize=3) / 8.0
             grad_mag = np.hypot(gx_s, gy_s)
             soft_shadow_px = (
-                in_sweep
+                in_sweep & ~blocked & ~(fg_cand & ~attached)
                 & ((l2_ext >= 5.5) & (de_ext >= 3.0))
                 & (l2_ext <= 46.0)
                 & (grad_mag <= 14.0)
@@ -299,10 +321,8 @@ def _expand_footprint_and_shadow(
                     scomp = lbl_s == sid
                     if (scomp & sh_seed).any():
                         shadow_mask |= scomp
-                if shadow_mask.any():
-                    shadow_mask = cv2.dilate(shadow_mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
 
-    local_erase = footprint_padded | shadow_mask
+    local_erase = (footprint | shadow_mask) & ~blocked
     if static_guard is not None and master_plate is not None:
         mp_win = master_plate[wy0:wy1, wx0:wx1].astype(np.float32)
         clean_master = static_guard[wy0:wy1, wx0:wx1] & (np.abs(win_rgb - mp_win).max(axis=2) <= 3.5) & (~seed_core)
@@ -470,7 +490,7 @@ def _try_donor_fill(
                 off = np.clip(np.median(ring_src - mp_ring, axis=0), -16.0, 16.0)
                 mp_mae = float(np.abs((mp_ring + off[None, :]) - ring_src).mean())
                 if mp_mae <= 7.5:
-                    out = _blend_donor_component(out, master_plate, comp, ring, (x0, y0, bw, bh))
+                    out[comp] = np.clip(master_plate[comp].astype(float)+off,0,255).round().astype(np.uint8)
                     rem[comp] = False
                     continue
 
@@ -843,6 +863,7 @@ def build_clean_background(
     ink_masks: dict[str, np.ndarray] | None = None,
     master_plate: np.ndarray | None = None,
     source_bboxes: dict[str, list[float]] | None = None,
+    decorations: dict | None = None,
     extra_erase_mask: np.ndarray | None = None,
     confirmed_asset_ids: set[str] | None = None,
     suppressed_shape_ids: set[str] | None = None,
@@ -912,28 +933,62 @@ def build_clean_background(
     for kb in bg.scenery_keep_bboxes:
         if len(kb) == 4:
             _mask_bbox(untouched_scenery, kb, pad=0)
-    untouched_scenery &= ~all_seed_union
+    # Only confirmed owners can supersede declared scenery.
     if static_master is None and untouched_scenery.any():
         static_master = untouched_scenery
 
     erase_mask = np.zeros((h, w), dtype=bool)
+
+    global_protect_mask = np.zeros((h, w), dtype=bool)
+    owners = np.zeros((h, w), dtype=np.uint16)
+
+    def count_owner(box):
+        left, top = max(0, math.floor(box[0])), max(0, math.floor(box[1]))
+        right, bottom = min(w, math.ceil(box[0] + box[2])), min(h, math.ceil(box[1] + box[3]))
+        if right > left and bottom > top:
+            owners[top:bottom, left:right] += 1
+
+    for box in shape_u_boxes.values():
+        count_owner(box)
+    for aid, box in asset_u_boxes.items():
+        if confirmed_asset_ids is None or aid in confirmed_asset_ids or f'svec-{aid}' in confirmed_asset_ids:
+            count_owner(box)
+        else:
+            _mask_bbox(global_protect_mask, box, pad=2)
+    for text in blueprint.text_blocks:
+        if not text.intrinsic:
+            count_owner(text.bbox)
+    known_core = owners > 0
+    decoration_mask = np.zeros_like(known_core)
+    for record in (decorations or {}).values():
+        if 'roi_bbox' in record:
+            x, y, rw, rh = record['roi_bbox']
+            decoration_mask[y : y + rh, x : x + rw] |= record['local_bool_mask']
+    known_core |= decoration_mask
+    erase_mask |= decoration_mask
+    residual_protect = np.zeros_like(known_core)
+    untouched_scenery &= ~known_core
+    protection = dict(
+        residual_protect=residual_protect,
+        neighbor_core=owners,
+        global_protect_mask=global_protect_mask,
+        known_core=known_core,
+    )
 
     # 1. Erase ONLY confirmed extracted visual assets (NEVER erase unextracted icons/spheres/photos!)
     for a in blueprint.visual_assets:
         if confirmed_asset_ids is not None and a.id not in confirmed_asset_ids and f'svec-{a.id}' not in confirmed_asset_ids:
             continue
         ub = asset_u_boxes[a.id]
-        other_seeds = all_seed_union.copy()
-        _mask_bbox(other_seeds, ub, pad=0)
         if a.asset_kind == 'logo':
             erase_mask |= _expand_footprint_and_shadow(
-                src_rgb, src_lab, ub, all_seed_union,
+                src_rgb, src_lab, ub, all_seed_union, **protection,
                 grow_x=80, grow_y=24, shadow_sweep_px=16, base_pad=10,
                 static_guard=static_master, master_plate=resolved_master,
             )
         else:
             erase_mask |= _expand_footprint_and_shadow(
-                src_rgb, src_lab, ub, all_seed_union,
+                src_rgb, src_lab, ub, all_seed_union, **protection,
                 grow_x=28, grow_y=24, shadow_sweep_px=24, base_pad=12,
                 static_guard=static_master, master_plate=resolved_master,
             )
@@ -947,17 +1002,20 @@ def build_clean_background(
         erased_shape_boxes.append(ub)
         is_pill_or_badge = s.role in ('header_pill', 'banner', 'section_tag', 'circle_badge', 'arrow_tag', 'connector_arrow', 'subcard', 'dropdown_box')
         gx = 76 if is_pill_or_badge else 30
+        if s.geometry == 'ellipse' and s.bbox[2] >= 400:
+            gx = max(gx, 96)
         gy = 52 if is_pill_or_badge else 24
         b_pad = 12 if s.role in ('outer_group_frame', 'section_tag', 'connector_arrow') else 10
         sw_px = 22 if s.role in ('card', 'outer_group_frame') else 28
         erase_mask |= _expand_footprint_and_shadow(
-            src_rgb, src_lab, ub, all_seed_union,
-            grow_x=gx, grow_y=gy, shadow_sweep_px=sw_px, base_pad=b_pad,
+            src_rgb, src_lab, ub, all_seed_union, **protection,
+            geometry=s.geometry, radius=(shape_styles.get(s.id) or {}).get('corner_radius_px',s.corner_radius_px),
+            grow_x=gx, grow_y=gy,
+            shadow_sweep_px=0 if s.role in ('card','subcard') and s.id in (decorations or {}) else sw_px,
+            base_pad=b_pad,
             static_guard=static_master, master_plate=resolved_master,
         )
-        if s.geometry == 'ellipse' and s.bbox[2] >= 400.0:
-            aura = [ub[0] - 96.0, ub[1] - 22.0, ub[2] + 192.0, ub[3] + 62.0]
-            _mask_bbox(erase_mask, aura, pad=0)
+    global_protect_mask |= residual_protect & ~erase_mask
 
     # 3. Stroke-Halo Erase for Scenic/Unparented Text (preserves >80% inter-stroke sky gradient!)
     if anchor_pack is not None:
@@ -1008,6 +1066,7 @@ def build_clean_background(
     if has_extra_erase:
         untouched_scenery &= ~extra_erase_mask.astype(bool)
         erase_mask |= extra_erase_mask.astype(bool)
+    erase_mask &= ~global_protect_mask
     erase_mask &= ~untouched_scenery
 
     # 4. Hierarchical Infill:
@@ -1041,6 +1100,7 @@ def build_clean_background(
             dil = cv2.dilate(rem_mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
             if static_master is not None:
                 dil &= (erase_mask | (~static_master))
+            dil &= ~global_protect_mask
             inpainted = lama_client(work.copy(), dil)
             inpainted = _guard_lama_bright_band_smudge(inpainted, dil, erase_mask)
             work[dil] = inpainted[dil]
@@ -1048,7 +1108,8 @@ def build_clean_background(
             work = cv2.inpaint(work, rem_mask.astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
 
     # Donor feathering and model dilation can also reach beyond erase_mask.
-    work[untouched_scenery] = src_rgb[untouched_scenery]
+    preserve = ~erase_mask | untouched_scenery | global_protect_mask
+    work[preserve] = src_rgb[preserve]
     rel_out = Path(out_filename)
     bg_file = out_root / rel_out
     bg_file.parent.mkdir(parents=True, exist_ok=True)

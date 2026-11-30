@@ -46,6 +46,7 @@ from .regional_gate import (
     _office_card_overflows,
     _office_text_regressions,
     _ioa,
+    _inter_area,
     clone_measured_state,
     evaluate_regional_gate,
     normalize_asset_bundle,
@@ -159,6 +160,7 @@ def _run_stage2_solver(
     fonts_data: dict,
     *,
     masks: dict[str, np.ndarray] | None = None,
+    previous_decorations: dict | None = None,
     locked_fields: dict[str, set[str]] | None = None,
 ) -> dict:
     bp_in = blueprint.model_copy(deep=True)
@@ -174,6 +176,7 @@ def _run_stage2_solver(
             masks=masks,
             ink_masks=masks,
             locked_fields=locked_fields,
+            previous_decorations=previous_decorations,
         )
     else:
         res = _call_accepting_kwargs(
@@ -186,6 +189,7 @@ def _run_stage2_solver(
             masks=masks,
             ink_masks=masks,
             locked_fields=locked_fields,
+            previous_decorations=previous_decorations,
         )
     res.setdefault('anchor_pack', anchor_pack)
     if masks is not None:
@@ -253,10 +257,11 @@ def _run_stage3_clean_canvas(
             layer_dir=layer_dir,
             lama_client=lama_client,
             anchor_pack=anchor_pack,
-            masks=masks,
-            ink_masks=masks,
+            masks={**(masks or {}), **(measured.get('masks') or {})},
+            ink_masks=measured.get('masks') or masks,
             master_plate=master_plate,
             source_bboxes=measured.get('source_bboxes'),
+            decorations=measured.get('decorations'),
             extra_erase_mask=extra_erase_mask,
             confirmed_asset_ids=confirmed_asset_ids,
             suppressed_shape_ids=suppressed_shape_ids,
@@ -276,10 +281,11 @@ def _run_stage3_clean_canvas(
             layer_dir=layer_dir,
             lama_client=None,
             anchor_pack=anchor_pack,
-            masks=masks,
-            ink_masks=masks,
+            masks={**(masks or {}), **(measured.get('masks') or {})},
+            ink_masks=measured.get('masks') or masks,
             master_plate=master_plate,
             source_bboxes=measured.get('source_bboxes'),
+            decorations=measured.get('decorations'),
             extra_erase_mask=extra_erase_mask,
             confirmed_asset_ids=confirmed_asset_ids,
             suppressed_shape_ids=suppressed_shape_ids,
@@ -490,6 +496,10 @@ def _compute_foreground_footprint(
         if x1 > x0 and y1 > y0:
             fp[y0:y1, x0:x1] = True
 
+    for record in measured.get('decorations', {}).values():
+        if 'roi_bbox' in record:
+            x,y,rw,rh = record['roi_bbox']
+            fp[y:y+rh,x:x+rw] |= record['local_bool_mask']
     for s in bp.shapes:
         if s.id in sup_s:
             continue
@@ -556,6 +566,14 @@ def refresh_clean_background_incremental(
     newly_erased = new_fp & (~old_fp)
     uncovered = old_fp & (~new_fp)
     delta_mask = newly_erased | uncovered
+    for sid in pass1_measured.get('decorations', {}).keys() | cand_measured.get('decorations', {}).keys():
+        old = pass1_measured.get('decorations', {}).get(sid, {})
+        new = cand_measured.get('decorations', {}).get(sid, {})
+        if old.get('digest') != new.get('digest'):
+            for record in (old, new):
+                if 'roi_bbox' in record:
+                    x, y, w, h = record['roi_bbox']
+                    delta_mask[y : y + h, x : x + w] |= record['local_bool_mask']
     delta_px = int(delta_mask.sum())
 
     p1_rel = pass1_bg_result.get('asset_path')
@@ -628,6 +646,24 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
     base = page['pass1_state']
     wdir = page['work_dir']
     ocr_lines = page['ocr_data'].get('lines', [])
+    measured = state['measured']
+    refresh = set(measured.pop('_refresh_decorations', ()))
+    if refresh:
+        source = page['source_rgb']
+        ink = _style_measure_mod._build_fg_ink_mask(
+            source,
+            rgb_to_lab(source),
+            measured['blueprint'],
+            page.get('anchor_pack'),
+            page.get('masks'),
+            page.get('masks'),
+        )
+        measured['masks'] = {**(measured.get('masks') or {}), 'fg_ink_mask': ink}
+        for shape in measured['blueprint'].shapes:
+            if shape.id in refresh:
+                measured['decorations'][shape.id] = _style_measure_mod.measure_decoration(
+                    source, shape, measured['blueprint'], ink, measured['shape_styles'][shape.id]
+                )
     bg, _ = refresh_clean_background_incremental(
         page['source_rgb'], base['measured'], base['asset_bundle'], base['bg_result'],
         state['measured'], state['asset_bundle'], ocr_lines, wdir,
@@ -964,6 +1000,122 @@ def _verify_calibrated_text(page, original, candidate, changes, before_lines, af
         bottom = min(source.shape[0], math.ceil(max(b[1] + b[3] for b in boxes)) + 3)
         return errors[y:bottom, x:right].sum()
 
+    measured = page['measured']
+    roles = {s.id: s.role for s in getattr(measured.get('blueprint'), 'shapes', ())}
+    parents = measured.get('parent_of', {})
+    carriers = {
+        'card',
+        'subcard',
+        'header_pill',
+        'banner',
+        'section_tag',
+        'arrow_tag',
+        'dropdown_box',
+        'outer_group_frame',
+    }
+    assets = {a['id']: a for a in page['ir'].get('assets', [])}
+    nodes = {n['id']: n for n in page['ir']['nodes']}
+    image_support = {}
+
+    def coverage(line, box):
+        return _inter_area(line, box) / max(1.0, line[2] * line[3])
+
+    def touches_obstacle(node, old, new):
+        for obj in nodes.values():
+            if obj['type'] not in ('image', 'shape') or obj['id'] == node['id']:
+                continue
+            box = obj['bbox']
+            if not any(_inter_area(line, box) for line in new):
+                continue
+            role = roles.get(obj['id'], obj.get('role'))
+            geom = obj.get('geometry')
+            lower = obj.get('z', 0) < node.get('z', 0)
+            plain = obj['type'] == 'shape' and geom not in ('custom', 'line') and not obj['id'].startswith('svec-')
+            inferred = not role and node.get('transparent_cells') and min(box[2:]) >= 24
+            if lower and plain and (role in carriers or inferred):
+                host_ids = {parents.get(node['id'])}
+                if node.get('transparent_cells'):
+                    consumed = set(node.get('evidence_ids', []))
+                    for text in measured.get('text_nodes', []):
+                        tid = text['id']
+                        source_box = text.get('source_text_bbox', text.get('bbox'))
+                        if (
+                            f'ev-{tid}' in consumed
+                            and source_box
+                            and any(coverage(line, source_box) >= 0.5 for line in old)
+                        ):
+                            host_ids.add(parents.get(tid))
+                reference = [node['source_text_bbox']] if node.get('source_text_bbox') else old
+                if (
+                    obj['id'] in host_ids
+                    or min(coverage(line, box) for line in reference) >= 0.75
+                    and min(coverage(line, box) for line in new) >= min(coverage(line, box) for line in old)
+                ):
+                    continue
+            x, y, w, h = box
+            x0, y0 = max(0, math.floor(x)), max(0, math.floor(y))
+            x1, y1 = min(source.shape[1], math.ceil(x + w)), min(source.shape[0], math.ceil(y + h))
+            if x1 <= x0 or y1 <= y0:
+                continue
+
+            def occupied(lines):
+                mask = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+                for lx, ly, lw, lh in lines:
+                    left, top = max(x0, x, lx), max(y0, y, ly)
+                    right, bottom = min(x1, x + w, lx + lw), min(y1, y + h, ly + lh)
+                    if right <= left or bottom <= top:
+                        continue
+                    ix, iy = math.floor(left), math.floor(top)
+                    cols, rows = np.arange(ix, math.ceil(right)), np.arange(iy, math.ceil(bottom))
+                    widths = np.minimum(cols + 1, right) - np.maximum(cols, left)
+                    heights = np.minimum(rows + 1, bottom) - np.maximum(rows, top)
+                    view = mask[iy - y0 : math.ceil(bottom) - y0, ix - x0 : math.ceil(right) - x0]
+                    np.maximum(view, heights[:, None] * widths, out=view)
+                return mask
+
+            added = np.maximum(0, occupied(new) - occupied(old))
+            if obj['type'] == 'image' and page.get('work_dir') and obj.get('asset_id') in assets:
+                if obj['id'] not in image_support:
+                    path = Path(page['work_dir']) / assets[obj['asset_id']]['path']
+                    if path.is_file():
+                        with Image.open(path) as image:
+                            alpha = (
+                                image.convert('RGBA')
+                                .getchannel('A')
+                                .resize((math.ceil(x + w) - math.floor(x), math.ceil(y + h) - math.floor(y)))
+                            )
+                            image_support[obj['id']] = (
+                                np.asarray(alpha)[
+                                    y0 - math.floor(y) : y1 - math.floor(y),
+                                    x0 - math.floor(x) : x1 - math.floor(x),
+                                ]
+                                > 32
+                            )
+                if obj['id'] in image_support:
+                    added *= image_support[obj['id']]
+            pixels = added > 0
+            if not pixels.any():
+                continue
+            depth_x, depth_y = added.sum(axis=1).max(), added.sum(axis=0).max()
+            if min(w, h) <= 3 or geom == 'line' or role == 'divider_line':
+                vertical = h > w
+                cross = depth_x if vertical else depth_y
+                axis = 0 if vertical else 1
+                center = box[axis] + box[axis + 2] / 2
+
+                def crosses(lines):
+                    return any(line[axis] < center < line[axis] + line[axis + 2] for line in lines)
+
+                if (cross >= 1 or crosses(new) and not crosses(old)) and np.count_nonzero(
+                    pixels.any(axis=1 if vertical else 0)
+                ) >= 4:
+                    return True
+            elif min(depth_x, depth_y) > 1 and added.sum() > 4:
+                return True
+            if after_error[y0:y1, x0:x1][pixels].mean() > before_error[y0:y1, x0:x1][pixels].mean() + 1:
+                return True
+        return False
+
     for key, node in changes.items():
         if node['type'] == 'table':
             cells = [f'{key}[{ri},{ci}]' for ri, row in enumerate(node['rows'], 1)
@@ -971,14 +1123,19 @@ def _verify_calibrated_text(page, original, candidate, changes, before_lines, af
             for cell in cells:
                 old, new = before_lines.get(cell), after_lines.get(cell)
                 if (not old or not new or len(old) != len(new)
+                        or touches_obstacle(node, old, new)
                         or local_error(after_error, old + new) > local_error(before_error, old + new)):
                     rejected.add(key)
                     break
-            if local_error(after_error, [node['bbox']]) >= local_error(before_error, [node['bbox']]):
+            table_boxes = [nodes[key]['bbox'], node['bbox']]
+            if local_error(after_error, table_boxes) >= local_error(before_error, table_boxes):
                 rejected.add(key)
             continue
         if (key in regressions or not after_lines.get(key) or len(after_lines[key]) != len(before_lines[key])
                 or new_spill.get(key, 0) > old_spill.get(key, 0) + 1):
+            rejected.add(key)
+            continue
+        if touches_obstacle(node, before_lines[key], after_lines[key]):
             rejected.add(key)
             continue
         for peer, lines in after_lines.items():
