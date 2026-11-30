@@ -278,3 +278,125 @@ def test_one_pixel_inset_card_with_close_neighbor_and_flat_control():
     decoration = measure_decoration(source, shape, bp, ink, style)
     assert decoration['fitted_shadow'] and decoration['local_bool_mask'].any()
     assert style['shadow']['opacity'] > 0
+
+
+def test_merged_paragraph_height_and_parent_cap():
+    from product.native_synthesis.style_measure import _fit_size_pt, PX_PER_PT
+
+    text = "row one\nrow two\nrow three\nrow four\nrow five"
+    size = _fit_size_pt([text], [[4, 5, 220, 140]], True, 'body', 110)
+    assert 10 <= size < 20 and 5 * size * PX_PER_PT * 1.2 <= 110
+    assert _fit_size_pt(['Display'], [[0, 0, 220, 72]], True, 'main_title', 35) > 36
+
+
+def test_single_and_multiline_card_peers_remain_uniform_after_office_fitting():
+    from copy import deepcopy
+    from product.native_synthesis.style_measure import _lock_measured_font_sizes
+    from product.native_synthesis.text_calibration import lock_office_peer_sizes
+
+    nodes, cards, blocks = [], [], []
+    for i, content in enumerate(('one', 'two', 'three\nfour')):
+        box = [i * 100, 10, 90, 72]
+        cards.append(dict(id=f'c{i}', role='card', bbox=box, grid_group='cards'))
+        blocks.append(dict(id=f't{i}', role='subtitle', parent_id=f'c{i}', bbox=box))
+        nodes.append(dict(id=f't{i}', type='text', text=content, bbox=box, font={'size_pt': [16, 16, 20][i]}))
+    bp = NativeSlideBlueprint(shapes=cards, text_blocks=blocks)
+    m = {'text_nodes': nodes}
+    _lock_measured_font_sizes(m, bp, {}, {})
+    assert [n['font']['size_pt'] for n in nodes] == [16] * 3
+    ir = {'nodes': nodes}
+    updates = {n['id']: dict(deepcopy(n), font={'size_pt': 14}) for n in nodes[:2]}
+    lock_office_peer_sizes(updates, ir, m['font_peer_groups'], {})
+    assert [n['font']['size_pt'] for n in updates.values()] == [14] * 3
+    assert not any('character_spacing_pt' in n for n in updates.values())
+    partial = {'t0': dict(deepcopy(nodes[0]), font={'size_pt': 13})}
+    lock_office_peer_sizes(partial, ir, m['font_peer_groups'], {})
+    assert partial == {}
+
+
+def test_stacked_cards_and_timeline_use_column_centers():
+    from product.native_synthesis.style_measure import _align_stacked_cards, _align_marks
+
+    cards = [
+        dict(id=f'c{i}', role='subcard', bbox=[x, i * 45, w, 36])
+        for i, (x, w) in enumerate(((40, 90), (40, 90), (22, 104)))
+    ]
+    dots = [dict(id=f'd{i}', role='circle_badge', geometry='ellipse', bbox=[200, i * 44, 12, 12]) for i in range(3)]
+    bp = NativeSlideBlueprint(
+        shapes=[*cards, *dots, dict(id='dash', role='divider_line', geometry='line', bbox=[192, 0, 2, 120])]
+    )
+    _align_stacked_cards(bp, {})
+    _align_marks(bp, np.zeros((150, 250, 3)), {}, {}, {})
+    assert all((s.bbox[0], s.bbox[2]) == (40, 90) for s in bp.shapes[:3])
+    assert bp.shapes[-1].bbox[0] + 1 == 206
+
+
+def test_small_hollow_chevron_uses_visible_ink():
+    from product.native_synthesis.style_measure import _sample_shape_style
+
+    rgb = np.full((70, 90, 3), (209, 236, 252), np.uint8)
+    for dy in range(18):
+        x = 28 + min(dy, 17 - dy)
+        rgb[22 + dy, x : x + 3] = (20, 84, 162)
+    shape = NativeShapeSpec(id='mark', role='accent_bar', geometry='chevron', bbox=[22, 18, 26, 27])
+    style, _ = _sample_shape_style(rgb, shape, np.zeros(rgb.shape[:2], bool))
+    assert style['fill'] == '1454A2'
+
+
+def test_paired_slashes_recover_full_light_stroke():
+    from product.native_synthesis.style_measure import _align_marks
+
+    rgb = np.full((60, 90, 3), 255, np.uint8)
+    for y in range(20, 40):
+        x = 20 + (39 - y) // 4
+        rgb[y, x : x + 5] = (10, 60, 170)
+        rgb[y, x + 12 : x + 17] = (120, 180, 230)
+    bp = NativeSlideBlueprint(
+        shapes=[
+            dict(id='a', role='accent_bar', geometry='parallelogram', bbox=[20, 20, 10, 20]),
+            dict(id='b', role='accent_bar', geometry='parallelogram', bbox=[32, 28, 8, 12]),
+        ]
+    )
+    source = {}
+    _align_marks(bp, rgb_to_lab(rgb), source, {}, {})
+    assert source['b'] == bp.shapes[1].bbox == [32, 20, 9, 20]
+
+
+def test_frame_is_painted_behind_opaque_crossing_header(tmp_path):
+    from product.native_synthesis.synthesizer import synthesize_slide_ir
+    from product.native_synthesis.style_measure import measure_decoration
+    from PIL import Image
+
+    rgb = np.full((128, 220, 3), 245, np.uint8)
+    rgb[12:42, 20:125] = (30, 60, 150)
+    frame = NativeShapeSpec(id='frame', role='outer_group_frame', bbox=[32, 26, 170, 95])
+    head = NativeShapeSpec(id='label', role='header_pill', bbox=[20, 12, 105, 30])
+    bp = NativeSlideBlueprint(shapes=[head, frame])
+    style = {'fill': 'none', 'line': {'color': '445566', 'width_pt': 1}}
+    record = measure_decoration(rgb, frame, bp, np.zeros(rgb.shape[:2], bool), style)
+    assert not record.get('line')
+    source = tmp_path / 'source.png'
+    Image.fromarray(rgb).save(source)
+    measured = {
+        'blueprint': bp,
+        'parent_of': {},
+        'text_nodes': [],
+        'shape_styles': {
+            'frame': {'fill': 'none', 'line': {'color': '445566', 'width_pt': 1}},
+            'label': {'fill': '123456', 'fill_opacity': 0.4},
+        },
+    }
+    from hashlib import sha256
+
+    ir, _ = synthesize_slide_ir(
+        source_path=source,
+        source_sha256=sha256(source.read_bytes()).hexdigest(),
+        image_size=(220, 128),
+        target_size=(220, 128),
+        measured=measured,
+        bg_result={'mode': 'solid', 'color': 'FFFFFF'},
+        extracted_assets=[],
+        out_dir=tmp_path,
+    )
+    nodes = {n['id']: n for n in ir['nodes']}
+    assert nodes['label']['z'] > nodes['frame']['z'] and nodes['label']['fill_opacity'] == 1

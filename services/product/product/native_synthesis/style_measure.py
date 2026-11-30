@@ -196,9 +196,16 @@ def _fit_size_pt(
     line_boxes: list[list[float]],
     is_single_line: bool,
     role: str,
+    parent_height: float | None = None,
 ) -> float:
     """Solve editable PPT font size (pt) from OCR height and width with no 32pt cap."""
     heights = [float(lb[3]) for lb in line_boxes if len(lb) >= 4 and float(lb[3]) > 0]
+    lines_txt = [line for text in lines_txt for line in text.splitlines() if line.strip()]
+    count = len(lines_txt)
+    if heights and count > len(heights):
+        rows_per_box = count / len(heights)
+        heights = [h / (rows_per_box + 0.22 * (rows_per_box - 1)) for h in heights]
+        is_single_line = False
     med_h = float(median(heights)) if heights else 18.0
     h_factor = 0.76 if role in ('main_title', 'badge_symbol', 'pill_label', 'section_tag') else 0.74
     pt_h = med_h * h_factor
@@ -227,7 +234,10 @@ def _fit_size_pt(
             pt = 0.72 * pt_h + 0.28 * med_pw
     else:
         pt = pt_h
-    return round(max(8.5, min(72.0, pt)), 1)
+    size = round(max(8.5, min(72.0, pt)), 1)
+    if parent_height and count and role != 'main_title':
+        size = min(size, max(0.1, math.floor(10 * parent_height / (count * PX_PER_PT * 1.2)) / 10))
+    return size
 
 
 def _strip_bullet_prefix(text: str) -> tuple[str, bool]:
@@ -993,6 +1003,29 @@ def measure_decoration(rgb, shape, blueprint, ink, style, previous=None, locks=N
         reused = copy.deepcopy(previous)
         reused['locks'] = sorted((locks or {}).get(shape.id, ()))
         return reused
+    crossing_headers = [
+        header
+        for header in blueprint.shapes
+        if shape.role in ('card', 'outer_group_frame') and crossing_frames(header, [shape])
+    ]
+
+    def suppress_unsupported_cut():
+        line = style.get('line') or {}
+        colour = _parse_hex(line.get('color'))
+        if not crossing_headers or not colour or shape.stroke_color:
+            return
+        for header in crossing_headers:
+            hx, hy, hw, hh = map(round, header.bbox)
+            probes = []
+            if hy + 3 <= y <= hy + hh - 3:
+                probes.append(rgb[max(0, y - 1) : y + 2, max(0, hx + 3, x) : min(hx + hw - 3, x + w)])
+            for edge in (x, x + w):
+                if hx + 3 <= edge <= hx + hw - 3:
+                    probes.append(rgb[max(0, hy + 3, y) : min(hy + hh - 3, y + h), max(0, edge - 1) : edge + 2])
+            if any(band.size and (delta_e_rgb(band, colour) <= 4).mean() < 0.15 for band in probes):
+                style.pop('line', None)
+                break
+
     record = {}
     if shape.role in ('card', 'subcard'):
         if min(w, h) >= 18 and not shape.stroke_color:
@@ -1000,8 +1033,11 @@ def measure_decoration(rgb, shape, blueprint, ink, style, previous=None, locks=N
             line = _ridge_outline(rgb, excluded, shape)
             if line:
                 style['line'] = line
+        suppress_unsupported_cut()
         record = _card_decoration(rgb, shape, excluded, style)
-    elif style.get('line') and w > 0 and h > 0:
+    else:
+        suppress_unsupported_cut()
+    if shape.role not in ('card', 'subcard') and style.get('line') and w > 0 and h > 0:
         left, top = max(0, x), max(0, y)
         right, bottom = min(rgb.shape[1], x + w), min(rgb.shape[0], y + h)
         line_color = _parse_hex(style['line'].get('color'))
@@ -1128,6 +1164,21 @@ def _sample_shape_style(
     win_lab = lab_full[wy0:wy1, wx0:wx1]
     ext_rgb = np.median(win_rgb[ring_m], axis=0) if int(ring_m.sum()) >= 8 else np.median(win_rgb.reshape(-1, 3), axis=0)
     ext_lab = rgb_to_lab(ext_rgb)
+
+    if (
+        max(bw, bh) <= 80
+        and shape.geometry in ('chevron', 'parallelogram', 'upArrow', 'rightArrow')
+        and not _is_locked(locked_fields, shape.id, 'fill_color')
+    ):
+        contrast = delta_e_cie2000(patch_lab, ext_lab)
+        strokes = contrast >= 14
+        if fg_exclusion is not None:
+            strokes &= ~fg_exclusion[y0:y1, x0:x1]
+        if np.median(contrast) < 10 and strokes.sum() >= max(4, 0.02 * bw * bh):
+            style = {'fill': _hex(np.median(patch[strokes], axis=0)), 'fill_opacity': 1.0}
+            if adj_px is not None:
+                style['adj_px'] = adj_px
+            return style, None
 
     # Build interior mask and augment local stroke/media exclusion
     pad = min(4, max(1, min(bw, bh) // 8)) if min(bw, bh) > 8 else 0
@@ -3666,12 +3717,26 @@ def _calibrate_text_block(
             raw_lines_txt[0] = spaced
             override_reasons.append('section_tag_index_spacing')
 
+    # Offline or external OCR can return one paragraph rectangle for several physical lines.
+    expanded_text, expanded_boxes = [], []
+    for text, box in zip(raw_lines_txt, line_boxes):
+        rows = [row for row in text.splitlines() if row.strip()]
+        if not rows:
+            continue
+        x, y, w, h = box
+        ink_h = h / (len(rows) + 0.22 * (len(rows) - 1))
+        for index, row in enumerate(rows):
+            expanded_text.append(row)
+            expanded_boxes.append([x, y + index * 1.22 * ink_h, w, ink_h])
+    if len(expanded_text) > len(raw_lines_txt):
+        raw_lines_txt, line_boxes = expanded_text, expanded_boxes
     bullet_lines = [_strip_bullet_prefix(t) for t in raw_lines_txt]
     has_bullets = tb.is_bullet_list or tb.role == 'bullet_list' or sum(1 for _, b in bullet_lines if b) >= 2
     is_single_line = len(raw_lines_txt) == 1 and not has_bullets
 
     locked_sz = getattr(tb, 'size_pt', None) if size_locked else None
-    size_pt = round(float(locked_sz), 1) if locked_sz else _fit_size_pt(raw_lines_txt, line_boxes, is_single_line, tb.role)
+    size_pt = round(float(locked_sz), 1) if locked_sz else _fit_size_pt(raw_lines_txt, line_boxes, is_single_line, tb.role,
+        enclosing_shape.bbox[3] if enclosing_shape else None)
     bold = bool(tb.bold)
     if 'bold' not in tb.model_fields_set and not bold_locked:
         bold = tb.role in ('main_title', 'section_tag', 'card_title', 'pill_label', 'badge_symbol')
@@ -4270,6 +4335,169 @@ def _detect_multicolor_runs(
         return None
 
     return _detect_line_multicolor_runs(crop_rgb, crop_lab, bg_lab, txt, base_hex, bold_flag, bg_lab_field=bg_lab_field)
+
+
+def crossing_frames(header, shapes):
+    if header.role not in ('header_pill', 'section_tag', 'arrow_tag', 'banner') and header.geometry != 'round2SameRect':
+        return []
+    x, y, w, h = header.bbox
+    result = []
+    for frame in shapes:
+        fx, fy, fw, fh = frame.bbox
+        if frame.id == header.id or frame.role not in ('outer_group_frame', 'card') or fw * fh < 1.5 * w * h:
+            continue
+        overlap_x = min(x + w, fx + fw) - max(x, fx)
+        overlap_y = min(y + h, fy + fh) - max(y, fy)
+        if (y - 2 <= fy <= y + h - 2 and overlap_x >= min(16, w / 2)) or (
+            overlap_y >= min(12, h / 2) and any(x - 2 <= side <= x + w + 2 for side in (fx, fx + fw))
+        ):
+            result.append(frame)
+    return result
+
+
+def _align_stacked_cards(bp, locks):
+    columns = []
+    for card in sorted((s for s in bp.shapes if s.role in ('card', 'subcard')), key=lambda s: s.bbox[1]):
+        x, y, w, h = card.bbox
+        for col in columns:
+            last = col[-1]
+            if (
+                last.role == card.role
+                and last.parent_id == card.parent_id
+                and y >= last.bbox[1] + last.bbox[3] - 2
+                and abs(x - median(s.bbox[0] for s in col)) <= 24
+                and abs(w - median(s.bbox[2] for s in col)) <= 24
+            ):
+                col.append(card)
+                break
+        else:
+            columns.append([card])
+    for col in columns:
+        if len(col) >= 3:
+            x, w = (median(s.bbox[i] for s in col) for i in (0, 2))
+            for s in col:
+                if abs(s.bbox[0] - x) <= 24 and abs(s.bbox[2] - w) <= 24 and not _is_locked(locks, s.id, 'bbox'):
+                    s.bbox[0], s.bbox[2] = x, w
+
+
+def _align_marks(bp, src_lab, source_boxes, sample_boxes, locks):
+    dots = [s for s in bp.shapes if s.geometry == 'ellipse' and 0.8 <= s.bbox[2] / max(1, s.bbox[3]) <= 1.25]
+    slashes = [s for s in bp.shapes if s.geometry == 'parallelogram' and max(s.bbox[2:]) <= 80]
+    for s in bp.shapes:
+        if _is_locked(locks, s.id, 'bbox'):
+            continue
+        x, y, w, h = s.bbox
+        if s.geometry == 'line' and h > 4 * max(1, w):
+            near = [
+                dot
+                for dot in dots
+                if abs(dot.bbox[0] + dot.bbox[2] / 2 - x - w / 2) <= 14
+                and y - dot.bbox[3] <= dot.bbox[1] + dot.bbox[3] / 2 <= y + h + dot.bbox[3]
+            ]
+            for dot in near:
+                peers = sorted(
+                    [
+                        p
+                        for p in near
+                        if abs(p.bbox[2] - dot.bbox[2]) <= 2
+                        and abs(p.bbox[0] + p.bbox[2] / 2 - dot.bbox[0] - dot.bbox[2] / 2) <= 3
+                    ],
+                    key=lambda p: p.bbox[1],
+                )
+                if len(peers) >= 3 and all(b.bbox[1] >= a.bbox[1] + a.bbox[3] for a, b in zip(peers, peers[1:])):
+                    s.bbox[0] = median(p.bbox[0] + p.bbox[2] / 2 for p in peers) - w / 2
+                    break
+        if s.geometry == 'round2SameRect':
+            matches = [
+                f
+                for f in crossing_frames(s, bp.shapes)
+                if abs(f.bbox[0] - x) <= 12 and abs(f.bbox[2] - w) <= 24 and abs(f.bbox[1] - y) <= 8
+            ]
+            if len(matches) == 1:
+                f = matches[0]
+                s.bbox = [f.bbox[0], f.bbox[1], f.bbox[2], max(1, y + h - f.bbox[1])]
+        if s not in slashes or not any(
+            p.id != s.id and abs(p.bbox[1] - y) <= h and abs(p.bbox[0] - x) <= w + p.bbox[2] + 8 for p in slashes
+        ):
+            continue
+        # Recover a connected slanted stroke of the same colour as the marked half.
+        ix, iy = max(0, round(x)), max(0, round(y))
+        x0, y0 = max(0, ix - 8), max(0, iy - round(h))
+        patch = src_lab[y0 : min(src_lab.shape[0], iy + round(2 * h)), x0 : min(src_lab.shape[1], ix + round(w) + 8)]
+        if not patch.size:
+            continue
+        bg = np.median(np.concatenate((patch[0], patch[-1])), axis=0)
+        core = patch[iy - y0 : iy - y0 + max(1, round(h)), ix - x0 : ix - x0 + max(1, round(w))]
+        ink = core[delta_e_cie2000(core, bg) >= 10] if core.size else []
+        if len(ink) < 4:
+            continue
+        mask = (delta_e_cie2000(patch, np.median(ink, axis=0)) <= 6).astype(np.uint8)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+        inside = labels[iy - y0 : iy - y0 + round(h), ix - x0 : ix - x0 + round(w)]
+        ids = inside[inside > 0]
+        if ids.size:
+            dx, dy, nw, nh, area = stats[np.bincount(ids).argmax()]
+            if area >= 5 and nh >= h and nw <= 1.8 * w + 3 and nh <= 2.5 * h + 3:
+                s.bbox = [float(x0 + dx), float(y0 + dy), float(nw), float(nh)]
+                source_boxes[s.id] = sample_boxes[s.id] = list(s.bbox)
+
+
+def _font_peer_groups(bp, parent_of):
+    card_groups = {
+        shape.id: group
+        for group, shapes in _cluster_grid_siblings(bp.shapes).items()
+        for shape in shapes
+        if shape.role in ('card', 'subcard', 'header_pill', 'section_tag')
+    }
+    groups = {}
+    for block in bp.text_blocks:
+        parent = parent_of.get(block.id) or block.parent_id
+        group = ('grid', block.grid_group) if block.grid_group else ('card', card_groups.get(parent))
+        if not group[1]:
+            group = ('parent', parent)
+        if group[1]:
+            groups.setdefault((*group, block.role), []).append(block.id)
+    return [ids for ids in groups.values() if len(ids) >= 2]
+
+
+def _set_text_size(node, size):
+    node['font']['size_pt'] = size
+    paragraphs = node.get('paragraphs', [])
+    nested_runs = [run for para in paragraphs for run in para.get('runs', [])]
+    for span in [*paragraphs, *node.get('runs', []), *nested_runs]:
+        if 'font' in span:
+            span['font']['size_pt'] = size
+
+
+def _lock_measured_font_sizes(measured, bp, parent_of, locks):
+    nodes = {n['id']: n for n in measured['text_nodes']}
+    shapes = {s.id: s for s in bp.shapes}
+    ceilings = {}
+    for block in bp.text_blocks:
+        node = nodes.get(block.id)
+        parent = shapes.get(parent_of.get(block.id) or block.parent_id)
+        if node and parent and block.role != 'main_title':
+            count = max(1, sum(bool(line.strip()) for line in node['text'].splitlines()))
+            ceilings[block.id] = max(0.1, math.floor(10 * parent.bbox[3] / (count * PX_PER_PT * 1.2)) / 10)
+            if not _is_locked(locks, block.id, 'size_pt'):
+                _set_text_size(node, min(ceilings[block.id], node['font']['size_pt']))
+    groups = measured['font_peer_groups'] = _font_peer_groups(bp, parent_of)
+    for ids in groups:
+        peers = [nodes[k] for k in ids if k in nodes]
+        if len(peers) < 2:
+            continue
+        locked = {n['font']['size_pt'] for n in peers if _is_locked(locks, n['id'], 'size_pt')}
+        if len(locked) > 1:
+            continue
+        size = next(iter(locked)) if locked else round(median(n['font']['size_pt'] for n in peers), 1)
+        for n in peers:
+            size = min(size, ceilings.get(n['id'], size))
+            if n.get('wrap', n.get('allow_wrap')) is False and n.get('text'):
+                width_limit = n['bbox'][2] / max(1, _estimate_em(n['text']) * PX_PER_PT)
+                size = min(size, max(n['font']['size_pt'], width_limit))
+        for n in peers:
+            if not _is_locked(locks, n['id'], 'size_pt'):
+                _set_text_size(n, round(size, 1))
 
 
 def _unify_text_siblings(
@@ -5164,6 +5392,7 @@ def _finalize_layout(
 
     _enforce_ellipse_chord_bounds(text_nodes, bp, parent_of, slide_size, locked_fields=lf)
     _fit_nonwrapping_single_line_texts(measured, slide_size, locked_fields=lf)
+    _lock_measured_font_sizes(measured, bp, parent_of, lf)
 
     if source_rgb is not None:
         src_lab = rgb_to_lab(source_rgb)
@@ -5733,6 +5962,8 @@ def solve_style_and_layout(
     shape_recon_suspect: dict[str, dict] = {}
     decorations = {}
 
+    _align_stacked_cards(bp, lf)
+    _align_marks(bp, src_lab, source_bboxes, grounded_sample_bboxes, lf)
     for s in bp.shapes:
         s_src_bb = source_bboxes.get(s.id)
         if s_src_bb and s.role in ('header_pill', 'banner', 'section_tag') and float(s.bbox[2]) >= 1.25 * max(1.0, float(s_src_bb[2])):

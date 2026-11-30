@@ -24,6 +24,7 @@ from difflib import SequenceMatcher
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 import posixpath
 import re
@@ -312,7 +313,77 @@ def _shape_is_opaque_occluder(element) -> bool:
     return False
 
 
-def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1) -> dict:
+def read_office_text_layout(render, index, image_size, file_hash, *, require_png=True):
+    """Accept line bounds only from the same Office deck, slide, canvas and render."""
+    receipt = Path(render).parent / f'page-{index:02d}-text.json'
+    if not receipt.is_file():
+        return None
+    try:
+        data = json.loads(receipt.read_text(encoding='utf-8'))
+        if (
+            data.get('pptx_sha256') != file_hash
+            or data.get('slide') != index
+            or data.get('source_px') != list(image_size)
+        ):
+            return None
+        if require_png or 'png_sha256' in data:
+            if data.get('png_sha256') != hashlib.sha256(Path(render).read_bytes()).hexdigest():
+                return None
+        objects = {}
+        for oid, obj in data['objects'].items():
+            boxes = []
+            for line in obj['lines']:
+                left, top, right, bottom = (float(line[k]) for k in ('left', 'top', 'right', 'bottom'))
+                if all(math.isfinite(v) for v in (left, top, right, bottom)) and right > left and bottom > top:
+                    boxes.append([left, top, right - left, bottom - top])
+            if boxes:
+                objects[oid] = boxes
+        return objects
+    except (OSError, AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def text_layout_conflicts(frames, lines, containers):
+    """Use ink line rectangles when available; otherwise require strong frame overlap."""
+    conflicts, overflow = [], []
+    items = list(frames.items())
+    lines = lines or {}
+    for index, (name, frame) in enumerate(items):
+        rows = lines.get(name) or [frame]
+        for other, other_frame in items[:index]:
+            observed = bool(lines.get(name) and lines.get(other))
+            for a in rows:
+                hit = False
+                for b in lines.get(other) or [other_frame]:
+                    area = _overlap(a, b)
+                    smaller = min(a[2] * a[3], b[2] * b[3])
+                    if smaller <= 0 or area < max(16, smaller * (0.22 if observed else 0.45)):
+                        continue
+                    # A containing layout slot can include another text's empty margins.
+                    if not observed and area >= smaller * 0.98 and list(a) != list(b):
+                        continue
+                    if min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]) >= max(3, 0.25 * min(a[3], b[3])):
+                        hit = True
+                        break
+                if hit:
+                    conflicts.append([other, name])
+                    break
+        if name in containers:
+            x, y, w, h = containers[name]
+            for rx, ry, rw, rh in rows:
+                excess = max(x - rx, y - ry, rx + rw - x - w, ry + rh - y - h)
+                if excess > max(6, min(12, 0.25 * rh)) and _overlap([x, y, w, h], [rx, ry, rw, rh]) < 0.85 * rw * rh:
+                    overflow.append(name)
+                    break
+    return {
+        'text_on_text_overlap_count': len(conflicts),
+        'text_on_text_overlap_pairs': conflicts,
+        'severe_card_overflow_count': len(overflow),
+        'severe_card_overflow_names': overflow,
+    }
+
+
+def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1, *, office_lines=None) -> dict:
     """Return z-ordered objects and a per-pixel ownership class map at canvas size."""
     width, height = canvas
     with zipfile.ZipFile(pptx) as archive:
@@ -540,6 +611,43 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1) -> d
         'occluded_text_count': len(occluded_text_names),
         'occluded_text_names': occluded_text_names,
     }
+    # The native group explicitly associates a card surface with its editable children.
+    objects_by_name = {o['name']: o for o in objects}
+    containers = {}
+    for group in tree.iter(f"{{{NS['p']}}}grpSp"):
+        children = group.findall('p:sp', NS)
+        if len(children) < 2:
+            continue
+        first = children[0].find('p:nvSpPr/p:cNvPr', NS)
+        host = objects_by_name.get(first.get('name')) if first is not None else None
+        if not host or host['class'] != 'shape' or min(host['bbox'][2:]) < 20:
+            continue
+        for child in children[1:]:
+            prop = child.find('p:nvSpPr/p:cNvPr', NS)
+            obj = objects_by_name.get(prop.get('name')) if prop is not None else None
+            if obj and obj['class'] == 'text':
+                containers[obj['name']] = host['bbox']
+    # Older packages may lack native grouping. Resolve an unambiguous lower carrier
+    # from the authored slot before testing the actual Office line rectangles.
+    for name, z, frame, aligned in text_records_z:
+        if name in containers or not aligned:
+            continue
+        area = frame[2] * frame[3]
+        candidates = [
+            o['bbox']
+            for o in objects
+            if o['z'] < z
+            and o['class'] == 'shape'
+            and min(o['bbox'][2:]) >= 24
+            and o['bbox'][2] * o['bbox'][3] > 1.2 * area
+            and _overlap(frame, o['bbox']) >= 0.75 * area
+        ]
+        candidates.sort(key=lambda b: b[2] * b[3])
+        if candidates and all(
+            _overlap(candidates[0], box) >= 0.98 * candidates[0][2] * candidates[0][3] for box in candidates[1:]
+        ):
+            containers[name] = candidates[0]
+    exploded_view.update(text_layout_conflicts({n: b for n, _, b, _ in text_records_z}, office_lines, containers))
     if fully_covered_text_names:
         exploded_view['fully_covered_text_names'] = fully_covered_text_names
     return {'slide_count': len(parts), 'objects': objects, 'owner': owner, 'owner_z': owner_z, 'exploded_view': exploded_view}
@@ -768,7 +876,12 @@ def score_page(source_path: str | Path, pptx_path: str | Path, *, render_path: s
                protect_boxes: list[list[float]] | None = None) -> dict:
     source = np.asarray(Image.open(source_path).convert('RGB'))
     height, width = source.shape[:2]
-    inspected = inspect_pptx(pptx_path, (width, height), slide)
+    office_lines = None
+    if render_path and (Path(render_path).parent / f'page-{slide:02d}-text.json').is_file():
+        office_lines = read_office_text_layout(
+            render_path, slide, (width, height), hashlib.sha256(Path(pptx_path).read_bytes()).hexdigest()
+        )
+    inspected = inspect_pptx(pptx_path, (width, height), slide, office_lines=office_lines)
     owner = inspected['owner']
     raw_content = content_mask(source)
     content = raw_content

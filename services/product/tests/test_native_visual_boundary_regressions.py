@@ -330,3 +330,25 @@ def test_parallel_stroke_beyond_white_slit_is_owned_only_by_outlined_frame(tmp_p
     clean = np.array(Image.open(tmp_path / result['asset_path']))
     assert clean[74:76, 30:190].min() == 255
     assert np.array_equal(clean[70:96, 198:224], source[70:96, 198:224])
+
+
+def test_highlight_cannot_bleed_into_scenic_text_band():
+    from product.native_synthesis.clean_canvas import _fill_highlight_text_bands
+
+    image = np.full((70, 180, 3), (40, 110, 180), np.uint8)
+    image[10:22] = 255
+    holes = np.zeros(image.shape[:2], bool)
+    holes[27:35, 38:144] = True
+    image[holes] = 255
+    _fill_highlight_text_bands(image, holes, holes.copy(), [[32, 24, 120, 15]])
+    assert not holes.any()
+    assert (image[27:35, 38:144] == [40, 110, 180]).all() and image[10:22].min() == 255
+
+
+def test_visually_similar_ocr_fix_at_point_98_preserves_numbers():
+    from product.native_synthesis.blueprint import _is_valid_ocr_typo_fix
+
+    raw, correct = '\u4e13\u5c5e\u7cfb\u6e90', '\u4e13\u5c5e\u8d44\u6e90'
+    assert _is_valid_ocr_typo_fix(raw, correct, score=0.98)
+    assert not _is_valid_ocr_typo_fix(raw, correct, score=0.995)
+    assert not _is_valid_ocr_typo_fix(raw + '12', correct + '13', score=0.98)

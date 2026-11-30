@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from ..parallel_office import _node_bleed_margin_px
-from ..scorecard import inspect_pptx
+from ..scorecard import inspect_pptx, text_layout_conflicts
 from .data_graphics import normalized_label, text_ownership
 from .contracts import (
     AssetBundle,
@@ -587,6 +587,23 @@ def _source_text_rows(bp, pack):
     return counts
 
 
+def _native_layout_conflicts(measured, ir, office_lines):
+    nodes = (ir or {}).get('nodes', measured.get('text_nodes', []))
+    frames = {n['id']: n['bbox'] for n in nodes if n.get('type', 'text') == 'text'}
+    bp = measured.get('blueprint')
+    cards = {
+        s.id: s.bbox
+        for s in getattr(bp, 'shapes', ())
+        if s.role in ('card', 'subcard', 'header_pill', 'section_tag', 'banner', 'arrow_tag', 'dropdown_box')
+    }
+    hosts = {
+        t.id: cards[parent]
+        for t in getattr(bp, 'text_blocks', ())
+        if (parent := (measured.get('parent_of') or {}).get(t.id) or t.parent_id) in cards
+    }
+    return text_layout_conflicts(frames, office_lines, hosts)
+
+
 def _office_card_overflows(measured, office_lines, pack):
     """Compare the actual multi-line text footprint with its source-backed card."""
     if not office_lines or pack is None:
@@ -1049,6 +1066,13 @@ def evaluate_regional_gate(
                     ev_info['occluded_text_names'].append(onm)
         except Exception:
             pass
+
+    layout = _native_layout_conflicts(solved_measured, ir, office_text_lines)
+    ev_info.update(layout)
+    for pair in layout['text_on_text_overlap_pairs']:
+        _emit_region((ir_nodes_by_id.get(pair[0]) or {}).get('bbox', [0, 0, 120, 48]), ['text_on_text_overlap'], pair)
+    for name in layout['severe_card_overflow_names']:
+        _emit_region((ir_nodes_by_id.get(name) or {}).get('bbox', [0, 0, 120, 48]), ['severe_card_overflow'], [name])
 
     for onm in ev_info['occluded_text_names']:
         n_o = ir_nodes_by_id.get(onm)
@@ -1708,6 +1732,14 @@ def verify_and_merge_patch_groups(
     source_rows = _source_text_rows(m1['blueprint'], m1.get('anchor_pack')) if layout1 and layout2 else {}
     layout_regressions = _office_text_regressions(active1, active2, layout1, layout2, source_rows)
     layout_regressions.update({tid: f'unmatched_ocr:{tid}' for tid in missing2})
+    before_layout = _native_layout_conflicts(m1, ir1, layout1)
+    after_layout = _native_layout_conflicts(m2, ir2, layout2)
+    for pair in after_layout['text_on_text_overlap_pairs']:
+        if pair not in before_layout['text_on_text_overlap_pairs']:
+            for tid in pair:
+                layout_regressions[tid] = 'text_on_text_overlap'
+    for tid in set(after_layout['severe_card_overflow_names']) - set(before_layout['severe_card_overflow_names']):
+        layout_regressions[tid] = 'severe_card_overflow'
     previous_spill = _office_card_overflows(m1, layout1, m1.get('anchor_pack'))
     for tid, spill in _office_card_overflows(m2, layout2, m2.get('anchor_pack')).items():
         if spill > previous_spill.get(tid, 0) + 1.0:

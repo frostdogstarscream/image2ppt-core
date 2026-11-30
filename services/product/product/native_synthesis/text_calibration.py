@@ -154,6 +154,38 @@ def _paragraph_translation(source, rendered, boxes, office_rows, color):
     return None
 
 
+def lock_office_peer_sizes(updates, ir, groups, locks):
+    """Accept a shared reduction only when single-line Office observations agree."""
+    from .style_measure import _set_text_size
+
+    nodes = {n['id']: n for n in ir['nodes'] if n.get('type') == 'text'}
+    for ids in groups:
+        peers = [nodes[k] for k in ids if k in nodes]
+        if len(peers) < 2:
+            continue
+        singles = [n for n in peers if len(n.get('text', '').splitlines()) == 1]
+        votes = [
+            updates[n['id']]['font']['size_pt']
+            for n in singles
+            if n['id'] in updates and updates[n['id']]['font']['size_pt'] < n['font']['size_pt']
+        ]
+        agreed = (
+            votes
+            and len(votes) == len(singles)
+            and max(votes) - min(votes) <= 0.75
+            and not any('size_pt' in locks.get(n['id'], ()) for n in peers)
+        )
+        for n in peers:
+            key = n['id']
+            if key not in updates and not agreed:
+                continue
+            candidate = updates.setdefault(key, deepcopy(n))
+            size = round(float(np.median(votes)), 1) if agreed else n['font']['size_pt']
+            _set_text_size(candidate, size)
+            if candidate == n:
+                del updates[key]
+
+
 def propose_text_calibration(source_rgb, office_rgb, ir, office_lines):
     """Return independent native-node copies for subsequent real-render verification.
 

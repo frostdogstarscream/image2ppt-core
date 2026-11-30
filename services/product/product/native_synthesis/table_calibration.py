@@ -35,7 +35,7 @@ def _ink_boxes(rgb, bounds, bands, foreground):
     return np.asarray(boxes, dtype=float)
 
 
-def _fit_cell(source, rendered, entry, lines, style, cell, scale):
+def _fit_cell(source, rendered, entry, lines, style, cell, scale, *, fit_spacing):
     text = str(entry['text']).splitlines()
     if len(lines) != len(text) or not text or any(len(s.strip()) < 2 for s in text):
         return None
@@ -86,6 +86,8 @@ def _fit_cell(source, rendered, entry, lines, style, cell, scale):
     gaps = np.asarray([max(1, len(s.strip()) - 1) for s in text], dtype=float)
     width_gaps = desired[:, 2] - seen[:, 2]
     extra = float(width_gaps @ gaps / (gaps @ gaps))
+    if not fit_spacing:
+        extra = 0.0
     if abs(extra) > min(6.0, 0.23 * np.median(seen[:, 3])):
         return None
     pitch = float(np.median(np.diff(desired_y) - np.diff(seen_y))) if len(text) > 1 else 0.0
@@ -105,7 +107,7 @@ def _fit_cell(source, rendered, entry, lines, style, cell, scale):
     return dx * scale[0], dy * scale[1], pitch * scale[1] * 0.75, extra * scale[0] * 0.75
 
 
-def propose_table_calibration(source_rgb, office_rgb, ir, office_lines):
+def propose_table_calibration(source_rgb, office_rgb, ir, office_lines, *, fit_spacing=False):
     """Return detached replacements only for confirmed Office cells with corresponding original text evidence."""
     source = np.asarray(source_rgb)
     rendered = np.asarray(office_rgb)
@@ -152,9 +154,11 @@ def propose_table_calibration(source_rgb, office_rgb, ir, office_lines):
             ]
             if len(compatible) != 1:
                 continue
-            fit = _fit_cell(source, rendered, compatible[0], actual, style, cell, scale)
+            fit = _fit_cell(source, rendered, compatible[0], actual, style, cell, scale, fit_spacing=fit_spacing)
             if fit is not None:
-                changes[r, c] = fit
+                dx, dy, pitch, tracking = fit
+                if dx or dy or fit_spacing and (pitch or tracking):
+                    changes[r, c] = (dx, dy, pitch if fit_spacing else 0, tracking if fit_spacing else 0)
         if not changes:
             continue
         new = deepcopy(node)

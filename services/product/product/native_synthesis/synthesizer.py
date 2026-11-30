@@ -471,6 +471,28 @@ def synthesize_slide_ir(
         tb = tn['bbox']
         return (7, -(float(tb[2]) * float(tb[3])), float(tb[1]), float(tb[0]))
 
+    # A crossing label must paint above every intersecting frame, including frames in different groups.
+    from .style_measure import crossing_frames
+
+    for header in local_shapes:
+        frames = crossing_frames(header, local_shapes)
+        if not frames:
+            continue
+        chains = []
+        for frame in frames:
+            chain = [frame.id]
+            while host_of.get(chain[-1]) and host_of[chain[-1]] not in chain:
+                chain.append(host_of[chain[-1]])
+            chains.append(chain)
+        if all(header.id not in chain for chain in chains):
+            host_of[header.id] = next((k for k in chains[0] if all(k in chain for chain in chains)), None)
+        style = local_shape_styles.setdefault(header.id, {})
+        if style.get('fill') in ('none', None):
+            style['fill'] = header.fill_color or 'FFFFFF'
+        style['fill_opacity'] = 1.0
+        for stop in (style.get('fill_gradient') or {}).get('stops', []):
+            stop['opacity'] = 1.0
+
     children: dict[str | None, list[tuple[str, str]]] = {}
     for s in local_shapes:
         pid = host_of.get(s.id)

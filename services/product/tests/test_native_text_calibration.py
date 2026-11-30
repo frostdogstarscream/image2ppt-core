@@ -194,6 +194,7 @@ def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path,
         def spacing(src, image, ir, lines):
             n = ir['nodes'][0]
             k = n['id']
+            assert case != 'default', 'default calibration must never call the spacing fitter'
             if case in ('zero', 'one', 'aa', 'ssim', 'de95', 'over_worse'):
                 return {}
             if k == 'A' and n['version'] == 'font':
@@ -236,7 +237,8 @@ def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path,
         )
         ledger = {}
         package, rendered, method, changed = pipeline._calibrate_office_text(
-            pages, baseline, pics, backend, root, report=ledger, max_office_renders=budget
+            pages, baseline, pics, backend, root, report=ledger, max_office_renders=budget,
+            **({} if case == 'default' else {'fit_spacing': True})
         )
         assert len(pipeline._office_text_layouts(rendered, method, package['pptx'], pages, require_png=True)) == 3
         if case == 'lock':
@@ -254,6 +256,7 @@ def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path,
     assert run('aa') == (1, 0, ['font'] * 3)
     assert run('ssim') == (1, 0, ['base'] * 3)
     assert run('de95') == (1, 0, ['base'] * 3)
+    assert run('default') == (1, 0, ['font'] * 3)
     assert run('two') == (2, 0, ['spacing', 'font', 'font'])
     assert run('lock') == (2, 0, ['spacing', 'spacing', 'font'])
     assert run('over_worse') == (2, 0, ['base', 'font', 'font'])

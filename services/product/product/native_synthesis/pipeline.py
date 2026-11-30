@@ -19,6 +19,7 @@ from PIL import Image
 from .. import layout_evidence
 from ..fonts import font_manifest
 from ..materialize import digest, write
+from ..scorecard import read_office_text_layout
 from ..parallel_branches import layer_evidence, local_ocr, snapshot
 from ..parallel_config import ROOT
 from ..recovery.lama_adapter import LamaClient
@@ -43,6 +44,7 @@ from .cv_anchors import (
 from .one_shot_review import apply_refinement_patch, request_one_shot_patch
 from .source_context import source_scene_context
 from .regional_gate import (
+    _native_layout_conflicts,
     _office_card_overflows,
     _office_text_regressions,
     _ioa,
@@ -720,29 +722,9 @@ def _office_text_layouts(renders, backend, pptx_path, pages, *, require_png=Fals
         return layouts
     file_hash = digest(Path(pptx_path))
     for index, (render, page) in enumerate(zip(renders, pages), 1):
-        receipt = Path(render).parent / f'page-{index:02d}-text.json'
-        if not receipt.is_file():
-            continue
-        try:
-            data = json.loads(receipt.read_text(encoding='utf-8'))
-            if (data.get('pptx_sha256') != file_hash or data.get('slide') != index
-                    or data.get('source_px') != list(page['image_size'])):
-                continue
-            if require_png or 'png_sha256' in data:
-                if data.get('png_sha256') != digest(Path(render)):
-                    continue
-            objects = {}
-            for oid, obj in data['objects'].items():
-                boxes = []
-                for line in obj['lines']:
-                    left, top, right, bottom = (float(line[k]) for k in ('left','top','right','bottom'))
-                    if all(math.isfinite(v) for v in (left, top, right, bottom)) and right > left and bottom > top:
-                        boxes.append([left, top, right - left, bottom - top])
-                if boxes:
-                    objects[oid] = boxes
-            layouts[index] = objects
-        except (OSError, AttributeError, KeyError, TypeError, ValueError):
-            continue
+        boxes = read_office_text_layout(render, index, page['image_size'], file_hash, require_png=require_png)
+        if boxes is not None:
+            layouts[index] = boxes
     return layouts
 
 
@@ -995,7 +977,16 @@ def _verify_calibrated_text(page, original, candidate, changes, before_lines, af
     source = page['source_rgb']
     before_error = np.abs(original.astype(np.int16) - source)
     after_error = np.abs(candidate.astype(np.int16) - source)
-    rejected = set()
+    previous_layout = _native_layout_conflicts(page['measured'], page['ir'], before_lines)
+    next_ir = {'nodes': list(proposed_nodes.values())}
+    actual_layout = _native_layout_conflicts(page['measured'], next_ir, after_lines)
+    rejected = (
+        set(actual_layout['severe_card_overflow_names']) - set(previous_layout['severe_card_overflow_names'])
+    ) & changes.keys()
+    for pair in actual_layout['text_on_text_overlap_pairs']:
+        if pair not in previous_layout['text_on_text_overlap_pairs']:
+            rejected.update(changes.keys() & set(pair))
+
     def local_error(errors, boxes):
         x = max(0, math.floor(min(b[0] for b in boxes)) - 3)
         y = max(0, math.floor(min(b[1] for b in boxes)) - 3)
@@ -1163,9 +1154,10 @@ class CalibrationVerificationError(RuntimeError):
 
 
 def _calibrate_office_text(
-    pages, compiled, renders, backend, directory, *, fit_spacing=None, max_office_renders=None, report=None
+    pages, compiled, renders, backend, directory, *, fit_spacing=False, max_office_renders=None, report=None
 ):
     from .text_calibration import propose_text_calibration
+    from .text_calibration import lock_office_peer_sizes
     from .table_calibration import propose_table_calibration
     from .text_spacing import propose_text_spacing
     from ..scorecard import fidelity
@@ -1258,18 +1250,27 @@ def _calibrate_office_text(
 
     ledger['office_calibration_rounds'] = []
     remember(initial, best)
-    fallback, second_spacing, proposals = {}, {}, {}
+    fallback, second_spacing, proposals, peer_groups = {}, {}, {}, {}
     for i, page in zip(indexes, pages):
         ir = best[i]['ir']
         image, layout, _ = frames[i]
         args = page['source_rgb'], image, ir, layout
-        font = {} if fit_spacing is True else propose_text_calibration(*args)
-        tables = {} if fit_spacing is True else propose_table_calibration(*args)
-        spacing = {} if fit_spacing is False else propose_text_spacing(*args)
+        font = propose_text_calibration(*args)
+        tables = propose_table_calibration(*args)
+        spacing = propose_text_spacing(*args) if fit_spacing else {}
         original = {n['id']: n for n in ir['nodes']}
         severe = {
             key for key, n in font.items() if max(abs(n['bbox'][j] - original[key]['bbox'][j]) for j in (0, 1)) > 8
         }
+        measured = page.get('measured', {})
+        peers = measured.get('font_peer_groups')
+        if peers is None and measured.get('blueprint'):
+            peers = _style_measure_mod._font_peer_groups(measured['blueprint'], measured.get('parent_of', {}))
+        peers = peer_groups[i] = peers or []
+        lock_office_peer_sizes(font, ir, peers, measured.get('_locked_fields') or {})
+        for group in peers:
+            for key in group:
+                spacing.pop(key, None)
         fallback[i] = font
         second_spacing[i] = severe
         proposals[i] = {k: (n, 'font') for k, n in {**font, **tables}.items()}
@@ -1324,6 +1325,15 @@ def _calibrate_office_text(
             )
             if not improves(score, previous_score) and not rejected:
                 rejected = set(updates)
+            previous_nodes = {node['id']: node for node in best[i]['ir']['nodes']}
+            for group in peer_groups[i]:
+                resized = {
+                    key
+                    for key in group
+                    if key in replacements and replacements[key].get('font') != previous_nodes[key].get('font')
+                }
+                if resized & rejected:
+                    rejected.update(resized)
             round_report[i]['rejected'] = sorted(rejected)
             if rejected:
                 rejected_pages.add(i)
@@ -1339,7 +1349,7 @@ def _calibrate_office_text(
                     pending[i] = retry
                 continue
             best[i] = {**states[i], 'frame': actual[i]}
-            if round_no == 1 and second_spacing[i] and fit_spacing is None:
+            if round_no == 1 and second_spacing[i] and fit_spacing:
                 follow = propose_text_spacing(page['source_rgb'], image, states[i]['ir'], lines)
                 pending[i] = {k: (n, 'spacing') for k, n in follow.items() if k in second_spacing[i]}
         if not rejected_pages:
@@ -1396,7 +1406,8 @@ def _calibrate_office_text(
             font_changes[i] = sorted(state['font'])
         if state['spacing']:
             ledger['office_calibrated_spacing'][i] = sorted(state['spacing'])
-    return *chosen, (ledger['office_calibrated_spacing'] if fit_spacing is True else font_changes)
+    ledger['office_calibrated_text'] = font_changes
+    return *chosen, (ledger['office_calibrated_spacing'] if fit_spacing else font_changes)
 
 
 def reconstruct_deck_native(
@@ -1407,6 +1418,7 @@ def reconstruct_deck_native(
     canonical_16_9: tuple[int, int] | None = (1920, 1080),
     run_vlm_review: bool = True,
     use_matting: bool = True,
+    fit_spacing: bool = False,
     max_office_renders: int | None = None,
     job=None,
 ) -> dict:
@@ -1822,8 +1834,10 @@ def reconstruct_deck_native(
                 final_render_backend,
                 out_root,
                 report=ledger,
+                fit_spacing=fit_spacing,
                 max_office_renders=max_office_renders,
             )
+            calibrated = ledger.get('office_calibrated_text', calibrated)
             spacing_changes = ledger.get('office_calibrated_spacing', {})
         except CalibrationVerificationError:
             raise

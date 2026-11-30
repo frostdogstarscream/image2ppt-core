@@ -46,7 +46,9 @@ def test_confirmed_rendered_cell_uses_its_own_ink_and_preserves_the_original():
     }
     incoming = deepcopy(ir)
     lines = {'native[1,1]': [[30, 20, 29, 15], [30, 44, 29, 15]]}
-    replacement = propose_table_calibration(source, office, ir, lines)['native']
+    default = propose_table_calibration(source, office, ir, lines)['native']
+    assert all('character_spacing_pt' not in s for s in default['cell_styles'])
+    replacement = propose_table_calibration(source, office, ir, lines, fit_spacing=True)['native']
     assert replacement['rows'] == incoming['nodes'][0]['rows']
     left, right = replacement['cell_styles']
     assert left['insets'] == [7, 0, 11, 0]

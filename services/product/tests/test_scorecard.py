@@ -250,3 +250,20 @@ def test_short_data_labels_keep_their_words_and_whole_numeric_value():
         result = scorecard.text_metrics([{'class': 'text', 'name': 'label', 'text': rendered, 'bbox': frame}],
                                         [{'text': original, 'bbox': frame}])
         assert result['matched_lines'] == int(matches), (original, rendered)
+
+
+def test_exploded_view_checks_actual_text_lines_inside_their_native_group(tmp_path):
+    pptx = tmp_path / 'conflicts.pptx'
+    shapes = [
+        '<p:grpSp><p:grpSpPr/>'
+        + _sp('card', 0, 0, 160, 70)
+        + _sp('a', 8, 10, 100, 12, 'alpha')
+        + _sp('b', 8, 30, 100, 12, 'beta')
+        + '</p:grpSp>'
+    ]
+    build_pptx(pptx, (200, 120), shapes, {})
+    before = scorecard.inspect_pptx(pptx, (200, 120))['exploded_view']
+    assert before['text_on_text_overlap_count'] == before['severe_card_overflow_count'] == 0
+    lines = {'a': [[8, 10, 100, 46]], 'b': [[10, 32, 105, 65]]}
+    after = scorecard.inspect_pptx(pptx, (200, 120), office_lines=lines)['exploded_view']
+    assert after['text_on_text_overlap_count'] == 1 and after['severe_card_overflow_names'] == ['b']

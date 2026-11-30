@@ -882,6 +882,47 @@ def _guard_lama_bright_band_smudge(
     return np.clip(np.rint(out), 0, 255).astype(np.uint8)
 
 
+def _fill_highlight_text_bands(work, remaining, forbidden, boxes):
+    """Interpolate only marked holes between clean samples on the same scanline."""
+    height, width = remaining.shape
+    for x, y, w, h in boxes:
+        if w < 2 * h or h < 4:
+            continue
+        left, right = max(0, int(x) - 6), min(width, math.ceil(x + w) + 6)
+        top, bottom = max(0, int(y) - 6), min(height, math.ceil(y + h) + 6)
+        if right - left < 8 or bottom <= top:
+            continue
+        pad = max(12, min(48, round(h)))
+        bands = [slice(max(0, top - pad), top), slice(bottom, min(height, bottom + pad))]
+        peak = 0.0
+        for band in bands:
+            luminance = work[band, left:right].mean(axis=2)
+            for values, blocked in zip(luminance, forbidden[band, left:right]):
+                if (~blocked).sum() >= (right - left) / 2:
+                    peak = max(peak, float(np.median(values[~blocked])))
+        if peak < 205:
+            continue
+        for row in range(top, bottom):
+            holes = remaining[row, left:right]
+            if not holes.any():
+                continue
+            first, last = np.flatnonzero(holes)[[0, -1]] + left
+            valid = ~forbidden[row]
+            a = np.flatnonzero(valid[max(0, first - 18) : first]) + max(0, first - 18)
+            b = np.flatnonzero(valid[last + 1 : last + 19]) + last + 1
+            if min(len(a), len(b)) < 3:
+                continue
+            a, b = a[-5:], b[:5]
+            lhs, rhs = (np.median(work[row, idx], axis=0) for idx in (a, b))
+            if peak - max(lhs.mean(), rhs.mean()) <= max(18, 1.5 * abs(lhs.mean() - rhs.mean())):
+                continue
+            xs = np.flatnonzero(holes) + left
+            t = np.clip((xs - a.mean()) / (b.mean() - a.mean()), 0, 1)[:, None]
+            # Five-pixel median endpoints smooth noise without sampling the highlight vertically.
+            work[row, xs] = np.rint(lhs + t * (rhs - lhs)).astype(np.uint8)
+            remaining[row, xs] = False
+
+
 def build_clean_background(
     src_rgb: np.ndarray,
     blueprint: NativeSlideBlueprint,
@@ -1079,6 +1120,7 @@ def build_clean_background(
             if len(sb_b) == 4:
                 _mask_bbox(erase_mask, sb_b, pad=6)
 
+    scenic_text_boxes = []
     shape_ids_set = {s.id for s in blueprint.shapes}
     for tb in blueprint.text_blocks:
         if getattr(tb, 'intrinsic', False):
@@ -1095,6 +1137,7 @@ def build_clean_background(
             continue
 
         # Unparented scenic/background text: erase exact glyph stroke CCs + max(6, round(0.18 * h_line)) halo
+        scenic_text_boxes.append(t_ub)
         handled_by_ocr = False
         for oid in (tb.ocr_ids or []):
             s_oid = str(oid)
@@ -1148,6 +1191,8 @@ def build_clean_background(
     if layer_dir is not None:
         work, rem_mask = _try_layerd_base_fill(work, rem_mask, Path(layer_dir))
 
+    if lama_client is None and bg.mode == 'scenery_cleanplate':
+        _fill_highlight_text_bands(work, rem_mask, erase_mask | global_protect_mask, scenic_text_boxes)
     work, rem_mask = _smooth_fill_components(work, rem_mask, erase_mask)
     work, rem_mask = _band_smooth_fill_large_holes(work, rem_mask, erase_mask)
 

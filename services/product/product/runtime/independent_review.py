@@ -365,6 +365,15 @@ def run_delivery_audit(
 
         # Hard 2.5D exploded-view & recall integrity gates
         ev_info = sc.get('exploded_view') or {}
+        for issue in ('text_on_text_overlap', 'severe_card_overflow'):
+            if ev_info.get(issue + '_count', 0):
+                all_critical.append(
+                    {
+                        'page': idx,
+                        'category': issue,
+                        'description': f"{ev_info[issue + '_count']} native text layout conflicts",
+                    }
+                )
         hidden_text = sorted(set(ev_info.get('fully_covered_text_names', [])) |
                              set(ev_info.get('render_hidden_text_names', [])))
         if hidden_text:
