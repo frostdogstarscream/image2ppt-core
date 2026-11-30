@@ -292,3 +292,41 @@ def test_rounded_gradient_edge_ramp_tracks_curved_normals(tmp_path):
     clean = np.asarray(Image.open(tmp_path / result['asset_path']))
     assert np.array_equal(clean[48:74, 180:206], rgb[48:74, 180:206])
     assert np.max(np.abs(clean[opacity > 0.05].astype(int) - 255)) == 0
+
+
+def test_connected_overhang_is_cleaned_without_claiming_nearby_icon(tmp_path):
+    source = np.full((112, 212, 3), 255, np.uint8)
+    source[35:76, 26:143] = [25, 90, 190]
+    source[32:58, 151:177] = [220, 20, 35]
+    shape = dict(id='tag', role='section_tag', geometry='homePlate', bbox=[32, 39, 104, 31])
+    bp = NativeSlideBlueprint(background={'mode': 'scenery_cleanplate'}, shapes=[shape])
+    result = build_clean_background(source, bp, {}, [], tmp_path, master_plate=np.full_like(source, 255))
+    clean = np.asarray(Image.open(tmp_path / result['asset_path']))
+    assert clean[35:76, 26:143].min() == 255
+    assert np.array_equal(clean[32:58, 151:177], source[32:58, 151:177])
+
+
+def test_native_shadow_with_empty_record_still_cleans_observed_tail(tmp_path):
+    source = np.full((124, 186, 3), 255, np.uint8)
+    source[35:80, 35:145] = 226
+    for index, shade in enumerate((236, 239, 243, 247, 250)):
+        source[80 + index, 35:145] = shade
+    bp = NativeSlideBlueprint(background={'mode': 'scenery_cleanplate'}, shapes=[
+        dict(id='card', role='card', bbox=[35, 35, 110, 45], geometry='rect', has_shadow=True)])
+    empty = {'roi_bbox': (35, 35, 0, 0), 'local_bool_mask': np.empty((0, 0), bool)}
+    result = build_clean_background(source, bp, {'card': {'shadow': {'blur_px': 8}}}, [], tmp_path,
+                                    decorations={'card': empty}, master_plate=np.full_like(source, 255))
+    clean = np.array(Image.open(tmp_path / result['asset_path']))
+    assert clean[80:84, 40:140].min() == 255
+
+
+def test_parallel_stroke_beyond_white_slit_is_owned_only_by_outlined_frame(tmp_path):
+    source = np.full((120, 240, 3), 255, np.uint8)
+    source[74:76, 30:190] = [40, 115, 190]
+    source[70:96, 198:224] = [40, 115, 190]
+    bp = NativeSlideBlueprint(background={'mode': 'scenery_cleanplate'}, shapes=[
+        dict(id='frame', role='outer_group_frame', bbox=[30, 24, 160, 48], stroke_color='2873BE')])
+    result = build_clean_background(source, bp, {}, [], tmp_path, master_plate=np.full_like(source, 255))
+    clean = np.array(Image.open(tmp_path / result['asset_path']))
+    assert clean[74:76, 30:190].min() == 255
+    assert np.array_equal(clean[70:96, 198:224], source[70:96, 198:224])

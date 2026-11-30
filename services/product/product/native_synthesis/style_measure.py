@@ -800,31 +800,40 @@ def _card_decoration(rgb, shape, excluded, style):
         if color and rim.any():
             support[rim] = delta_e_rgb(crop[rim], color) <= 3.5
     # Outward distances include a far band beyond twice the largest fitted blur.
-    strips = {}
-    for distance in (52, 36, 28, 20, 16):
-        for side, strip in _edge_strips(rgb, excluded, shape, np.arange(distance)):
-            strips.setdefault(side, strip)
     profiles = {}
     backgrounds = {}
-    for side, strip in strips.items():
-        base = np.median(strip[:, -4:], axis=(0, 1))
-        if np.percentile(abs(strip[:, -4:] - base), 95) > 3:
-            continue
-        backgrounds[side] = base
-        profiles[side] = np.median(strip, axis=0) - base
+    dark_evidence = False
+    # Estimate each normal against its own far band. A gradual change along the
+    # card edge is part of the background and does not invalidate that normal.
+    for distance in (52, 36, 28, 20, 16, 12):
+        for side, strip in _edge_strips(rgb, excluded, shape, np.arange(distance)):
+            if side in profiles:
+                continue
+            far = np.median(strip[:, -4:], axis=1)
+            profile = np.median(strip - far[:, None, :], axis=0)
+            if np.percentile(abs(profile[-4:]), 95) > 3 or profile.mean() > 1:
+                continue
+            # Ignore normals which pass the clean backing and run into a second edge.
+            level = profile.mean(axis=1)
+            if np.max(level[3:]) - level[-1] > 3 or np.any(level[8:] < level[:4].min() - 2):
+                continue
+            backgrounds[side] = np.median(far, axis=0)
+            profiles[side] = profile
+            dark_evidence |= np.square(profile[1:]).sum() >= 4 and profile[1:8].mean() < -1.0
     if len(profiles) >= 2:
         baseline = np.stack(list(backgrounds.values())).mean(axis=0)
         # Two independent long normals suffice when a page edge or neighbor
         # truncates a third. A short direction must not cap every blur candidate.
         usable_depth = sorted((len(profile) for profile in profiles.values()), reverse=True)[1]
-        long_sides = [side for side in profiles if len(profiles[side]) >= usable_depth]
-        far_base = np.median([backgrounds[side] for side in long_sides], axis=0)
-        fit_sides = [side for side in profiles
-                     if side in long_sides or np.max(abs(backgrounds[side] - far_base)) <= 1]
+        fit_sides = list(profiles)
         depth = min(32, min(len(profiles[side]) for side in fit_sides) - 4)
         observed = np.stack([profiles[side][:depth] for side in fit_sides])
         best = None
-        energy = np.square(observed).sum()
+        # A measured edge can be one pixel inside the actual outline. The solid
+        # outline is not a sample of the exterior shadow response.
+        use = np.ones((*observed.shape[:2], 1), bool)
+        use[:, 0, 0] = observed[:, 0].mean(axis=1) <= observed[:, 1].mean(axis=1) + 1
+        energy = np.square(observed * use).sum()
         if energy >= 4 and np.max(abs(observed)) >= 1:
             for blur, half in _OFFICE_SHADOW_KERNEL.items():
                 if usable_depth <= 2 * blur:
@@ -832,20 +841,22 @@ def _card_decoration(rgb, shape, excluded, style):
                 right = np.pad(half, (0, 64 - len(half)))
                 kernel = np.r_[1 - right[::-1], right]
                 for dx in (-3, 0, 3):
-                    for dy in (0, 3, 6):
+                    for dy in (0, 1, 2, 3, 4, 6):
                         shifts = {'top': -dy, 'bottom': dy, 'left': -dx, 'right': dx}
-                        weights = np.array([kernel[64 + np.arange(depth) - shifts[side]] for side in fit_sides])[
-                            :, :, None
-                        ]
-                        norm = np.square(weights).sum()
-                        if norm <= 0:
-                            continue
-                        delta = (weights * observed).sum(axis=(0, 1)) / norm
-                        error = np.square(observed - weights * delta).sum()
-                        if best is None or error < best[0]:
-                            best = error, blur, dx, dy, delta
+                        for alignment in (-1, 0, 1):
+                            weights = np.array([kernel[64 + np.arange(depth) - shifts[side] - alignment] for side in fit_sides])[
+                                :, :, None
+                            ]
+                            weights = weights * use
+                            norm = np.square(weights).sum()
+                            if norm <= 0:
+                                continue
+                            delta = (weights * observed).sum(axis=(0, 1)) / norm
+                            error = np.square((observed - weights * delta) * use).sum()
+                            if best is None or error < best[0]:
+                                best = error, blur, dx, dy, alignment, delta
         if best is not None:
-            err, blur, dx, dy, delta = best
+            err, blur, dx, dy, alignment, delta = best
             opacity = float(
                 max(np.max(-delta / np.maximum(baseline, 1)), np.max(delta / np.maximum(255 - baseline, 1)), 0.02)
             )
@@ -856,13 +867,15 @@ def _card_decoration(rgb, shape, excluded, style):
             kernel = np.r_[1 - half[::-1], half]
             prediction = np.stack(
                 [
-                    backgrounds[side] + kernel[64 + np.arange(depth) - shifts[side], None] * delta
+                    backgrounds[side] + kernel[64 + np.arange(depth) - shifts[side] - alignment, None] * delta
                     for side in fit_sides
                 ]
             )
             actual = np.stack([backgrounds[side] + profiles[side][:depth] for side in fit_sides])
-            de95 = np.percentile(delta_e_rgb(prediction.clip(0, 255), actual), 95)
-            if neutral and delta.mean() < 0 and err <= 0.75 * energy and de95 <= 3.5:
+            de95 = np.percentile(delta_e_rgb(prediction.clip(0, 255), actual)[use[:, :, 0]], 95)
+            fitted_samples = observed[use[:, :, 0]]
+            mild_tint = fitted_samples.max() <= 4 and np.ptp(fitted_samples, axis=1).max() <= 24
+            if dark_evidence and (neutral or mild_tint) and delta.mean() < 0 and err <= 0.75 * energy and de95 <= 3.5:
                 record['fitted_shadow'] = True
                 style['shadow'] = {
                     'color': _hex(color),
@@ -929,9 +942,7 @@ def _card_decoration(rgb, shape, excluded, style):
                             card_rgba=cut,
                             card_bbox=[int(x0 + bx.min()), int(y0 + by.min()), cut.shape[1], cut.shape[0]],
                         )
-            if 'card_rgba' not in record and not record.get('fitted_shadow'):
-                record['diagnostic'] = 'unfitted_shadow_gap'
-    if shape.has_shadow and 'card_rgba' not in record and not record.get('fitted_shadow'):
+    if (shape.has_shadow or dark_evidence) and 'card_rgba' not in record and not record.get('fitted_shadow'):
         record['diagnostic'] = 'unfitted_shadow_gap'
     by, bx = np.where(support)
     if len(by):
@@ -955,7 +966,7 @@ def measure_decoration(rgb, shape, blueprint, ink, style, previous=None, locks=N
         if peer.id == shape.id or _inter(shape.bbox, peer.bbox) >= 0.95 * shape.bbox[2] * shape.bbox[3]:
             continue
         px, py, pw, ph = [int(round(v)) for v in peer.bbox]
-        excluded[max(0, py) : max(0, py + ph), max(0, px) : max(0, px + pw)] = True
+        excluded[max(0, py - 4) : max(0, py + ph + 4), max(0, px - 4) : max(0, px + pw + 4)] = True
     crop = np.s_[y0:y1, x0:x1]
     signature = hashlib.sha256(rgb[crop].tobytes() + excluded[crop].tobytes())
     signature.update(

@@ -306,3 +306,21 @@ def test_consumed_fields_and_independent_text_run_through_the_regional_gate():
     _, meta = run_deterministic_auto_repairs(source, dict(measured=measured, ir=bad_ir), [region], pack)
     assert meta['remaining_regions'] == [] and meta['repaired_region_ids'] == []
     assert meta['promotion_field_reviews'] == [dict(region='region', graphic='bars', invalid_fields=['val'])]
+
+
+def test_empty_decoration_roi_and_uncovered_pixels_keep_canvas_dimensions(tmp_path):
+    from product.native_synthesis.pipeline import refresh_clean_background_incremental
+
+    source = np.full((80, 240, 3), 250, np.uint8)
+    Image.fromarray(source).save(tmp_path / 'old.png')
+    def state(x):
+        bp = NativeSlideBlueprint(background={'mode': 'scenery_cleanplate'},
+                                  shapes=[dict(id='card', role='card', bbox=[x, 20, 50, 28])])
+        return dict(blueprint=bp, shape_styles={}, decorations={'card': {
+            'digest': str(x), 'roi_bbox': (x, 20, 0, 0), 'local_bool_mask': np.empty((0, 0), bool)}})
+    bundle = AssetBundle()
+    result, info = refresh_clean_background_incremental(
+        source, state(16), bundle, {'asset_path': 'old.png'}, state(92), bundle, [], tmp_path,
+        masks={'master_plate': source, 'master_valid_mask': np.ones(source.shape[:2], bool)})
+    assert info['refreshed'] and info['delta_pixels'] > 0
+    assert np.array(Image.open(tmp_path / result['asset_path'])).shape == source.shape

@@ -84,6 +84,14 @@ def test_chart_promotes_only_evidenced_percent_values_and_retains_outer_objects(
         unavailable = deepcopy(ir)
         promote_data_graphics(unavailable, bp, layout, texts)
         assert unavailable == ir
+    hosted = deepcopy(ir)
+    hosted['nodes'][0]['bbox'][2] = 175
+    hosted['nodes'][2].update(text='35%', bbox=[353, 80, 55, 20])
+    hosted['nodes'].append(dict(id='s_chart_card', type='shape', geometry='rect', bbox=[92, 78, 320, 111],
+                                z=0, fill='FFFFFF', evidence_ids=['ev-s_chart_card']))
+    promote_data_graphics(hosted, bp, layout, [dict(n) for n in hosted['nodes'] if n['type']=='text'])
+    charts = [node for node in hosted['nodes'] if node['type'] == 'chart']
+    assert len(charts) == 1 and charts[0]['series'][0]['values'][0] == 0.35
     original_texts = deepcopy(texts)
     report = []
     promote_data_graphics(ir, bp, layout, texts, promotion_report=report)

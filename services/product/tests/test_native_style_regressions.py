@@ -260,3 +260,21 @@ def test_glow_card_uses_one_solid_core_asset_or_native_gap(tmp_path):
     ink[74, 100:110] = True
     unsafe = _card_decoration(source, shape, ink, style)
     assert 'card_rgba' not in unsafe and unsafe['diagnostic'] == 'unfitted_shadow_gap'
+
+
+def test_one_pixel_inset_card_with_close_neighbor_and_flat_control():
+    from product.native_synthesis.style_measure import measure_decoration
+    source = np.full((180, 270, 3), 249, np.uint8)
+    shape = NativeShapeSpec(id='card', role='card', geometry='rect', bbox=[42, 52, 112, 65])
+    peer = NativeShapeSpec(id='peer', role='card', geometry='rect', bbox=[176, 52, 80, 65])
+    bp = NativeSlideBlueprint(shapes=[shape, peer])
+    ink = np.zeros(source.shape[:2], bool)
+    assert 'diagnostic' not in measure_decoration(source, shape, bp, ink, {})
+    for d, shade in reversed(list(enumerate([8, 7, 5, 3, 2, 1], 1))):
+        source[51-d:118+d, 41-d:155+d] = [249-shade*2, 249-shade, 249]
+    source[51:118,41:155] = 255
+    source[52:117,176:256] = 255
+    style = {}
+    decoration = measure_decoration(source, shape, bp, ink, style)
+    assert decoration['fitted_shadow'] and decoration['local_bool_mask'].any()
+    assert style['shadow']['opacity'] > 0

@@ -148,7 +148,7 @@ def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path,
             pages.append(
                 dict(
                     work_dir=directory,
-                    source_rgb=np.zeros((32, 50, 3), np.uint8),
+                    source_rgb=np.full((32, 50, 3), i, np.uint8),
                     image_size=(50, 32),
                     ir=ir,
                     ir_path=path,
@@ -194,7 +194,7 @@ def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path,
         def spacing(src, image, ir, lines):
             n = ir['nodes'][0]
             k = n['id']
-            if case in ('zero', 'one', 'aa', 'ssim', 'de95'):
+            if case in ('zero', 'one', 'aa', 'ssim', 'de95', 'over_worse'):
                 return {}
             if k == 'A' and n['version'] == 'font':
                 assert lines[k][0][0] == 4
@@ -203,6 +203,8 @@ def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path,
         def verify(page, original, candidate, changes, old, new):
             k = next(iter(changes))
             v = changes[k]['version']
+            if case == 'lock' and k == 'B':
+                return set()
             if case != 'one' and (
                 k in ('B', 'C') and v == 'spacing' or k == 'C' and case in ('mixed', 'budget', 'bad')
             ):
@@ -225,7 +227,10 @@ def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path,
                 'ssim': (0.60 if case == 'bad' and img.mean() == 70
                          else 0.9894 if case == 'ssim' and img.mean() < 70
                          else 0.9896 if case == 'aa' and img.mean() < 70 else 0.99),
-                'delta_e2000_p95': (1.16 if case == 'de95' and img.mean() < 70
+                'delta_e2000_p95': (32 if case in ('over', 'over_worse') and src.mean() == 0 and img.mean() == 70
+                                    else 32.1 if case == 'over_worse' and src.mean() == 0
+                                    else 29 if case == 'over' and src.mean() == 0
+                                    else 1.16 if case == 'de95' and img.mean() < 70
                                     else 1.14 if case == 'aa' and img.mean() < 70 else 1),
             },
         )
@@ -234,6 +239,13 @@ def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path,
             pages, baseline, pics, backend, root, report=ledger, max_office_renders=budget
         )
         assert len(pipeline._office_text_layouts(rendered, method, package['pptx'], pages, require_png=True)) == 3
+        if case == 'lock':
+            assert ledger['office_calibration_rounds'][1][2]['proposed'] == []
+            def receipt(round_no):
+                directory = root / f'office_candidate_{round_no}_render'
+                return ((directory / 'page-02-before.png').read_bytes(),
+                        json.loads((directory / 'page-02-text.json').read_text())['objects'])
+            assert receipt(1) == receipt(2)
         versions = [p['ir']['nodes'][0]['version'] for p in pages]
         return ledger['candidate_renders'], ledger['final_verify_renders'], versions
 
@@ -243,6 +255,9 @@ def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path,
     assert run('ssim') == (1, 0, ['base'] * 3)
     assert run('de95') == (1, 0, ['base'] * 3)
     assert run('two') == (2, 0, ['spacing', 'font', 'font'])
+    assert run('lock') == (2, 0, ['spacing', 'spacing', 'font'])
+    assert run('over_worse') == (2, 0, ['base', 'font', 'font'])
+    assert run('over') == (2, 0, ['spacing', 'font', 'font'])
     assert run('mixed') == (2, 1, ['spacing', 'font', 'base'])
     assert run('budget', 2) == (2, 0, ['base'] * 3)
     with pytest.raises(pipeline.CalibrationVerificationError):

@@ -572,8 +572,8 @@ def refresh_clean_background_incremental(
         if old.get('digest') != new.get('digest'):
             for record in (old, new):
                 if 'roi_bbox' in record:
-                    x, y, w, h = record['roi_bbox']
-                    delta_mask[y : y + h, x : x + w] |= record['local_bool_mask']
+                    rx, ry, rw, rh = record['roi_bbox']
+                    delta_mask[ry : ry + rh, rx : rx + rw] |= record['local_bool_mask']
     delta_px = int(delta_mask.sum())
 
     p1_rel = pass1_bg_result.get('asset_path')
@@ -1192,17 +1192,18 @@ def _calibrate_office_text(
             frames[idx] = (image, layouts[idx], fidelity(page['source_rgb'], image))
         return frames
 
-    def passes(score, before=None):
-        if (
-            score['ssim'] < thresholds['hard_min_ssim']
-            or score['delta_e2000_p95'] > thresholds['hard_max_delta_e2000_p95']
-        ):
-            return False
-        return before is None or (
-            score['mae_rgb'] < before['mae_rgb']
-            and score['ssim'] >= before['ssim'] - 0.0005
-            and score['delta_e2000_p95'] <= before['delta_e2000_p95'] + 0.15
-        )
+    def within_hard_limits(score):
+        return (score['ssim'] >= thresholds['hard_min_ssim']
+                and score['delta_e2000_p95'] <= thresholds['hard_max_delta_e2000_p95'])
+
+    def improves(score, before):
+        ssim_floor = before['ssim'] - 0.0005
+        de_ceiling = before['delta_e2000_p95']
+        if within_hard_limits(before):
+            ssim_floor = max(ssim_floor, thresholds['hard_min_ssim'])
+            de_ceiling = min(de_ceiling + 0.15, thresholds['hard_max_delta_e2000_p95'])
+        return (score['mae_rgb'] < before['mae_rgb']
+                and score['ssim'] >= ssim_floor and score['delta_e2000_p95'] <= de_ceiling)
 
     def render(states, phase):
         ledger[phase + '_renders'] += 1
@@ -1224,7 +1225,10 @@ def _calibrate_office_text(
 
     def remember(package, states):
         for idx, state in states.items():
-            if not passes(state['frame'][2]):
+            score = state['frame'][2]
+            baseline = frames[idx][2]
+            if not (within_hard_limits(score) or improves(score, baseline)
+                    or max_office_renders is None and state['path'] == pages[idx - 1]['ir_path']):
                 return False
             page = pages[idx - 1]
             if max_office_renders is not None and 'blueprint' in page.get('measured', {}):
@@ -1252,6 +1256,7 @@ def _calibrate_office_text(
         verified.append((sum(s['frame'][2]['mae_rgb'] for s in states.values()), package, dict(states)))
         return True
 
+    ledger['office_calibration_rounds'] = []
     remember(initial, best)
     fallback, second_spacing, proposals = {}, {}, {}
     for i, page in zip(indexes, pages):
@@ -1299,12 +1304,15 @@ def _calibrate_office_text(
             ledger['office_calibration_error'] = str(error)
             last = None
             break
+        round_report = {}
+        ledger['office_calibration_rounds'].append(round_report)
         pending = {}
         rejected_pages = set()
         for i, page in zip(indexes, pages):
             updates = proposals.get(i, {})
             previous, previous_lines, previous_score = best[i]['frame']
             image, lines, score = actual[i]
+            round_report[i] = {'proposed': sorted(updates), 'before': previous_score, 'after': score}
             if not updates:
                 # Repackaging a frozen page must preserve the verified line layout and raster.
                 if lines != previous_lines or not np.array_equal(image, previous):
@@ -1314,8 +1322,9 @@ def _calibrate_office_text(
             rejected = _verify_calibrated_text(
                 {**page, 'ir': best[i]['ir']}, previous, image, replacements, previous_lines, lines
             )
-            if not passes(score, previous_score) and not rejected:
+            if not improves(score, previous_score) and not rejected:
                 rejected = set(updates)
+            round_report[i]['rejected'] = sorted(rejected)
             if rejected:
                 rejected_pages.add(i)
                 if round_no == 1:
@@ -1355,7 +1364,7 @@ def _calibrate_office_text(
         )
         if intact:
             last = intact
-        elif ledger['candidate_renders'] == 2 and all(passes(s['frame'][2]) for s in best.values()):
+        elif ledger['candidate_renders'] == 2:
             try:
                 package, actual = render(best, 'final_verify')
             except (OSError, RuntimeError, ValueError) as error:
@@ -1366,7 +1375,7 @@ def _calibrate_office_text(
                     for i in indexes
                 ):
                     last = (package, best) if remember(package, best) else None
-    if last and all(passes(s['frame'][2]) for s in last[1].values()):
+    if last:
         chosen, states = last
     elif verified:
         _, chosen, states = min(verified, key=lambda entry: entry[0])
@@ -1376,6 +1385,9 @@ def _calibrate_office_text(
         ledger['office_calibration_error'] = 'No candidate satisfied all page fidelity gates'
         return *initial, {}
     ledger['unapplied_pages'] = [i for i in indexes if states[i]['path'] != best[i]['path']]
+    ledger['office_pages_outside_absolute_fidelity_limits'] = [
+        i for i in indexes if not within_hard_limits(states[i]['frame'][2])
+    ]
     font_changes = {}
     for i, page in zip(indexes, pages):
         state = states[i]

@@ -383,6 +383,7 @@ def _horizontal_chart(region, nodes, shapes, ocr, source_path, canvas, scale):
         return None
     source_nodes = [n for row in matched for n in row[:3]]
     bbox = _extent([n['bbox'] for n in source_nodes])
+    source_x, source_y, source_w, source_h = bbox
     x, y, w, h = bbox
     # PowerPoint reserves some of the frame for padding before measuring category labels. Without that space it
     # replaces the tail of full Chinese category names with an ellipsis, even when the label's own bbox fits.
@@ -436,15 +437,15 @@ def _horizontal_chart(region, nodes, shapes, ocr, source_path, canvas, scale):
         if other['id'] in source_ids:
             continue
         ox, oy, ow, oh = other['bbox']
-        if oy >= bottom or oy + oh <= y0 or ox + ow <= right:
+        if oy >= bottom or oy + oh <= y0 or ox < right - 4:
             continue
         # Full lower container surfaces can legitimately underlie the chart.
         if (
             other['z'] < min(n['z'] for n in source_nodes)
-            and ox <= x
-            and oy <= y0
-            and ox + ow >= right
-            and oy + oh >= bottom
+            and ox <= source_x + 4
+            and oy <= source_y + 4
+            and ox + ow >= source_x + source_w - 4
+            and oy + oh >= source_y + source_h - 4
         ):
             continue
         limit = min(limit, ox - 4)

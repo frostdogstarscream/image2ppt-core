@@ -182,6 +182,7 @@ def _expand_footprint_and_shadow(
     residual_protect: np.ndarray | None = None,
     geometry: str | None = None,
     radius: float | None = None,
+    line_color: str | None = None,
     grow_x: int = 40,
     grow_y: int = 36,
     shadow_sweep_px: int = 28,
@@ -274,6 +275,39 @@ def _expand_footprint_and_shadow(
         inner_y, inner_x = np.nonzero(seed_core)
         ny, nx = inner_y[nearest - 1], inner_x[nearest - 1]
     distance = contour_distance if contour_distance is not None else np.hypot(xx - nx, yy - ny)
+    # Follow only edge-colour-consistent material continuously connected to the measured core.
+    fringe = attached & ~seed_core & (distance <= base_pad) & ~blocked
+    if fringe.any():
+        fringe[fringe] = delta_e_cie2000(win_lab[fringe], win_lab[ny[fringe], nx[fringe]]) <= 22.0
+        _, chains = cv2.connectedComponents((seed_core | fringe).astype(np.uint8), connectivity=8)
+        fringe &= np.isin(chains, np.unique(chains[seed_core]))
+    # An outlined frame may have a thin background-coloured slit between the
+    # nominal bbox and its real stroke. Require a long matching parallel edge.
+    if line_color and len(line_color) == 6:
+        rim = (distance > 0) & (distance <= 8) & fg_cand
+        if rim.any():
+            line_lab = rgb_to_lab(np.array(list(bytes.fromhex(line_color)), dtype=np.uint8)[None, None])[0, 0]
+            rim[rim] = delta_e_cie2000(win_lab[rim], line_lab) <= 22
+            _, rim_labels, stats, _ = cv2.connectedComponentsWithStats(rim.astype(np.uint8))
+            for label, (left, top, width, height, _) in enumerate(stats[1:], 1):
+                horizontal = width >= max(24, 0.25 * uw) and width >= 4 * height
+                vertical = height >= max(24, 0.35 * uh) and height >= 4 * width
+                if not (horizontal or vertical):
+                    continue
+                box = np.s_[top:top + height, left:left + width]
+                fragment = rim_labels[box] == label
+                # A clipped slice of an unrelated component is not a frame stroke.
+                source_labels = np.unique(labels[box][fragment])
+                components = np.isin(labels, source_labels)
+                if (components & ~attached & (distance > 10)).any():
+                    continue
+                fringe[box] |= fragment
+    solid = seed_core | fringe
+    if fringe.any():
+        distance, nearest = cv2.distanceTransformWithLabels(
+            (~solid).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+        inner_y, inner_x = np.nonzero(solid)
+        ny, nx = inner_y[nearest - 1], inner_x[nearest - 1]
     direction = win_rgb[ny, nx] - bg_rgb
     length_sq = (direction * direction).sum(axis=2)
     t = ((win_rgb - bg_rgb) * direction).sum(axis=2) / np.maximum(length_sq, 1)
@@ -282,8 +316,8 @@ def _expand_footprint_and_shadow(
         projected = bg_rgb[aa] + np.clip(t[aa], 0, 1)[:, None] * direction[aa]
         aa[aa] = delta_e_cie2000(win_lab[aa], rgb_to_lab(projected)) <= 3.5
     # Only ramps that touch the inner edge own their outer samples.
-    _, ramps = cv2.connectedComponents((seed_core | aa).astype(np.uint8), connectivity=8)
-    footprint = seed_core | (aa & np.isin(ramps, np.unique(ramps[seed_core])))
+    _, ramps = cv2.connectedComponents((solid | aa).astype(np.uint8), connectivity=8)
+    footprint = solid | (aa & np.isin(ramps, np.unique(ramps[seed_core])))
     if global_protect_mask is not None:
         residual = fg_cand & ~attached & ~footprint
         if known_core is not None:
@@ -913,6 +947,20 @@ def build_clean_background(
     asset_u_boxes: dict[str, list[float]] = {}
     for s in blueprint.shapes:
         ub = _get_source_union_box(s.id, s.bbox, getattr(s, 'anchor_id', None), getattr(s, 'merge_anchor_ids', ()))
+        if s.role == 'header_pill' and anchor_pack is not None and not s.anchor_id:
+            # A layout-only pill may have been moved during a previous layout solve.
+            # Recover the independent, similarly sized pixel anchor on the same row.
+            matches = []
+            x, y, width, height = ub
+            for anchor in anchor_pack.anchors:
+                ax, ay, aw, ah = anchor.source_bbox
+                overlap = max(0., min(ax + aw, x + width) - max(ax, x))
+                if (anchor.category_hint == 'pill_or_banner' and abs(ay + ah/2 - y - height/2) <= 4
+                        and .85 * width <= aw <= 1.1 * width and .7 * height <= ah <= 1.2 * height
+                        and overlap >= .45 * width and abs(ax - x) > 4):
+                    matches.append(anchor.source_bbox)
+            if len(matches) == 1:
+                ub = list(matches[0])
         shape_u_boxes[s.id] = ub
         _mask_bbox(all_seed_union, ub, pad=8)
     for a in blueprint.visual_assets:
@@ -1006,12 +1054,20 @@ def build_clean_background(
             gx = max(gx, 96)
         gy = 52 if is_pill_or_badge else 24
         b_pad = 12 if s.role in ('outer_group_frame', 'section_tag', 'connector_arrow') else 10
+        decoration = (decorations or {}).get(s.id)
+        has_native_shadow = bool((shape_styles.get(s.id) or {}).get('shadow') or s.has_shadow)
         sw_px = 22 if s.role in ('card', 'outer_group_frame') else 28
+        if s.role in ('card', 'subcard') and decoration is not None:
+            has_support = decoration.get('fitted_shadow') and np.any(decoration.get('local_bool_mask'))
+            if not has_native_shadow or has_support:
+                sw_px = 0
+        style = shape_styles.get(s.id) or {}
         erase_mask |= _expand_footprint_and_shadow(
             src_rgb, src_lab, ub, all_seed_union, **protection,
-            geometry=s.geometry, radius=(shape_styles.get(s.id) or {}).get('corner_radius_px',s.corner_radius_px),
+            geometry=s.geometry, line_color=(style.get('line') or {}).get('color') or s.stroke_color,
+            radius=style.get('corner_radius_px', s.corner_radius_px),
             grow_x=gx, grow_y=gy,
-            shadow_sweep_px=0 if s.role in ('card','subcard') and s.id in (decorations or {}) else sw_px,
+            shadow_sweep_px=sw_px,
             base_pad=b_pad,
             static_guard=static_master, master_plate=resolved_master,
         )
