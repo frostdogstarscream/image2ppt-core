@@ -1169,7 +1169,7 @@ class CalibrationVerificationError(RuntimeError):
 def _calibrate_office_text(
     pages, compiled, renders, backend, directory, *, fit_spacing=False, max_office_renders=None, report=None
 ):
-    from .text_calibration import propose_text_calibration
+    from .text_calibration import center_locked_text_ids, propose_text_calibration
     from .text_calibration import lock_office_peer_sizes
     from .table_calibration import propose_table_calibration
     from .text_spacing import propose_text_spacing
@@ -1272,6 +1272,12 @@ def _calibrate_office_text(
         tables = propose_table_calibration(*args, fit_spacing=fit_spacing)
         spacing = propose_text_spacing(*args) if fit_spacing else {}
         original = {n['id']: n for n in ir['nodes']}
+        for key in center_locked_text_ids(page.get('measured', {})):
+            spacing.pop(key, None)
+            if key in font:
+                font[key]['bbox'] = list(original[key]['bbox'])
+                if font[key] == original[key]:
+                    del font[key]
         severe = {
             key for key, n in font.items() if max(abs(n['bbox'][j] - original[key]['bbox'][j]) for j in (0, 1)) > 8
         }

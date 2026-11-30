@@ -102,11 +102,11 @@ def test_high_confidence_ocr_is_preserved_in_all_blueprint_correction_fields():
         ],
         ocr_corrections=[dict(ocr_id='one', corrected_text='专属资源'), dict(ocr_id='two', corrected_text='Road map')],
     )
-    lines = [dict(id='one', text='专属系源', bbox=[10, 10, 80, 18], score=.999),
+    lines = [dict(id='one', text='专用系源', bbox=[10, 10, 80, 18], score=.999),
              dict(id='two', text='Rood map', bbox=[10, 60, 120, 18], score=.81)]
     result = sanitize_blueprint(plan, lines, (320, 180))
     assert [(c.ocr_id, c.corrected_text) for c in result.ocr_corrections] == [('two', 'Road map')]
-    assert result.text_blocks[0].explicit_text == '专属系源'
+    assert result.text_blocks[0].explicit_text == '专用系源'
     assert result.text_blocks[0].ocr_correction is None
     assert plan.text_blocks[0].explicit_text == '专属资源'
 
@@ -350,7 +350,10 @@ def test_visually_similar_ocr_fix_at_point_98_preserves_numbers():
 
     raw, correct = '\u4e13\u5c5e\u7cfb\u6e90', '\u4e13\u5c5e\u8d44\u6e90'
     assert _is_valid_ocr_typo_fix(raw, correct, score=0.98)
-    assert not _is_valid_ocr_typo_fix(raw, correct, score=0.995)
+    assert _is_valid_ocr_typo_fix(raw, correct, score=1.0)
+    assert not _is_valid_ocr_typo_fix(raw[2:], correct[2:], score=1.0)
+    assert not _is_valid_ocr_typo_fix('Read', 'Road', score=1.0)
+    assert not _is_valid_ocr_typo_fix(raw+'1', correct+'2', score=1.0)
     assert not _is_valid_ocr_typo_fix(raw + '12', correct + '13', score=0.98)
 
 
@@ -429,3 +432,93 @@ def test_quick_mask_keeps_interior_panel_but_not_edge_spanning_wash(monkeypatch)
     rgb[:] = 255
     rgb[:80] = 40
     assert not cv_anchors._quick_interior_fg_mask(rgb, rgb_to_lab(rgb), [])[50, 100]
+
+
+def test_scenic_caption_repair_preserves_gradient_and_real_highlight(tmp_path, monkeypatch):
+    from product.native_synthesis import clean_canvas
+
+    ramp = np.rint(np.linspace(185, 225, 240)).astype(np.uint8)
+    sky = np.tile(np.stack([ramp, ramp+10, ramp+23], axis=1), (128, 1, 1))
+    sky[58:62] = (237, 242, 252)
+    source = sky.copy()
+    source[42:84, 80:88] = (14, 36, 77)
+    source[44:50, 74:91] = (14, 36, 77)  # serif extends six pixels left
+    source[42:84, 108:116] = (14, 36, 77)
+    source[45:54, 119:125] = (20, 40, 80)  # adjacent, independently owned logo
+    expected = sky.copy()
+    expected[45:54, 119:125] = source[45:54, 119:125]
+    blueprint = NativeSlideBlueprint(
+        background=dict(mode='scenery_cleanplate'),
+        visual_assets=[dict(id='mark', asset_kind='logo', bbox=[119,45,6,9])],
+        text_blocks=[dict(id='caption', bbox=[80,42,36,42], explicit_text='IH')],
+    )
+    calls = []
+    def bad_fill(rgb, mask):
+        calls.append(mask.copy())
+        rgb[mask] = (53, 63, 83)
+        rgb[64:70][mask[64:70]] = 255
+        return rgb
+
+    for name in ('_smooth_fill_components', '_band_smooth_fill_large_holes'):
+        monkeypatch.setattr(clean_canvas, name, lambda image, remaining, erased: (image, remaining))
+    result = build_clean_background(source, blueprint, {}, [], tmp_path, lama_client=bad_fill,
+                                    confirmed_asset_ids=set())
+    clean = np.array(Image.open(tmp_path/result['asset_path']).convert('RGB'))
+    assert calls and calls[0][46,74]
+    assert np.array_equal(clean[45:54,119:125], expected[45:54,119:125])
+    assert np.abs(clean.astype(float)-expected).max() <= 6
+
+
+def test_text_strokes_reject_pattern_only_visible_inside_master_holes():
+    from product.native_synthesis.clean_canvas import _try_donor_fill
+
+    source = np.full((72, 120, 3), 208, np.uint8)
+    mask = np.zeros(source.shape[:2], bool)
+    mask[24:49, 40:52] = True
+    master = source.copy()
+    master[24:49:2, 40:52] = 145
+    source[mask] = 50
+    for kwargs in (dict(master_plate=master), {}):
+        _, rem = _try_donor_fill(source, mask, [master, master], scenic_text_mask=mask, **kwargs)
+        assert np.array_equal(rem, mask)
+    _, rem = _try_donor_fill(source, mask, [], master_plate=np.full_like(source, 208), scenic_text_mask=mask)
+    assert not rem.any()
+
+
+def test_textured_postpass_repairs_original_ink_and_respects_protected_pixels():
+    from product.native_synthesis.clean_canvas import _repair_under_text_residuals
+
+    rows, cols = np.indices((96, 140))
+    texture = np.where((cols//4 + rows//4) % 2, 135, 196).astype(np.uint8)
+    source = np.repeat(texture[...,None], 3, axis=2)
+    source[44:51, 62:68] = 17
+    work = source.copy()
+    hole = np.zeros(texture.shape, bool)
+    hole[46:51,62:68] = True
+    protected = np.zeros_like(hole)
+    protected[44:46,62:64] = True
+    supplied = []
+    def repaint(patch, mask):
+        supplied.append(mask.sum())
+        patch[mask] = 162
+        return patch
+    _repair_under_text_residuals(work, rgb_to_lab(source), [([60,42,12,12], rgb_to_lab([17,17,17]), hole[42:54,60:72])],
+                                 hole, protected, hole, repaint)
+    assert supplied and (work[46:51,62:68] == 162).all()
+    assert np.array_equal(source[protected], work[protected])
+    assert np.array_equal(source[:36], work[:36])
+
+
+def test_single_cjk_proofread_survives_measurement_without_mutating_ocr():
+    from product.native_synthesis.contracts import CVAnchorPack
+    from product.native_synthesis.style_measure import solve_style_and_layout
+
+    raw, corrected = '\u4e13\u5c5e\u7cfb\u6e90', '\u4e13\u5c5e\u8d44\u6e90'
+    lines = [dict(id='ink', text=raw, bbox=[30,30,90,18], score=1.0)]
+    plan = NativeSlideBlueprint(text_blocks=[dict(id='body', ocr_ids=['ink'], bbox=lines[0]['bbox'])],
+                                ocr_corrections=[dict(ocr_id='ink', corrected_text=corrected)])
+    blueprint = sanitize_blueprint(plan, lines, (180,100))
+    measured = solve_style_and_layout(np.full((100,180,3), 240, np.uint8),
+                                      CVAnchorPack(image_size=(180,100)), blueprint, lines, {})
+    assert measured['text_nodes'][0]['text'] == corrected
+    assert lines[0]['text'] == raw

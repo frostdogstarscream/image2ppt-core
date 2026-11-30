@@ -429,3 +429,54 @@ def test_auto_rows_share_type_scale_but_large_panel_keeps_type_hierarchy():
         _unify_text_siblings(nodes, bp.text_blocks)
         _lock_measured_font_sizes(m, bp, {}, {})
         assert [n['font']['size_pt'] for n in nodes] == [36,14,14,14] and not m['font_peer_groups']
+
+
+def test_compact_multiline_labels_share_symmetric_container_height():
+    from product.native_synthesis.text_calibration import center_locked_text_ids
+
+    for role, align, pad in [('section_tag', 'center', 2), ('card', 'center', 4),
+                             ('subcard', 'left', 6), ('circle_badge', 'center', 2)]:
+        image = np.full((240,320,3), 250, np.uint8)
+        image[60:160,80:240] = (17,94,163)
+        host = NativeShapeSpec(id='host', role=role, bbox=[80,60,160,100], geometry='rect')
+        label = TextBlockSpec(id='label', role='body', parent_id='host', align=align,
+                              explicit_text='Main\nOffice', bbox=[127,72,66,34])
+        measured = solve_style_and_layout(image, CVAnchorPack(image_size=(320,240)),
+                                          NativeSlideBlueprint(shapes=[host], text_blocks=[label]), [], {})
+        node = measured['text_nodes'][0]
+        x,y,w,h = measured['blueprint'].shapes[0].bbox
+        assert node['vertical_anchor'] == 'middle' and node['wrap']
+        assert node['bbox'][1::2] == [y+pad, h-2*pad]
+        if align == 'center':
+            assert abs(node['bbox'][0]+node['bbox'][2]/2-(x+w/2)) < .01
+        assert ('label' in center_locked_text_ids(measured)) == (role in ('section_tag', 'circle_badge'))
+
+
+def test_unparented_single_title_snaps_to_page_axis():
+    image = np.full((150, 400, 3), 240, np.uint8)
+    label = TextBlockSpec(id='title', role='main_title', align='center',
+                          explicit_text='Title', bbox=[157,42,110,32])
+    measured = solve_style_and_layout(image, CVAnchorPack(image_size=(400,150)),
+                                      NativeSlideBlueprint(text_blocks=[label]), [], {})
+    x, _, width, _ = measured['text_nodes'][0]['bbox']
+    assert abs(x + width/2 - 200) < .01
+
+
+def test_office_crop_ink_alignment_respects_sole_label_host(monkeypatch):
+    from product.native_synthesis import crop_review
+    from product.native_synthesis.contracts import FailingRegion
+
+    image = np.full((100,200,3), 232, np.uint8)
+    blueprint = NativeSlideBlueprint(shapes=[dict(id='tag', role='section_tag', bbox=[20,20,80,40])],
+                                     text_blocks=[dict(id='number', parent_id='tag', bbox=[48,30,24,20])])
+    node = dict(id='number', bbox=[22,22,76,36], source_text_bbox=[48,30,24,20],
+                text='02', align='center', vertical_anchor='middle', color='222222')
+    state = dict(measured=dict(blueprint=blueprint, text_nodes=[node]), office_text_lines={'number': [[48,30,24,20]]})
+    region = FailingRegion(region_id='inspect', bbox=node['bbox'], triggers=['regional_mae'])
+    monkeypatch.setattr(crop_review, '_text_ink_offset', lambda *args: (4,2))
+    def patches():
+        patch, _ = crop_review.run_deterministic_auto_repairs(image, state, [region], None, office_render=image)
+        return patch.text_patches
+    assert patches() == []
+    blueprint.visual_assets.append(VisualAssetSpec(id='icon', asset_kind='icon', parent_id='tag', bbox=[24,29,12,12]))
+    assert patches()[0].bbox == [26,24,76,36]

@@ -8,6 +8,24 @@ import cv2
 import numpy as np
 
 
+def center_locked_text_ids(measured):
+    """A lone centered label shares its native host's geometric alignment."""
+    blueprint = measured.get('blueprint')
+    if blueprint is None:
+        return set()
+    parents = {**measured.get('host_of', {}), **measured.get('parent_of', {})}
+    children = {}
+    for obj in [*blueprint.shapes, *blueprint.visual_assets, *blueprint.text_blocks]:
+        parent = parents.get(obj.id) or getattr(obj, 'parent_id', None)
+        children.setdefault(parent, []).append(obj.id)
+    hosts = {children[s.id][0] for s in blueprint.shapes
+             if s.role in ('circle_badge', 'section_tag', 'header_pill', 'arrow_tag')
+             and len(children.get(s.id, [])) == 1}
+    return {node['id'] for node in measured.get('text_nodes', [])
+            if node['id'] in hosts and node.get('align') == 'center'
+            and node.get('vertical_anchor') == 'middle'}
+
+
 def _observed_rows(record):
     rows = record.get('lines', []) if isinstance(record, dict) else record or []
     boxes = []

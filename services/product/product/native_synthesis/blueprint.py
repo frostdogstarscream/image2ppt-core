@@ -346,7 +346,10 @@ def _is_valid_ocr_typo_fix(raw_text: str, new_text: str, *, score: float = 0.0) 
         return False
     # A language-model suggestion alone is weak evidence against clear OCR ink.
     if score >= 0.995:
-        return False
+        if len(r) != len(n) or len(r) < 4:
+            return False
+        changed = [(a, b) for a, b in zip(r, n) if a != b]
+        return len(changed) == 1 and all('\u4e00' <= char <= '\u9fff' for char in changed[0])
     changes = SequenceMatcher(None, r, n, autojunk=False).get_opcodes()
     return sum(max(j-i, v-u) for op, i, j, u, v in changes if op != 'equal') <= 2
 

@@ -129,7 +129,10 @@ def test_centered_caption_claims_only_gap_between_flanking_shapes():
         {},
     )
     x, _, w, _ = result['text_nodes'][0]['bbox']
-    assert w > 265 and abs(x + w / 2 - 320) < 0.1
+    left, right = (shape.bbox for shape in result['blueprint'].shapes)
+    center = (left[0] + left[2] + right[0]) / 2
+    assert w > 265 and abs(x + w / 2 - center) < 0.1
+    assert result['text_nodes'][0]['vertical_anchor'] == 'middle'
     assert x >= 163 and x + w <= 479
 
 

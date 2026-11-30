@@ -3906,12 +3906,14 @@ def _calibrate_text_block(
                 for pb in same_parent_peers
             )
             pure_center_roles = ('circle_badge', 'header_pill', 'section_tag')
-            is_small_label_subcard = (enclosing_shape.role == 'subcard' and sh <= 74.0 and not has_horz_peer)
+            compact_center = enclosing_shape.role in ('card', 'subcard') and sh <= 200 and t_align == 'center'
+            short_label = not has_bullets and len(raw_lines_txt) <= 3
             if (
                 text_count_in_parent == 1
-                and ((enclosing_shape.role in pure_center_roles and not has_horz_peer and is_single_line) or (is_small_label_subcard and is_single_line))
+                and not same_parent_peers and short_label
+                and (enclosing_shape.role in pure_center_roles or compact_center)
             ):
-                if not align_locked:
+                if not align_locked and not compact_center:
                     t_align = _header_label_alignment(tb, enclosing_shape)
                 v_anchor = 'middle'
                 cx_in0, cx_in1 = _container_usable_chord_x(enclosing_shape, sy + 1.0, sy + sh - 1.0, pad_x=2.0)
@@ -3949,7 +3951,11 @@ def _calibrate_text_block(
                     new_x = max(chord_x0, min_x0)
                 avail_w = max(16.0, max_x1 - new_x)
                 new_w = min(avail_w, max(min(bw, avail_w), min(want_w, avail_w)))
-                if text_count_in_parent == 1 and is_single_line and enclosing_shape.role in ('banner', 'header_pill', 'dropdown_box', 'subcard', 'section_tag'):
+                if (t_align == 'left' and enclosing_shape.role in ('card', 'subcard')
+                        and 56 <= sh <= 165 and text_count_in_parent == 1 and not same_parent_peers
+                        and not has_bullets and len(raw_lines_txt) <= 4):
+                    new_y, new_h, v_anchor = sy + 6.0, sh - 12.0, 'middle'
+                elif text_count_in_parent == 1 and is_single_line and enclosing_shape.role in ('banner', 'header_pill', 'dropdown_box', 'subcard', 'section_tag'):
                     new_y = sy + 1.0
                     new_h = max(14.0, sh - 2.0)
                     v_anchor = 'middle'
@@ -4008,22 +4014,26 @@ def _calibrate_text_block(
                 if min_x0 <= 0.0:
                     new_x = max(0.0, bx - pad_w * 0.5)
                     new_w = min(float(w_img) - new_x, bw + pad_w)
-                    if is_single_line and tb.role == 'subtitle':
-                        # Centered captions flanked by ornaments own the free
-                        # slot between them. Keep its optical center fixed.
-                        boundary_boxes = [s.bbox for s in shape_by_id.values()
-                                          if s.role in ('accent_bar', 'divider_line') and s.parent_id is None]
-                        band = [p for p in [*boundary_boxes, *same_parent_peers]
-                                if p[1] < by + bh and p[1] + p[3] > by]
-                        left = max((p[0] + p[2] for p in band if p[0] + p[2] <= bx), default=None)
-                        right = min((p[0] for p in band if p[0] >= bx + bw), default=None)
-                        if left is not None and right is not None:
-                            half_slot = min(tb_cx - left, right - tb_cx) - 8.0
-                            if new_w < 2 * half_slot <= 1.6 * bw:
-                                new_x, new_w = tb_cx - half_slot, 2 * half_slot
                 else:
                     new_x = max(bx, min_x0)
                     new_w = min(float(w_img) - new_x - 8.0, want_w)
+                if is_single_line and tb.role in ('main_title', 'subtitle', 'footer'):
+                    ornaments = [s.bbox for s in shape_by_id.values()
+                                 if s.role in ('accent_bar', 'divider_line') and s.parent_id is None
+                                 and s.bbox[1] < by + bh and s.bbox[1] + s.bbox[3] > by]
+                    left = max((p[0] + p[2] for p in ornaments if p[0] + p[2] <= bx), default=None)
+                    right = min((p[0] for p in ornaments if p[0] >= bx + bw), default=None)
+                    peers = [p for p in same_parent_peers if p[1] < by + bh and p[1] + p[3] > by]
+                    if left is not None and right is not None:
+                        slot_center = (left + right) / 2
+                        available = right - left - 16
+                        occupied = any(p[0] < right and p[0] + p[2] > left for p in peers)
+                        if not occupied and abs(slot_center - tb_cx) <= 20 and available > 0:
+                            new_w = available if available <= 1.6 * bw else min(new_w, available)
+                            new_x = slot_center - new_w / 2
+                            v_anchor = 'middle'
+                    elif not ornaments and not peers and min_x0 <= 0 and abs(tb_cx - w_img / 2) <= 22:
+                        new_x = (w_img - new_w) / 2
             else:
                 max_x1 = float(w_img - 8)
                 for pb in same_parent_peers:
@@ -4817,39 +4827,48 @@ def _align_text_grid(
             tn['vertical_anchor'] = 'middle'
             tn['wrap'] = False
 
-    # 4. Pure-text circle_badges & header_pills center lock
-    for s in bp.shapes:
-        if s.role not in ('circle_badge', 'header_pill', 'section_tag'):
+    # Lone short labels share the container's vertical axis and usable chord.
+    for shape in bp.shapes:
+        compact_card = shape.role in ('card', 'subcard') and shape.bbox[3] <= 200
+        if not compact_card and shape.role not in ('circle_badge', 'header_pill', 'section_tag'):
             continue
-        kids = [tn for tn in text_nodes if parent_of.get(tn['id']) == s.id]
-        has_nontext = any(parent_of.get(a.id) == s.id for a in bp.visual_assets) or any(
-            parent_of.get(o.id) == s.id and o.id != s.id for o in bp.shapes
-        )
-        if len(kids) == 1 and not has_nontext and '\n' not in kids[0]['text'] and not _is_locked(locked_fields, kids[0]['id'], 'bbox'):
-            scx = s.bbox[0] + s.bbox[2] * 0.5
-            sb0 = kids[0].get('source_text_bbox') or kids[0]['bbox']
-            kcx = sb0[0] + sb0[2] * 0.5
-            is_fade = _is_horz_alpha_fade((shape_styles or {}).get(s.id) or {})
-            label = tb_map[kids[0]['id']]
-            align = kids[0]['align'] if _is_locked(locked_fields, label.id, 'align') else _header_label_alignment(label, s)
-            if align in ('left', 'right'):
-                x0, x1 = _container_usable_chord_x(s, s.bbox[1] + 1.0, s.bbox[1] + s.bbox[3] - 1.0, pad_x=2.0)
-                if align == 'left':
-                    x0 = max(x0, sb0[0])
-                else:
-                    x1 = min(x1, sb0[0] + sb0[2])
-                kids[0]['bbox'] = _clip_box([x0, s.bbox[1] + 1.0, max(12.0, x1 - x0), max(12.0, s.bbox[3] - 2.0)], w_img, h_img)
-            elif s.role == 'header_pill' and is_fade and abs(scx - kcx) >= 40.0:
-                kw = min(max(sb0[2] + 32.0, 120.0), max(80.0, s.bbox[0] + s.bbox[2] - kcx) * 2.0)
-                kx = max(s.bbox[0] + 4.0, min(s.bbox[0] + s.bbox[2] - kw - 4.0, kcx - kw * 0.5))
-                kids[0]['bbox'] = _clip_box([kx, s.bbox[1] + 1.0, kw, max(12.0, s.bbox[3] - 2.0)], w_img, h_img)
-            else:
-                cx_in0, cx_in1 = _container_usable_chord_x(s, s.bbox[1] + 1.0, s.bbox[1] + s.bbox[3] - 1.0, pad_x=2.0)
-                kids[0]['bbox'] = _clip_box([cx_in0, s.bbox[1] + 1.0, max(12.0, cx_in1 - cx_in0), max(12.0, s.bbox[3] - 2.0)], w_img, h_img)
-            if not _is_locked(locked_fields, kids[0]['id'], 'align'):
-                kids[0]['align'] = align
-            kids[0]['vertical_anchor'] = 'middle'
-            kids[0]['wrap'] = False
+        kids = [node for node in text_nodes if parent_of.get(node['id']) == shape.id]
+        if len(kids) != 1:
+            continue
+        node = kids[0]
+        label = tb_map[node['id']]
+        lines = node['text'].splitlines()
+        if (not 1 <= len(lines) <= 3 or label.is_bullet_list or label.role == 'bullet_list'
+                or any(p.get('bullet') for p in node.get('paragraphs', []))
+                or _is_locked(locked_fields, label.id, 'bbox')):
+            continue
+        if compact_card and node['align'] != 'center':
+            continue
+        peers, _ = _collect_sibling_obstacles_for_text(label, shape.id, shape, host_of or {}, parent_of, bp)
+        if peers:
+            continue
+        sx, sy, sw, sh = shape.bbox
+        pad_y = 4.0 if compact_card else 2.0
+        y0, y1 = sy + pad_y, sy + sh - pad_y
+        x0, x1 = _container_usable_chord_x(shape, y0, y1, pad_x=2.0)
+        source = node.get('source_text_bbox') or node['bbox']
+        ink_center = source[0] + source[2] / 2
+        align = node['align']
+        if not compact_card and not _is_locked(locked_fields, label.id, 'align'):
+            align = _header_label_alignment(label, shape)
+        if align == 'left':
+            x0 = max(x0, source[0])
+        elif align == 'right':
+            x1 = min(x1, source[0] + source[2])
+        elif (shape.role == 'header_pill' and abs(sx + sw / 2 - ink_center) >= 40
+              and _is_horz_alpha_fade((shape_styles or {}).get(shape.id) or {})):
+            label_width = min(max(source[2] + 32, 120), max(80, sx + sw - ink_center) * 2)
+            x0 = max(sx + 4, min(sx + sw - label_width - 4, ink_center - label_width / 2))
+            x1 = x0 + label_width
+        node['bbox'] = _clip_box([x0, y0, max(12, x1-x0), max(12, y1-y0)], w_img, h_img)
+        node['align'] = align
+        node['vertical_anchor'] = 'middle'
+        node['wrap'] = len(lines) > 1
 
     # 5. Cross-card Column X and Row Y grid snapping
     children_tns: dict[str, list[dict]] = {}

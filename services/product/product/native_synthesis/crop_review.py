@@ -670,7 +670,11 @@ def run_deterministic_auto_repairs(
 
     if office_render is not None and office_render.shape == src_rgb.shape:
         office_lines = pass1_state.get('office_text_lines') or {}
+        from .text_calibration import center_locked_text_ids
+        locked_centers = center_locked_text_ids(measured)
         for tid, text_node in tn_by_id.items():
+            if tid in locked_centers:
+                continue
             ink_box = text_node.get('source_text_bbox')
             color = str(text_node.get('color') or '').lstrip('#')
             if (tid in text_patches or not office_lines.get(tid) or not ink_box

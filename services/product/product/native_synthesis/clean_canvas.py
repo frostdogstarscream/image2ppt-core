@@ -373,11 +373,13 @@ def _compute_scenic_text_halo_mask(
     tbox: Sequence[float],
     h_line: float,
     existing_stroke_mask: np.ndarray | None = None,
+    blocked: np.ndarray | None = None,
 ) -> np.ndarray:
     """Erase exact glyph stroke CCs dilated by `max(6, round(0.18 * h_line))` px instead of rectangular slabs."""
     h, w = src_rgb.shape[:2]
     r_halo = max(6, min(28, int(round(0.18 * max(8.0, float(h_line))))))
-    pad_s = max(8, r_halo)
+    reach = max(10, min(24, round(0.28 * max(8, h_line))))
+    pad_s = reach + r_halo + 8
     wx0 = max(0, int(math.floor(float(tbox[0]))) - pad_s)
     wy0 = max(0, int(math.floor(float(tbox[1]))) - pad_s)
     wx1 = min(w, int(math.ceil(float(tbox[0]) + float(tbox[2]))) + pad_s)
@@ -386,45 +388,53 @@ def _compute_scenic_text_halo_mask(
     if wx1 <= wx0 + 2 or wy1 <= wy0 + 2:
         return out
 
-    tx0 = max(wx0, int(math.floor(float(tbox[0]))) - 4)
-    ty0 = max(wy0, int(math.floor(float(tbox[1]))) - 4)
-    tx1 = min(wx1, int(math.ceil(float(tbox[0]) + float(tbox[2]))) + 4)
-    ty1 = min(wy1, int(math.ceil(float(tbox[1]) + float(tbox[3]))) + 4)
+    local = np.s_[wy0:wy1, wx0:wx1]
+    box_x, box_y, box_w, box_h = tbox
 
-    stroke_local = np.zeros((wy1 - wy0, wx1 - wx0), dtype=bool)
-    if existing_stroke_mask is not None and existing_stroke_mask[ty0:ty1, tx0:tx1].any():
-        stroke_local[ty0 - wy0:ty1 - wy0, tx0 - wx0:tx1 - wx0] = existing_stroke_mask[ty0:ty1, tx0:tx1]
+    def bounds(pad):
+        return np.s_[
+            max(0, math.floor(box_y) - pad - wy0) : min(wy1, math.ceil(box_y + box_h) + pad) - wy0,
+            max(0, math.floor(box_x) - pad - wx0) : min(wx1, math.ceil(box_x + box_w) + pad) - wx0,
+        ]
 
-    # Supplement with local Lab/Otsu stroke detection against surrounding background field so faint
-    # calligraphy tips or explicit_text-only blocks are 100% captured without slabbing clean sky
-    excl_t = np.zeros((h, w), dtype=bool)
-    excl_t[ty0:ty1, tx0:tx1] = True
-    _, bg_lab = _fit_local_exterior_plane(src_rgb, src_lab, tbox, (wx0, wy0, wx1, wy1), excl_t)
-    sub_lab = src_lab[ty0:ty1, tx0:tx1]
-    sub_bg = bg_lab[ty0 - wy0:ty1 - wy0, tx0 - wx0:tx1 - wx0]
-    de_t = delta_e_cie2000(sub_lab, sub_bg)
-    if de_t.size > 0:
-        max_de = float(de_t.max())
-        if max_de >= 6.5:
-            scaled = np.clip(np.rint(de_t * (255.0 / max(1.0, max_de))), 0, 255).astype(np.uint8)
-            otsu_v, _ = cv2.threshold(scaled, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            thr_de = max(6.0, min(14.0, float(otsu_v) * max_de / 255.0 * 0.65))
-            stroke_local[ty0 - wy0:ty1 - wy0, tx0 - wx0:tx1 - wx0] |= (de_t >= thr_de)
-
-    if not stroke_local.any():
-        # Blank synthetic canvas fallback: nothing contrasts with background
+    allowed = np.zeros_like(out[local])
+    allowed[bounds(reach)] = True
+    exclude = blocked.copy() if blocked is not None else np.zeros_like(out)
+    exclude[local] |= allowed
+    if blocked is not None:
+        allowed &= ~blocked[local]
+    _, background = _fit_local_exterior_plane(src_rgb, src_lab, tbox, (wx0, wy0, wx1, wy1), exclude)
+    lab = src_lab[local]
+    contrast = delta_e_cie2000(lab, background)
+    seed = np.zeros_like(allowed)
+    inner = bounds(5)
+    if existing_stroke_mask is not None:
+        seed[inner] = existing_stroke_mask[local][inner]
+    samples = contrast[inner][allowed[inner]]
+    threshold = 6.0
+    if samples.size and samples.max() >= 6.5:
+        scale = 255 / samples.max()
+        otsu, _ = cv2.threshold(
+            np.rint(samples * scale).astype('uint8'), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+        threshold = max(6, min(14, 0.65 * otsu / scale))
+        seed[inner] |= contrast[inner] >= threshold
+    seed &= allowed
+    if not seed.any():
         return out
-
-    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_halo + 1, 2 * r_halo + 1))
-    dilated = cv2.dilate(stroke_local.astype(np.uint8), kern) > 0
-    # Anti-aliased fringes need a short unconditional halo. Beyond it erase
-    # only pixels carrying visible foreground, within the actual text box.
-    # A large title otherwise erases clean sky a full stroke height away.
-    fringe = cv2.dilate(stroke_local.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-    visible = np.zeros_like(stroke_local)
-    visible[ty0-wy0:ty1-wy0, tx0-wx0:tx1-wx0] = de_t >= 3.0
-    dilated &= fringe | visible
-    out[wy0:wy1, wx0:wx1] = dilated
+    stroke_lab = np.median(lab[seed], axis=0)
+    grow = allowed & (contrast >= max(4.5, 0.55 * threshold)) & (delta_e_cie2000(lab, stroke_lab) <= 26)
+    near_seed = cv2.dilate(seed.astype('uint8'), np.ones((5, 5), np.uint8)).astype(bool)
+    _, labels = cv2.connectedComponents((grow | seed).astype('uint8'), connectivity=8)
+    selected = np.unique(labels[near_seed & (grow | seed)])
+    strokes = np.isin(labels, selected) & allowed
+    fringe = cv2.dilate(strokes.astype('uint8'), np.ones((5, 5), np.uint8)).astype(bool)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_halo + 1, 2 * r_halo + 1))
+    halo = cv2.dilate(strokes.astype('uint8'), kernel).astype(bool)
+    # A nearby horizon can differ from the fitted plane without joining the glyph.
+    halo &= allowed & (contrast >= 2.5)
+    _, fringes = cv2.connectedComponents((halo | (fringe & allowed)).astype('uint8'), connectivity=8)
+    out[local] = (fringe | halo) & allowed & np.isin(fringes, np.unique(fringes[strokes]))
     return out
 
 
@@ -527,9 +537,10 @@ def _try_donor_fill(
     *,
     master_plate: np.ndarray | None = None,
     master_valid_mask: np.ndarray | None = None,
+    scenic_text_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Transfer clean master-plate or sibling donor patches where boundary rings match (`L1 <= 6.0`)
-    WITHOUT rejecting textured/dark-grid/scenic master templates on Laplacian or std."""
+    For glyph-shaped holes, require interior texture to agree with the observed backdrop."""
     if (master_plate is None and not donor_images) or not mask.any():
         return work, mask
     h, w = work.shape[:2]
@@ -552,7 +563,20 @@ def _try_donor_fill(
             continue
         ring_src = out[ry, rx].astype(np.float32)
 
-        # 1. Cross-slide temporal median MasterCleanPlate (already foreground-free; zero texture cap)
+        text_component = scenic_text_mask is not None and scenic_text_mask[comp].mean() >= 0.35
+
+        def suitable_texture(donor, ring_mae):
+            if not text_component:
+                return True
+            area_roi = np.s_[max(0, y0 - 1) : y0 + bh + 1, max(0, x0 - 1) : x0 + bw + 1]
+            inner = donor[comp].std(axis=0)
+            gray = cv2.cvtColor(donor[area_roi], cv2.COLOR_RGB2GRAY)
+            grad = np.hypot(cv2.Sobel(gray, cv2.CV_32F, 1, 0) / 8, cv2.Sobel(gray, cv2.CV_32F, 0, 1) / 8)
+            if inner.max() <= 6 and np.percentile(grad[comp[area_roi]], 95) <= 4.5:
+                return True
+            return ring_mae <= 3 and np.max(np.abs(inner-ring_src.std(axis=0))) <= 2
+
+        # 1. Cross-slide temporal median master plate.
         if master_plate is not None and master_plate.shape == (h, w, 3):
             mp_cov_ok = True
             if master_valid_mask is not None and master_valid_mask.shape == (h, w):
@@ -561,7 +585,7 @@ def _try_donor_fill(
                 mp_ring = master_plate[ry, rx].astype(np.float32)
                 off = np.clip(np.median(ring_src - mp_ring, axis=0), -16.0, 16.0)
                 mp_mae = float(np.abs((mp_ring + off[None, :]) - ring_src).mean())
-                if mp_mae <= 7.5:
+                if mp_mae <= 7.5 and suitable_texture(master_plate, mp_mae):
                     out[comp] = np.clip(master_plate[comp].astype(float)+off,0,255).round().astype(np.uint8)
                     rem[comp] = False
                     continue
@@ -572,7 +596,7 @@ def _try_donor_fill(
             d_ring = donor[ry, rx].astype(np.float32)
             off = np.clip(np.median(ring_src - d_ring, axis=0), -10.0, 10.0)
             mae = float(np.abs((d_ring + off[None, :]) - ring_src).mean())
-            if mae <= 6.0:
+            if mae <= 6.0 and suitable_texture(donor, mae):
                 matching.append((mae, donor))
         if not matching:
             continue
@@ -860,7 +884,7 @@ def _guard_lama_bright_band_smudge(
     dil_mask: np.ndarray,
     erase_mask: np.ndarray,
 ) -> np.ndarray:
-    """Reject Big-LaMa dark-grey smudge hallucinations on uniformly bright clean backdrop bands."""
+    """Correct bright or dark model artifacts on locally smooth, bright backdrops."""
     if not dil_mask.any():
         return inpainted
     h, w = inpainted.shape[:2]
@@ -888,27 +912,111 @@ def _guard_lama_bright_band_smudge(
             continue
         ry += y0
         rx += x0
-        clean_L = in_lab[ry, rx, 0]
-        # A dark panel next to the hole is evidence against extrapolating a
-        # bright page background across it, even on a predominantly white page.
-        if clean_L.min() < 80.0:
-            continue
-        if float(np.percentile(clean_L, 90) - np.percentile(clean_L, 10)) > 12.0:
-            continue
-        if float(np.percentile(grad_full[ry, rx], 95)) > 4.5:
-            continue
-        clean_rgb = out[ry, rx]
-        p10_rgb = np.percentile(clean_rgb, 10, axis=0)
-        hole_rgb = out[area][hole]
-        darkened = np.any(hole_rgb < (p10_rgb[None, :] - 12.0), axis=1)
-        if float(darkened.mean()) < 0.05:
+        if np.percentile(in_lab[ry, rx, 0], 5) < 72 or np.percentile(grad_full[ry, rx], 85) > 5.5:
             continue
         pred = _fit_band_plane_rgb(out, ry, rx, y0, y1, x0, x1)
-        if pred is not None:
-            repair = hole & np.any(out[area] < (p10_rgb - 12.0), axis=2)
+        if pred is None:
+            continue
+        residual = np.abs(out[ry, rx] - pred[ry - y0, rx - x0]).max(axis=1)
+        if np.percentile(residual, 85) <= 5.5:
+            repair = hole & (np.abs(out[area] - pred).max(axis=2) > 9)
             out[area][repair] = pred[repair]
 
     return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def _repair_under_text_residuals(work, source_lab, records, erased, blocked, seeds, lama_client):
+    """Validate the recovered surface locally; keep independently owned pixels untouched."""
+    height, width = erased.shape
+    for (x, y, w, h), glyph_lab, glyph_mask in records:
+        left, top = max(0, math.floor(x) - 4), max(0, math.floor(y) - 4)
+        right, bottom = min(width, math.ceil(x + w) + 4), min(height, math.ceil(y + h) + 4)
+        if left >= right or top >= bottom:
+            continue
+        x0, y0 = max(0, left - 20), max(0, top - 20)
+        x1, y1 = min(width, right + 20), min(height, bottom + 20)
+        roi = np.s_[y0:y1, x0:x1]
+        zone = np.zeros((y1 - y0, x1 - x0), bool)
+        zone[top - y0 : bottom - y0, left - x0 : right - x0] = True
+        ring = ~cv2.dilate(zone.astype('uint8'), np.ones((13, 13), np.uint8)).astype(bool)
+        ring &= ~(blocked[roi] | seeds[roi] | erased[roi])
+        zone &= ~blocked[roi]
+        ry, rx = np.where(ring)
+        if len(rx) < 48 or not zone.any():
+            continue
+        patch = work[roi]
+        plane = _fit_band_plane_rgb(patch, ry, rx, 0, y1 - y0, 0, x1 - x0)
+        if plane is None:
+            continue
+        errors = np.abs(patch[ry, rx] - plane[ry, rx]).max(axis=1)
+        keep = errors <= np.percentile(errors, 90)
+        fitted = _fit_band_plane_rgb(patch, ry[keep], rx[keep], 0, y1 - y0, 0, x1 - x0)
+        if fitted is not None:
+            plane = fitted
+        # A horizontal band continuing on both sides belongs to the backdrop.
+        # Interpolate its departure from the plane, retaining the underlying gradient.
+        columns = np.arange(x1 - x0)
+        for row in range(top - y0, bottom - y0):
+            lhs = np.flatnonzero(ring[row] & (columns < left - x0))
+            rhs = np.flatnonzero(ring[row] & (columns >= right - x0))
+            if min(len(lhs), len(rhs)) < 3:
+                continue
+            offsets = patch[row] - plane[row]
+            a, b = np.median(offsets[lhs], axis=0), np.median(offsets[rhs], axis=0)
+            same_band = np.abs(np.median(patch[row, lhs], axis=0) - np.median(patch[row, rhs], axis=0)).max() <= 10
+            if same_band or np.abs(a - b).max() <= 10:
+                t = np.clip((columns - np.median(lhs)) / (np.median(rhs) - np.median(lhs)), 0, 1)[:, None]
+                plane[row] = np.clip(plane[row] + a * (1 - t) + b * t, 0, 255)
+        residual = np.abs(patch - plane).max(axis=2)
+        gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY)
+        grad = np.hypot(cv2.Sobel(gray, cv2.CV_32F, 1, 0) / 8, cv2.Sobel(gray, cv2.CV_32F, 0, 1) / 8)
+        noise = np.percentile(residual[ring], 85)
+        edge = np.percentile(grad[ring], 85)
+        lab = rgb_to_lab(patch)
+        if max(noise, edge) <= 5.5:
+            # A real band edge has high gradient in both the observations and the prediction.
+            dirty = zone & (
+                (residual > max(8, 2 * noise))
+                | (delta_e_cie2000(lab, rgb_to_lab(plane)) > 4.2)
+                | ((grad > max(5, 2 * edge)) & (residual > 3))
+            )
+            replacement = plane
+        else:
+            if glyph_lab is None:
+                continue
+            dirty = (
+                zone
+                & (delta_e_cie2000(lab, glyph_lab) <= 20)
+                & (delta_e_cie2000(lab, source_lab[roi]) <= 8)
+                & (delta_e_cie2000(lab, np.median(lab[ring], axis=0)) >= 15)
+            )
+            replacement = None
+        # Outside the erase support, require evidence of the original ink.
+        owned = np.zeros_like(zone)
+        # The compact mask begins at the text record's clipped source bounds.
+        gy, gx = max(0, math.floor(y)) - y0, max(0, math.floor(x)) - x0
+        gh, gw = glyph_mask.shape
+        owned[gy : gy + gh, gx : gx + gw] = glyph_mask
+        if glyph_lab is not None:
+            near_ink = cv2.dilate(owned.astype('uint8'), np.ones((11, 11), np.uint8)).astype(bool)
+            owned |= near_ink & (delta_e_cie2000(source_lab[roi], glyph_lab) <= 20)
+        dirty &= owned
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(dirty.astype('uint8'), 8)
+        if replacement is None or dirty.sum() < 6:
+            dirty = np.isin(labels, 1 + np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= 4))
+        if not dirty.any():
+            continue
+        support = zone & owned & cv2.dilate(dirty.astype('uint8'), np.ones((5, 5), np.uint8)).astype(bool)
+        if replacement is None:
+            replacement = (
+                lama_client(patch.copy(), support)
+                if lama_client
+                else cv2.inpaint(patch, support.astype('uint8') * 255, 3, cv2.INPAINT_TELEA)
+            )
+        alpha = cv2.GaussianBlur(support.astype(np.float32), (5, 5), 0)
+        alpha[dirty] = 1.0
+        weight = alpha[support, None]
+        patch[support] = np.rint(weight * replacement[support] + (1 - weight) * patch[support]).astype('uint8')
 
 
 def _fill_highlight_text_bands(work, remaining, forbidden, boxes):
@@ -1112,12 +1220,10 @@ def build_clean_background(
             )
 
     # 2. Erase emitted native/suppressed shapes (including semi_transparent cards/pills at y >= 0.84*h) with CC + 28px shadow sweep
-    erased_shape_boxes: list[list[float]] = []
     sup_shapes = suppressed_shape_ids or set()
     for s in blueprint.shapes:
         # Note: suppressed childless badges (`solid_badge_fallback`) had their owning PNG in `confirmed_asset_ids` -> safe to erase!
         ub = shape_u_boxes[s.id]
-        erased_shape_boxes.append(ub)
         is_pill_or_badge = s.role in ('header_pill', 'banner', 'section_tag', 'circle_badge', 'arrow_tag', 'connector_arrow', 'subcard', 'dropdown_box')
         gx = 76 if is_pill_or_badge else 30
         if s.geometry == 'ellipse' and s.bbox[2] >= 400:
@@ -1150,16 +1256,36 @@ def build_clean_background(
                 _mask_bbox(erase_mask, sb_b, pad=6)
 
     scenic_text_boxes = []
-    shape_ids_set = {s.id for s in blueprint.shapes}
+    scenic_records = []
+    scenic_mask = np.zeros_like(erase_mask)
+    blocked_text = global_protect_mask | untouched_scenery
+    opaque_boxes = []
+    for s in blueprint.shapes:
+        style = shape_styles.get(s.id) or {}
+        opaque = (
+            s.id not in sup_shapes
+            and s.fill_mode != 'none'
+            and style.get('fill', s.fill_color) != 'none'
+            and style.get('fill_opacity', s.fill_opacity) >= 0.98
+            and all(stop.get('opacity', 1.0) >= 0.98 for stop in (style.get('fill_gradient') or {}).get('stops', []))
+            and s.geometry != 'line'
+        )
+        if opaque:
+            opaque_boxes.append(s.bbox)
+            _mask_bbox(blocked_text, shape_u_boxes[s.id], pad=0)
+        elif s.geometry == 'line':
+            _mask_bbox(blocked_text, shape_u_boxes[s.id], pad=1)
+    for box in asset_u_boxes.values():
+        _mask_bbox(blocked_text, box, pad=0)
+    for intrinsic in blueprint.text_blocks:
+        if intrinsic.intrinsic:
+            _mask_bbox(blocked_text, intrinsic.bbox, pad=2)
     for tb in blueprint.text_blocks:
         if getattr(tb, 'intrinsic', False):
             continue
         t_ub = _get_source_union_box(tb.id, tb.bbox)
         t_area = max(1.0, t_ub[2] * t_ub[3])
-        is_inside_erased_shape = (
-            (tb.parent_id is not None and tb.parent_id in shape_ids_set)
-            or any(_inter_area(t_ub, sb) >= 0.80 * t_area for sb in erased_shape_boxes)
-        )
+        is_inside_erased_shape = any(_inter_area(t_ub, box) >= 0.85 * t_area for box in opaque_boxes)
         if is_inside_erased_shape:
             # Parent container's full interior is already erased; add tight margin for any overhanging stroke
             _mask_bbox(erase_mask, t_ub, pad=6)
@@ -1167,6 +1293,7 @@ def build_clean_background(
 
         # Unparented scenic/background text: erase exact glyph stroke CCs + max(6, round(0.18 * h_line)) halo
         scenic_text_boxes.append(t_ub)
+        text_mask = np.zeros_like(erase_mask)
         handled_by_ocr = False
         for oid in (tb.ocr_ids or []):
             s_oid = str(oid)
@@ -1183,13 +1310,32 @@ def build_clean_background(
             else:
                 scan_box = t_ub
                 ln_box = t_ub
-            erase_mask |= _compute_scenic_text_halo_mask(src_rgb, src_lab, scan_box, float(ln_box[3]), m_ink)
+            text_mask |= _compute_scenic_text_halo_mask(src_rgb, src_lab, scan_box, float(ln_box[3]), m_ink, blocked_text)
             handled_by_ocr = True
 
         if not handled_by_ocr:
             n_lines = max(1, str(tb.explicit_text or '').count('\n') + 1)
             est_h_line = float(t_ub[3]) / float(n_lines)
-            erase_mask |= _compute_scenic_text_halo_mask(src_rgb, src_lab, t_ub, est_h_line, None)
+            text_mask |= _compute_scenic_text_halo_mask(src_rgb, src_lab, t_ub, est_h_line, None, blocked_text)
+        ys, xs = np.where(text_mask)
+        glyph_lab = None
+        if xs.size:
+            t_ub = _union_box(t_ub, [xs.min(), ys.min(), np.ptp(xs) + 1, np.ptp(ys) + 1])
+            colors = src_lab[ys, xs]
+            # Halos include clean background: take the most contrasting stroke samples.
+            surrounding = cv2.dilate(text_mask.astype('uint8'), np.ones((5, 5), np.uint8)).astype(bool)
+            surrounding &= ~(text_mask | blocked_text)
+            if surrounding.any():
+                distances = delta_e_cie2000(colors, np.median(src_lab[surrounding], axis=0))
+                glyph_lab = np.median(colors[distances >= np.percentile(distances, 75)], axis=0)
+            tx, ty, tw, th = t_ub
+            glyph_mask = text_mask[
+                max(0, math.floor(ty)) : min(h, math.ceil(ty + th)),
+                max(0, math.floor(tx)) : min(w, math.ceil(tx + tw)),
+            ].copy()
+            scenic_records.append((t_ub, glyph_lab, glyph_mask))
+        scenic_mask |= text_mask
+        erase_mask |= text_mask
 
     if has_extra_erase:
         untouched_scenery &= ~extra_erase_mask.astype(bool)
@@ -1215,12 +1361,13 @@ def build_clean_background(
         donors,
         master_plate=resolved_master,
         master_valid_mask=master_valid,
+        scenic_text_mask=scenic_mask,
     )
 
     if layer_dir is not None:
         work, rem_mask = _try_layerd_base_fill(work, rem_mask, Path(layer_dir))
 
-    if lama_client is None and bg.mode == 'scenery_cleanplate':
+    if bg.mode == 'scenery_cleanplate':
         _fill_highlight_text_bands(work, rem_mask, erase_mask | global_protect_mask, scenic_text_boxes)
     work, rem_mask = _smooth_fill_components(work, rem_mask, erase_mask)
     work, rem_mask = _band_smooth_fill_large_holes(work, rem_mask, erase_mask)
@@ -1240,6 +1387,7 @@ def build_clean_background(
     # Donor feathering and model dilation can also reach beyond erase_mask.
     preserve = ~erase_mask | untouched_scenery | global_protect_mask
     work[preserve] = src_rgb[preserve]
+    _repair_under_text_residuals(work, src_lab, scenic_records, erase_mask, blocked_text, all_seed_union, lama_client)
     rel_out = Path(out_filename)
     bg_file = out_root / rel_out
     bg_file.parent.mkdir(parents=True, exist_ok=True)

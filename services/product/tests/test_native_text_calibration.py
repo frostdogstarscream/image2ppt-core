@@ -159,6 +159,14 @@ def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path,
         for i, key in enumerate(('A', 'B', 'C')):
             write_ir(i, dict(id=key, type='text', text=key, bbox=[0, 0, 15, 10], version='base'))
 
+        if case == 'center':
+            from product.native_synthesis.contracts import NativeSlideBlueprint
+            node = pages[0]['ir']['nodes'][0]
+            pages[0]['measured'] = dict(
+                blueprint=NativeSlideBlueprint(shapes=[dict(id='host', role='circle_badge', bbox=[0,0,15,10])],
+                    text_blocks=[dict(id='A', parent_id='host', bbox=node['bbox'])]),
+                text_nodes=[{**node, 'align':'center', 'vertical_anchor':'middle'}], font_peer_groups=[])
+
         def compile_(paths, directory):
             directory.mkdir()
             package = directory / 'result.pptx'
@@ -252,9 +260,12 @@ def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path,
                 return ((directory / 'page-02-before.png').read_bytes(),
                         json.loads((directory / 'page-02-text.json').read_text())['objects'])
             assert receipt(1) == receipt(2)
+        if case == 'center':
+            assert pages[0]['ir']['nodes'][0]['bbox'] == [0, 0, 15, 10]
         versions = [p['ir']['nodes'][0]['version'] for p in pages]
         return ledger['candidate_renders'], ledger['final_verify_renders'], versions
 
+    assert run('center') == (2, 0, ['font', 'font', 'font'])
     assert run('zero') == (0, 0, ['base'] * 3)
     assert run('one') == (1, 0, ['font'] * 3)
     assert run('aa') == (1, 0, ['font'] * 3)
