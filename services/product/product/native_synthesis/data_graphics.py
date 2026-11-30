@@ -1,5 +1,6 @@
 """Promote data-bearing shapes and labels to native Office objects when their ownership is unambiguous."""
 
+from pathlib import Path
 from collections import defaultdict
 from functools import lru_cache
 from statistics import median
@@ -54,6 +55,255 @@ def _number(text):
     return float(value.rstrip('%').replace(',', '')) / (100 if percent else 1), percent
 
 
+def format_chart_number(value, code):
+    """Supported Excel display formats for horizontal charts, shared with the delivery audit."""
+    if not math.isfinite(value):
+        return None
+    if code in ('General', '', None):
+        return format(value, '.15g')
+    match = re.fullmatch(r'(0|#,##0)(?:\.(0+))?(%)?', code)
+    if not match or (not match.group(3) and code not in ('0', '0.00', '#,##0', '#,##0.00')):
+        return None
+    grouped, decimals, percent = match.groups()
+    return format(
+        value, (',' if grouped.startswith('#') else '') + f'.{len(decimals or "")}' + ('%' if percent else 'f')
+    )
+
+
+def _common_format(matched):
+    texts = [unicodedata.normalize('NFKC', row[2]['text']).strip() for row in matched]
+    digits = max((len(t.rstrip('%').partition('.')[2]) for t in texts), default=0)
+    code = ('#,##0' if any(',' in t for t in texts) else '0') + ('.' + '0' * digits if digits else '')
+    for candidate in (code + ('%' if matched[0][4] else ''), 'General'):
+        if len(candidate) <= 64 and all(
+            format_chart_number(row[3], candidate) == text for row, text in zip(matched, texts)
+        ):
+            return candidate
+    return None
+
+
+@lru_cache(maxsize=256)
+def _office_label_extents(font, size, bold, values, code):
+    """Measure complete outEnd extents in Office points, independent of the page raster scale."""
+    # This 12-point Arial profile was measured directly on PowerPoint 16.0.
+    # Tabular digits have equal advances; keep the offline profile deliberately narrow.
+    texts = [format_chart_number(v, code) for v in values]
+    if font.casefold() == 'arial' and size == 12 and not bold and all(re.fullmatch(r'\d{1,2}%', t) for t in texts):
+        return tuple(22.34496 if len(t) == 2 else 29.02 for t in texts), 6.67504
+    import tempfile
+
+    try:
+        import pythoncom
+        import win32com.client
+        from pptx import Presentation
+        from pptx.chart.data import CategoryChartData
+        from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION
+        from pptx.util import Pt
+    except ImportError:
+        return None
+    pythoncom.CoInitialize()
+    try:
+        with tempfile.TemporaryDirectory(prefix='ppt-chart-') as tmp:
+            path = Path(tmp) / 'labels.pptx'
+            presentation = Presentation()
+            slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+            data = CategoryChartData()
+            data.categories = [str(i) for i in range(len(values) + 2)]
+            # Append two probes in the same series for a one-digit editing allowance.
+            probes = (0.01, 0.11) if code.endswith('%') else (1.0, 11.0)
+            data.add_series('Values', [*values, *probes])
+            width = max(700, size * max(map(len, texts)) * 4)
+            chart = slide.shapes.add_chart(
+                XL_CHART_TYPE.BAR_CLUSTERED,
+                Pt(0),
+                Pt(0),
+                Pt(width),
+                Pt(max(300, (len(values) + 2) * size * 3)),
+                data,
+            ).chart
+            chart.has_legend = False
+            chart.value_axis.maximum_scale = max(*values, *probes) * 2
+            plot = chart.plots[0]
+            plot.has_data_labels = True
+            labels = plot.data_labels
+            labels.position = XL_LABEL_POSITION.OUTSIDE_END
+            labels.number_format = code
+            labels.font.name, labels.font.size, labels.font.bold = font, Pt(size), bold
+            presentation.save(path)
+            app = win32com.client.Dispatch('PowerPoint.Application')
+            deck = app.Presentations.Open(str(path), True, False, False)
+            try:
+                slide = deck.Slides(1)
+                slide.Export(str(Path(tmp) / 'layout.png'), 'PNG', 960, 720)
+                series = slide.Shapes(1).Chart.SeriesCollection(1)
+                extents = []
+                for index, expected in enumerate(texts + [format_chart_number(n, code) for n in probes], 1):
+                    point = series.Points(index)
+                    label = point.DataLabel
+                    if label.Text != expected:
+                        return None
+                    extents.append(label.Left + label.Width - point.Left - point.Width)
+                return tuple(extents[:-2]), abs(extents[-1] - extents[-2])
+            finally:
+                deck.Close()
+    except (pythoncom.com_error, OSError, ValueError):
+        return None
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def normalized_label(text):
+    return ''.join(unicodedata.normalize('NFKC', str(text)).split()).replace('\u2212', '-')
+
+
+def text_ownership(measured, ir, compiled_objects=None):
+    """Resolve active text and consumed source IDs to a concrete, content-checked Office field."""
+    original = {n['id']: n for n in measured.get('text_nodes', ())}
+    if ir is None:
+        return original, {}, set()
+    nodes = ir.get('nodes', ())
+    active = {n['id']: n for n in nodes if n.get('type') == 'text'}
+    whitelist = {'ev-' + tid: tid for tid in original}
+    if 'evidence' in ir:
+        valid = {e['id'] for e in ir['evidence'] if e.get('kind') == 'text'}
+        whitelist = {key: tid for key, tid in whitelist.items() if key in valid}
+    compiled = (
+        None
+        if compiled_objects is None
+        else {
+            field['name']: field['text']
+            for obj in compiled_objects
+            for field in [*obj.get('chart_labels', ()), *obj.get('cells', ())]
+        }
+    )
+    owners = {}
+    invalid = {tid for tid in original.keys() & active.keys()
+               if original[tid].get('text') and not str(active[tid].get('text', '')).strip()}
+    for node in nodes:
+        if node['type'] not in ('chart', 'table'):
+            continue
+        refs = [whitelist[e] for e in node.get('evidence_ids', ()) if e in whitelist]
+        fields = []
+        if node['type'] == 'table':
+            fields = [
+                (f'{r},{c}', text)
+                for r, row in enumerate(node.get('rows', ()), 1)
+                for c, text in enumerate(row, 1)
+            ]
+        elif len(node.get('series', ())) == 1 and node.get('show_data_labels'):
+            for r, (category, value) in enumerate(zip(node.get('categories', ()), node['series'][0]['values']), 1):
+                fields.extend(
+                    [
+                        (f'{r},category', category),
+                        (f'{r},value', format_chart_number(value, node.get('value_format'))),
+                    ]
+                )
+        if node['type'] == 'chart' and any(
+            not math.isfinite(v) or v <= 0 for series in node.get('series', ()) for v in series.get('values', ())
+        ):
+            invalid.update(refs)
+        if len(fields) != len(refs):
+            invalid.update(refs)
+            continue
+        for tid, (slot, display) in zip(refs, fields):
+            field_name = f"{node['id']}[{slot}]"
+            expected = normalized_label(original[tid].get('text', ''))
+            if (
+                tid in owners
+                or tid in active
+                or not display
+                or normalized_label(display) != expected
+                or compiled is not None
+                and normalized_label(compiled.get(field_name, '')) != expected
+            ):
+                invalid.add(tid)
+            owners[tid] = node['id']
+    invalid.update(original.keys() - active.keys() - owners.keys())
+    return active, owners, invalid
+
+
+@lru_cache(maxsize=64)
+def _original_chart_fits(chart_json, source_size, target_size):
+    """Only the actual, unexpanded compiled frame can certify the zero-padding exception."""
+    import tempfile
+
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError:
+        return False
+    from .compiler_bridge import compile_slide_irs
+    from ..materialize import digest, write
+
+    chart = json.loads(chart_json)
+    pythoncom.CoInitialize()
+    try:
+        with tempfile.TemporaryDirectory(prefix='ppt-fit-') as tmp:
+            root = Path(tmp)
+            source = root / 'reference.png'
+            Image.new('RGB', source_size, 'white').save(source)
+            ir = dict(
+                schema_version='0.1',
+                source_sha256=digest(source),
+                source_image=source.name,
+                canvas=dict(source_px=source_size, target_px=target_size),
+                background=dict(color='FFFFFF'),
+                review_status='source_checked',
+                review_notes=['Office frame measurement'],
+                evidence=[dict(id='ev-probe', kind='shape', bbox=chart['bbox'], description='Calibration frame')],
+                groups=[],
+                assets=[],
+                unresolved_evidence_ids=[],
+                nodes=[dict(chart, id='probe', z=1, evidence_ids=['ev-probe'])],
+            )
+            path = root / 'slide.json'
+            write(path, ir)
+            package = compile_slide_irs([path], root / 'compiled')
+            app = win32com.client.Dispatch('PowerPoint.Application')
+            deck = app.Presentations.Open(str(package['pptx']), True, False, False)
+            try:
+                slide = deck.Slides(1)
+                slide.Export(str(root / 'actual.png'), 'PNG', *source_size)
+                shape = next(s for s in slide.Shapes if s.HasChart)
+                series = shape.Chart.SeriesCollection(1)
+                layout = chart['bar_layout']
+                values = chart['series'][0]['values']
+                metrics = _office_label_extents(
+                    chart['font']['ea'],
+                    layout['label_size_pt'],
+                    layout['label_bold'],
+                    tuple(values),
+                    chart['value_format'],
+                )
+                if not metrics:
+                    return False
+                unit = deck.PageSetup.SlideWidth / source_size[0]
+                for index, value in enumerate(values, 1):
+                    point = series.Points(index)
+                    label = point.DataLabel
+                    actual_tip = point.Left + point.Width
+                    expected_tip = chart['bbox'][2] * (
+                        layout['plot'][0] + layout['plot'][2] * value / layout['maximum']
+                    )
+                    extent = label.Left + label.Width - actual_tip
+                    if (
+                        label.Text != format_chart_number(value, chart['value_format'])
+                        or label.Left + label.Width > shape.Width
+                        or label.Left < 0
+                        or label.Height > 1.8 * layout['label_size_pt']
+                        or abs(actual_tip / unit - expected_tip) > 1
+                        or abs(extent - metrics[0][index - 1]) > unit
+                    ):
+                        return False
+                return True
+            finally:
+                deck.Close()
+    except (pythoncom.com_error, AttributeError, OSError, RuntimeError, ValueError, StopIteration):
+        return False
+    finally:
+        pythoncom.CoUninitialize()
+
+
 def _bar_gradients(source_path, bars):
     if source_path is None:
         return None
@@ -88,7 +338,7 @@ def _bar_gradients(source_path, bars):
     return gradients if any(gradients) else None
 
 
-def _horizontal_chart(region, nodes, shapes, ocr, source_path):
+def _horizontal_chart(region, nodes, shapes, ocr, source_path, canvas, scale):
     bounds = region['bbox']
     contained = [n for n in nodes if _center_in(n['bbox'], bounds)]
     bars = [
@@ -158,6 +408,52 @@ def _horizontal_chart(region, nodes, shapes, ocr, source_path):
     bottom = max(y + h, last[1] + last[3] / 2 + step / 2)
     bbox = [x, y0, w, bottom - y0]
     bx = median(b['bbox'][0] for b in bars)
+    code = _common_format(matched)
+    if code is None:
+        return None
+    label = matched[0][2]
+    font = matched[0][1]['font']['ea']
+    size = label['font']['size_pt']
+    bold = bool(label.get('bold'))
+    metrics = _office_label_extents(font, size, bold, tuple(fractions), code)
+    if metrics is None:
+        return None
+    points_to_source = 96 / (72 * scale[0])
+    distances, advance = metrics
+    plot_width, maximum = max(b['bbox'][2] for b in bars), max(fractions)
+    right = x + w
+    minimum = max(
+        0,
+        math.ceil(
+            max(bx + v / maximum * plot_width + dist * points_to_source for v, dist in zip(fractions, distances))
+            + max(6, round(size * points_to_source / 4))
+            - right
+        ),
+    )
+    source_ids = {n['id'] for n in source_nodes}
+    limit = canvas[0]
+    for other in nodes:
+        if other['id'] in source_ids:
+            continue
+        ox, oy, ow, oh = other['bbox']
+        if oy >= bottom or oy + oh <= y0 or ox + ow <= right:
+            continue
+        # Full lower container surfaces can legitimately underlie the chart.
+        if (
+            other['z'] < min(n['z'] for n in source_nodes)
+            and ox <= x
+            and oy <= y0
+            and ox + ow >= right
+            and oy + oh >= bottom
+        ):
+            continue
+        limit = min(limit, ox - 4)
+    cap = math.floor(limit - right)
+    if cap < 0:
+        return None
+    if cap >= minimum:
+        w += min(cap, minimum + math.ceil(advance * points_to_source))
+    bbox[2] = w
     ph = step * len(bars)
     style = {
         'plot': [
@@ -190,12 +486,11 @@ def _horizontal_chart(region, nodes, shapes, ocr, source_path):
         'show_data_labels': True,
         'bar_layout': style,
     }
-    if matched[0][4]:
-        decimals = max(
-            len(t.split('.')[1].rstrip('%')) if '.' in t else 0
-            for t in (unicodedata.normalize('NFKC', r[2]['text']) for r in matched)
-        )
-        chart['value_format'] = '0' + ('.' + '0' * decimals if decimals else '') + '%'
+    chart['value_format'] = code
+    if cap < minimum and not _original_chart_fits(
+        json.dumps(chart, sort_keys=True), tuple(canvas), tuple(round(v * s) for v, s in zip(canvas, scale))
+    ):
+        return None
     return chart, source_nodes
 
 
@@ -270,7 +565,9 @@ def _row_table(rows, nodes, children, roles, scale):
     return table, [n for pair in cells for n in pair]
 
 
-def promote_data_graphics(ir, blueprint, layout_data=None, ocr_lines=None, source_path=None):
+def promote_data_graphics(
+    ir, blueprint, layout_data=None, ocr_lines=None, source_path=None, promotion_report=None
+):
     """Replace only verified component sets. Decorative objects keep their evidence, positions and relative order."""
     nodes = {n['id']: n for n in ir['nodes']}
     shapes = {s.id: s for s in blueprint.shapes}
@@ -289,7 +586,11 @@ def promote_data_graphics(ir, blueprint, layout_data=None, ocr_lines=None, sourc
         layout = {}
     for region in layout.get('regions', []):
         if region.get('label') == 'chart' and region.get('score', 0) >= 0.55 and len(region.get('bbox', [])) == 4:
-            candidates.append(_horizontal_chart(region, ir['nodes'], shapes, ocr_lines or [], source_path))
+            candidates.append(
+                _horizontal_chart(
+                    region, ir['nodes'], shapes, ocr_lines or [], source_path, ir['canvas']['source_px'], scale
+                )
+            )
     if not any(candidates):
         return
     supported = _compiler_data_types()
@@ -335,6 +636,8 @@ def promote_data_graphics(ir, blueprint, layout_data=None, ocr_lines=None, sourc
             name = f'{base}-{sequence}'
         occupied.add(name)
         graphic.update(id=name, evidence_ids=[eid for n in original for eid in n['evidence_ids']])
+        if promotion_report is not None:
+            promotion_report.append(dict(id=name, type=graphic['type'], consumed_ids=sorted(ids)))
         consumed.update(ids)
         insertions[end].append(graphic)
     if not consumed:

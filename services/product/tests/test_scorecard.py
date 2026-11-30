@@ -38,6 +38,12 @@ def test_visible_chart_labels_follow_axis_order_and_display_format():
             return scorecard._bar_chart_labels(package, {'rId1':'chart.xml'}, node, {'name':'bars','bbox':[0,0,100,100]})
     fields = labels(xml)
     assert [(v['text'], v['bbox'][1]) for v in fields] == [('第一项',0),('35%',0),('第二项',50)]
+    for code, display in [('0.00', '1250.00'), ('#,##0', '1,250'), ('#,##0.00', '1,250.00'), ('General', '1250')]:
+        numeric = xml.replace('0%', code).replace('0.35', '1250')
+        assert display in [row['text'] for row in labels(numeric)]
+    assert all('value' not in row['name'] for row in labels(xml.replace('0%', '0.00 USD')))
+    legacy = xml.replace('<c:numFmt formatCode="0%"/>', '').replace('0.35', '1250')
+    assert '1250' in [row['text'] for row in labels(legacy)]
     hidden = xml.replace('showVal val="1"', 'showVal val="0"').replace('<c:catAx>', '<c:catAx><c:delete val="1"/>')
     assert labels(hidden) == []
 

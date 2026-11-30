@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw
 
 from ..parallel_office import _node_bleed_margin_px
 from ..scorecard import inspect_pptx
+from .data_graphics import normalized_label, text_ownership
 from .contracts import (
     AssetBundle,
     CVAnchorPack,
@@ -250,6 +251,7 @@ def compute_sibling_overlaps(
     measured: dict,
     asset_bundle: AssetBundle | None = None,
     *,
+    ir: dict | None = None,
     window: tuple[int, int, int, int] | None = None,
 ) -> list[dict]:
     """Detect sibling `IoA > 0.08` collisions across shapes, texts, bars, icons, and photos."""
@@ -260,13 +262,16 @@ def compute_sibling_overlaps(
     sup_shapes = set(bundle.suppressed_shape_ids)
     sup_texts = set(bundle.suppressed_text_ids)
 
+    active_ids = None if ir is None else {n['id'] for n in ir.get('nodes', ())}
     active_shapes = [
-        s for s in list(bp.shapes) + list(bundle.discovered_dividers)
-        if s.id not in sup_shapes
+        s
+        for s in list(bp.shapes) + list(bundle.discovered_dividers)
+        if s.id not in sup_shapes and (active_ids is None or s.id in active_ids)
     ]
     active_texts = [
-        tn for tn in (measured.get('text_nodes') or [])
-        if tn['id'] not in sup_texts
+        tn
+        for tn in (measured.get('text_nodes') or [])
+        if tn['id'] not in sup_texts and (active_ids is None or tn['id'] in active_ids)
     ]
     bundle_by_id = {a['id']: a for a in bundle.assets if isinstance(a, dict) and 'id' in a}
     photo_specs = {a.id: a for a in bp.visual_assets if a.asset_kind == 'photo'}
@@ -726,6 +731,11 @@ def evaluate_regional_gate(
     office_wrap_ids = []
     card_overflows = _office_card_overflows(solved_measured, office_text_lines, pack)
     ir_nodes_by_id = {str(n.get('id', '')): n for n in ((ir or {}).get('nodes') or [])}
+    inspected = None
+    if pptx_path is not None and Path(pptx_path).is_file():
+        inspected = inspect_pptx(pptx_path, (w, h), slide=slide)
+    active, owners, invalid_text = text_ownership(solved_measured, ir, inspected['objects'] if inspected else None)
+    invalid_text -= sup_texts
     photo_nodes_z = {
         a.id: int(ir_nodes_by_id[a.id].get('z', 0))
         for a in bp.visual_assets
@@ -740,6 +750,12 @@ def evaluate_regional_gate(
         rnd_bb = _clip_xywh(tn['bbox'], w, h)
         src_bb = _clip_xywh(tn.get('source_text_bbox') or tn.get('orig_bbox') or tn['bbox'], w, h)
 
+        if tid in invalid_text:
+            _emit_region(src_bb, ['unmatched_ocr'], [tid])
+        if tid not in active:
+            _, _, strokes, region = _text_ink_region(src_lab, src_bb)
+            glyph_mask[region] |= cv2.dilate(strokes.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            continue
         t_trigs: list[str] = []
         displayed = (office_text_lines or {}).get(tid)
         if tid in card_overflows:
@@ -953,12 +969,12 @@ def evaluate_regional_gate(
                 _emit_region(t_box, ['high_tile_visual_error'], ov_ids, mae_val=t_mae, de_val=t_de95)
 
     # 5. Sibling `IoA > 0.08` Overlaps
-    sibling_overlaps = compute_sibling_overlaps(solved_measured, bundle)
+    sibling_overlaps = compute_sibling_overlaps(solved_measured, bundle, ir=ir)
     for ov in sibling_overlaps:
         _emit_region(ov['bbox'], [ov['kind']], ov['ids'])
 
     # 6. Unmatched Non-Intrinsic OCR Lines
-    unmatched_ocr_ids: list[str] = []
+    unmatched_ocr_ids: list[str] = sorted(invalid_text)
     if pack is not None and pack.ocr_lines:
         ui_and_logo_boxes = [
             a.bbox for a in bp.visual_assets
@@ -967,20 +983,19 @@ def evaluate_regional_gate(
         if pack.theme.master_logo_bbox:
             ui_and_logo_boxes.append(pack.theme.master_logo_bbox)
         native_texts = [
-            (str(tn['id']), tn['bbox'], _norm_text(str(tn.get('text') or '')))
-            for tn in (solved_measured.get('text_nodes') or [])
-            if str(tn['id']) not in sup_texts and _norm_text(str(tn.get('text') or ''))
+            (tid, node['bbox'], normalized_label(node.get('text', '')), False)
+            for tid, node in active.items()
+            if tid not in sup_texts and tid not in invalid_text
         ]
-        claimed_oids = {
-            str(oid)
-            for tb in bp.text_blocks
-            if str(tb.id) not in sup_texts
-            for oid in (tb.ocr_ids or [])
-        }
+        native_texts.extend(
+            (node['id'], node.get('source_text_bbox') or node['bbox'], normalized_label(node['text']), True)
+            for node in solved_measured.get('text_nodes', ())
+            if node['id'] in owners and node['id'] not in invalid_text
+        )
         for ln in pack.ocr_lines:
             if ln.intrinsic_hint or ln.suspect_icon_ocr or ln.score < 0.72:
                 continue
-            ref = _norm_text(ln.text)
+            ref = normalized_label(ln.text)
             if not ref:
                 continue
             lbb = ln.clean_bbox
@@ -989,8 +1004,13 @@ def evaluate_regional_gate(
             ref_core = ref.strip('•·●▪◆▶➤|丨｜')
             is_short_core = (2 <= len(ref_core) <= 6) and any(c.isalnum() for c in ref_core)
             matched_any = False
-            for _, nbb, ntxt in native_texts:
+            for _, nbb, ntxt, field in native_texts:
                 if _inter_area(lbb, nbb) <= 0.15 * max(1.0, lbb[2] * lbb[3]):
+                    continue
+                if field or re.fullmatch(r'[-+0-9.,%]+', ref):
+                    if ref == ntxt:
+                        matched_any = True
+                        break
                     continue
                 if is_short_core:
                     if ref_core in ntxt:
@@ -1011,7 +1031,7 @@ def evaluate_regional_gate(
     ev_info.setdefault('occluded_text_names', [])
     if pptx_path is not None and Path(pptx_path).is_file():
         try:
-            pptx_sc = inspect_pptx(pptx_path, (w, h), slide=slide)
+            pptx_sc = inspected
             pev = pptx_sc.get('exploded_view') or {}
             ev_info['nogrp_lock_count'] = max(ev_info['nogrp_lock_count'], int(pev.get('nogrp_lock_count', 0)))
             ev_info['ghost_png_count'] = max(ev_info['ghost_png_count'], int(pev.get('ghost_png_count', 0)))
@@ -1647,6 +1667,7 @@ def verify_and_merge_patch_groups(
     ev2 = _inspect_ir_and_assets_exploded_view(ir2, m2['blueprint'], b2, wdir2 or wdir1)
     ev2.setdefault('occluded_text_count', 0)
     ev2.setdefault('occluded_text_names', [])
+    sc2 = None
     if pass2_pptx_path is not None and Path(pass2_pptx_path).is_file():
         try:
             sc2 = inspect_pptx(pass2_pptx_path, (w, h), slide=slide)
@@ -1672,10 +1693,21 @@ def verify_and_merge_patch_groups(
     r2_lab = rgb_to_lab(r2)
     tn1_by_id = {str(t['id']): t for t in (m1.get('text_nodes') or [])}
     tn2_by_id = {str(t['id']): t for t in (m2.get('text_nodes') or [])}
+    active1, owners1, _ = text_ownership(m1, ir1)
+    # Promotion transfers a source label; a revised measurement cannot rewrite that source to match a bad field.
+    source_texts = {**tn2_by_id, **tn1_by_id}
+    compiled_fields = None if pass2_pptx_path is None else (sc2 or {}).get('objects', [])
+    active2, owners2, missing2 = text_ownership({'text_nodes': source_texts.values()}, ir2, compiled_fields)
+    if ir2 is not None:
+        for tid in owners1.keys() & active2.keys():
+            if normalized_label(active2[tid].get('text', '')) != normalized_label(source_texts[tid].get('text', '')):
+                missing2.add(tid)
+    missing2 -= set(b2.suppressed_text_ids)
     layout1 = pass1_state.get('office_text_lines') or {}
     layout2 = pass2_state.get('office_text_lines') or {}
     source_rows = _source_text_rows(m1['blueprint'], m1.get('anchor_pack')) if layout1 and layout2 else {}
-    layout_regressions = _office_text_regressions(tn1_by_id, tn2_by_id, layout1, layout2, source_rows)
+    layout_regressions = _office_text_regressions(active1, active2, layout1, layout2, source_rows)
+    layout_regressions.update({tid: f'unmatched_ocr:{tid}' for tid in missing2})
     previous_spill = _office_card_overflows(m1, layout1, m1.get('anchor_pack'))
     for tid, spill in _office_card_overflows(m2, layout2, m2.get('anchor_pack')).items():
         if spill > previous_spill.get(tid, 0) + 1.0:
@@ -1708,9 +1740,9 @@ def verify_and_merge_patch_groups(
 
     polarity_regressions = {}
     for tid, new_text in tn2_by_id.items():
-        if tid in b2.suppressed_text_ids:
+        if tid in b2.suppressed_text_ids or tid not in active2:
             continue
-        old_text = tn1_by_id.get(tid)
+        old_text = tn1_by_id.get(tid) if tid in active1 else None
         src_box = new_text.get('source_text_bbox') or new_text.get('orig_bbox') or new_text['bbox']
         fg, bg, _, _ = _text_ink_region(src_lab, src_box)
         if abs(fg - bg) < 14.0:
@@ -1750,8 +1782,8 @@ def verify_and_merge_patch_groups(
         mae_before = float(before_errors[win[1]:win[3], win[0]:win[2]].mean())
         mae_after = float(after_errors[win[1]:win[3], win[0]:win[2]].mean())
 
-        ov_before_list = compute_sibling_overlaps(m1, b1, window=win)
-        ov_after_list = compute_sibling_overlaps(m2, b2, window=win)
+        ov_before_list = compute_sibling_overlaps(m1, b1, window=win, ir=ir1)
+        ov_after_list = compute_sibling_overlaps(m2, b2, window=win, ir=ir2)
         overlap_before = len(ov_before_list)
         overlap_after = len(ov_after_list)
         patched_overlap_after = sum(1 for ov in ov_after_list if any(oid in oids_set for oid in ov['ids']))
@@ -1803,7 +1835,14 @@ def verify_and_merge_patch_groups(
                                       for rec in (inventory1.get(oid), inventory2.get(oid)) if rec)
         ]
         polarity_inv_cnt = len(polarity_ids)
-        layout_issues = [layout_regressions[oid] for oid in oids if oid in layout_regressions]
+        affected_text = set(oids)
+        for tid in missing2:
+            box = (tn1_by_id.get(tid) or tn2_by_id.get(tid) or {}).get('bbox')
+            if (owners1.get(tid) in oids_set or owners2.get(tid) in oids_set
+                    or box and any(_inter_area(box, rec['bbox']) > 0 for oid in oids
+                                   for rec in (inventory1.get(oid), inventory2.get(oid)) if rec)):
+                affected_text.add(tid)
+        layout_issues = [layout_regressions[oid] for oid in sorted(affected_text) if oid in layout_regressions]
 
         has_text_fix = bool(g.get('has_verified_text_fix', False)) and picto_cnt == 0 and polarity_inv_cnt == 0
         mae_ok = (mae_after <= mae_before - 0.5) or (has_text_fix and mae_after <= mae_before + 2.5)

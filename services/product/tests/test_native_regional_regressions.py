@@ -162,6 +162,11 @@ def test_office_line_layout_requires_same_pptx_page_and_source_coordinates(tmp_p
         receipt.write_text(json.dumps({**data, **invalid}))
         assert _office_text_layouts(renders, "office_com", deck, pages) == {}
     assert _office_text_layouts(renders, "preview_fallback", deck, pages) == {}
+    renders[0].write_bytes(b'first raster')
+    receipt.write_text(json.dumps({**data, "png_sha256": hashlib.sha256(renders[0].read_bytes()).hexdigest()}))
+    assert _office_text_layouts(renders, "office_com", deck, pages, require_png=True)
+    renders[0].write_bytes(b'other raster')
+    assert not _office_text_layouts(renders, "office_com", deck, pages, require_png=True)
 def test_office_text_registration_recovers_small_stroke_offset():
     import cv2
     import numpy as np
@@ -238,3 +243,66 @@ def test_office_obstacle_gate_uses_added_ink_and_table_carrier():
     assert not _verify_calibrated_text(
         page, previous, source, {'tab': table}, {'tab[1,1]': old['t']}, {'tab[1,1]': new['t']}
     )
+
+
+def test_graphic_ownership_requires_content_and_independent_evidence():
+    from product.native_synthesis.data_graphics import text_ownership
+
+    measured = {'text_nodes': [{'id': 'cat', 'text': 'North'}, {'id': 'val', 'text': '35%'}]}
+    chart = dict(
+        type='chart',
+        id='bars',
+        categories=['North'],
+        series=[{'values': [0.35]}],
+        value_format='0%',
+        show_data_labels=True,
+        evidence_ids=['ev-cat', 'ev-val'],
+    )
+    ir = {'nodes': [chart]}
+    assert text_ownership(measured, ir) == ({}, {'cat': 'bars', 'val': 'bars'}, set())
+    for evidence in ([], [{'id': 'ev-cat', 'kind': 'shape'}, {'id': 'ev-val', 'kind': 'text'}]):
+        assert text_ownership(measured, {**ir, 'evidence': evidence})[2]
+    assert text_ownership(measured, {'nodes': [dict(chart, series=[{'values': [0.34]}])]})[2] == {'val'}
+    assert text_ownership(measured, ir, [{'chart_labels': [{'name': 'bars[1,category]', 'text': 'North'}]}])[
+        2
+    ] == {'val'}
+    assert text_ownership(measured, {'nodes': []})[2] == {'cat', 'val'}
+    assert not text_ownership(measured, {'nodes': [dict(t, type='text') for t in measured['text_nodes']]})[2]
+
+
+def test_consumed_fields_and_independent_text_run_through_the_regional_gate():
+    from product.native_synthesis.crop_review import run_deterministic_auto_repairs
+    from product.native_synthesis.contracts import FailingRegion
+
+    source = np.full((80, 220, 3), 250, np.uint8)
+    texts = [
+        dict(type='text', id=tid, text=label, bbox=box, color='232323')
+        for tid, label, box in [
+            ('cat', 'North', [8, 30, 42, 15]),
+            ('val', '35%', [100, 30, 32, 15]),
+            ('caption', 'Caption', [151, 30, 52, 15]),
+        ]
+    ]
+    measured = dict(blueprint=NativeSlideBlueprint(), text_nodes=texts)
+    pack = CVAnchorPack(image_size=(220, 80), ocr_lines=[
+        CleanedOCRLine(id='ocr-' + n['id'], text=n['text'], clean_bbox=n['bbox'], raw_bbox=n['bbox'], score=.99)
+        for n in texts
+    ])
+    chart = dict(id='bars', type='chart', bbox=[0, 15, 145, 48], show_data_labels=True, z=1,
+                 value_format='0%', categories=['North'], series=[dict(values=[.35])], evidence_ids=['ev-cat', 'ev-val'])
+    evidence = [dict(id='ev-' + n['id'], kind='text') for n in texts]
+    def check(value, standalone=True):
+        nodes = [value, texts[-1]] if standalone else [value]
+        ir = dict(nodes=nodes, evidence=evidence)
+        gate = evaluate_regional_gate(source, source, measured, None, pack, ir)
+        return set(gate['checks']['unmatched_ocr_ids']), ir
+
+    assert check(chart)[0] == set()
+    assert check(chart, False)[0] == {'caption', 'ocr-caption'}
+    missing, bad_ir = check(dict(chart, series=[dict(values=[.34])]))
+    assert missing == {'val', 'ocr-val'}
+    region = FailingRegion(region_id='region', bbox=chart['bbox'], triggers=['high_object_visual_error'],
+                           object_ids=['bars'], mae=30, de2000_p95=25)
+    _, meta = run_deterministic_auto_repairs(source, dict(measured=measured, ir=bad_ir), [region], pack)
+    assert meta['remaining_regions'] == [] and meta['repaired_region_ids'] == []
+    assert meta['promotion_field_reviews'] == [dict(region='region', graphic='bars', invalid_fields=['val'])]

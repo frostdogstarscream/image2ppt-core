@@ -124,3 +124,126 @@ def test_paragraph_position_evidence_requires_agreement_from_every_visible_row(m
     inconsistent = picture([(62, y + (1 if i == 2 else 9), text)
                             for i, (y, text) in enumerate(zip(positions, labels))])
     assert not propose_text_calibration(source, inconsistent, {'nodes': [node]}, rows)
+
+
+def test_whole_deck_calibration_keeps_page_versions_and_exact_receipts(tmp_path, monkeypatch):
+    import json
+    import pytest
+    from PIL import Image
+    from product.native_synthesis import pipeline
+    from product.materialize import digest
+
+    # Page A needs font then spacing. B and C prefer spacing with a font fallback.
+    def run(case, budget=None):
+        root = tmp_path / case
+        root.mkdir()
+        pages = []
+
+        def write_ir(i, node):
+            directory = root / str(i)
+            directory.mkdir()
+            ir = {'nodes': [node]}
+            path = directory / 'base.json'
+            path.write_text(json.dumps(ir))
+            pages.append(
+                dict(
+                    work_dir=directory,
+                    source_rgb=np.zeros((32, 50, 3), np.uint8),
+                    image_size=(50, 32),
+                    ir=ir,
+                    ir_path=path,
+                    measured={},
+                )
+            )
+
+        for i, key in enumerate(('A', 'B', 'C')):
+            write_ir(i, dict(id=key, type='text', text=key, bbox=[0, 0, 15, 10], version='base'))
+
+        def compile_(paths, directory):
+            directory.mkdir()
+            package = directory / 'result.pptx'
+            package.write_text(json.dumps([json.loads(p.read_text()) for p in paths]) + directory.name)
+            return {'pptx': package, 'previews': []}
+
+        def render_(pptx, paths, directory, *args):
+            directory.mkdir()
+            pictures = []
+            assert len(paths) == 3
+            for i, path in enumerate(paths, 1):
+                node = json.loads(path.read_text())['nodes'][0]
+                value = {'base': 70, 'font': 40, 'spacing': 20}[node['version']]
+                pic = directory / f'page-{i:02d}-before.png'
+                Image.new('RGB', (50, 32), (value,) * 3).save(pic)
+                receipt = {
+                    'pptx_sha256': digest(pptx),
+                    'png_sha256': digest(pic),
+                    'slide': i,
+                    'source_px': [50, 32],
+                    'objects': {node['id']: {'lines': [dict(left=value / 10, top=2, right=20, bottom=8)]}},
+                }
+                (directory / f'page-{i:02d}-text.json').write_text(json.dumps(receipt))
+                pictures.append(pic)
+            return pictures, 'office_com'
+
+        def font(src, image, ir, lines):
+            n = ir['nodes'][0]
+            if case == 'zero':
+                return {}
+            return {n['id']: {**n, 'version': 'font', 'bbox': [10 if n['id'] == 'A' else 0, 0, 15, 10]}}
+
+        def spacing(src, image, ir, lines):
+            n = ir['nodes'][0]
+            k = n['id']
+            if case in ('zero', 'one', 'aa', 'ssim', 'de95'):
+                return {}
+            if k == 'A' and n['version'] == 'font':
+                assert lines[k][0][0] == 4
+            return {k: {**n, 'version': 'spacing'}}
+
+        def verify(page, original, candidate, changes, old, new):
+            k = next(iter(changes))
+            v = changes[k]['version']
+            if case != 'one' and (
+                k in ('B', 'C') and v == 'spacing' or k == 'C' and case in ('mixed', 'budget', 'bad')
+            ):
+                return {k}
+            return set()
+
+        paths = [p['ir_path'] for p in pages]
+        baseline = compile_(paths, root / 'baseline')
+        pics, backend = render_(baseline['pptx'], paths, root / 'original')
+        monkeypatch.setattr(pipeline, 'compile_slide_irs', compile_)
+        monkeypatch.setattr(pipeline, '_render_deck_with_provenance', render_)
+        monkeypatch.setattr(pipeline, '_verify_calibrated_text', verify)
+        monkeypatch.setattr('product.native_synthesis.text_calibration.propose_text_calibration', font)
+        monkeypatch.setattr('product.native_synthesis.table_calibration.propose_table_calibration', lambda *a: {})
+        monkeypatch.setattr('product.native_synthesis.text_spacing.propose_text_spacing', spacing)
+        monkeypatch.setattr(
+            'product.scorecard.fidelity',
+            lambda src, img: {
+                'mae_rgb': float(img.mean()),
+                'ssim': (0.60 if case == 'bad' and img.mean() == 70
+                         else 0.9894 if case == 'ssim' and img.mean() < 70
+                         else 0.9896 if case == 'aa' and img.mean() < 70 else 0.99),
+                'delta_e2000_p95': (1.16 if case == 'de95' and img.mean() < 70
+                                    else 1.14 if case == 'aa' and img.mean() < 70 else 1),
+            },
+        )
+        ledger = {}
+        package, rendered, method, changed = pipeline._calibrate_office_text(
+            pages, baseline, pics, backend, root, report=ledger, max_office_renders=budget
+        )
+        assert len(pipeline._office_text_layouts(rendered, method, package['pptx'], pages, require_png=True)) == 3
+        versions = [p['ir']['nodes'][0]['version'] for p in pages]
+        return ledger['candidate_renders'], ledger['final_verify_renders'], versions
+
+    assert run('zero') == (0, 0, ['base'] * 3)
+    assert run('one') == (1, 0, ['font'] * 3)
+    assert run('aa') == (1, 0, ['font'] * 3)
+    assert run('ssim') == (1, 0, ['base'] * 3)
+    assert run('de95') == (1, 0, ['base'] * 3)
+    assert run('two') == (2, 0, ['spacing', 'font', 'font'])
+    assert run('mixed') == (2, 1, ['spacing', 'font', 'base'])
+    assert run('budget', 2) == (2, 0, ['base'] * 3)
+    with pytest.raises(pipeline.CalibrationVerificationError):
+        run('bad', 2)

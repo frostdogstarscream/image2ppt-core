@@ -170,16 +170,17 @@ def _bar_chart_labels(archive, relationships, element, record):
     values = {}
     if labels is not None and labels.find("c:showVal[@val='1']", NS) is not None and labels.find('c:dLbl', NS) is None:
         fmt = labels.find('c:numFmt', NS)
-        if fmt is not None and re.fullmatch(r'0(?:\.0+)?%', fmt.get('formatCode', '')):
-            decimals = len(fmt.get('formatCode').partition('.')[2].rstrip('%'))
-            for point in ser.findall('c:val/c:numRef/c:numCache/c:pt', NS):
-                raw = point.findtext('c:v', '', NS)
-                try:
-                    number = float(raw)
-                except ValueError:
-                    continue  # Excel may cache an empty cell or #N/A.
-                if np.isfinite(number):
-                    values[int(point.get('idx'))] = format(number, f'.{decimals}%')
+        from .native_synthesis.data_graphics import format_chart_number
+
+        code = fmt.get('formatCode', '') if fmt is not None else 'General'
+        for point in ser.findall('c:val/c:numRef/c:numCache/c:pt', NS):
+            try:
+                display = format_chart_number(float(point.findtext('c:v', '', NS)), code)
+                idx = int(point.get('idx'))
+            except (ValueError, TypeError):
+                continue
+            if display is not None:
+                values[idx] = display
     x, y, width, height = record['bbox']
     manual = plot.find('c:layout/c:manualLayout', NS)
     if manual is not None:

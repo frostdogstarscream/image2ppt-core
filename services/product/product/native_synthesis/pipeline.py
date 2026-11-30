@@ -713,7 +713,7 @@ def _render_deck_with_provenance(
     return renders, 'preview_fallback'
 
 
-def _office_text_layouts(renders, backend, pptx_path, pages):
+def _office_text_layouts(renders, backend, pptx_path, pages, *, require_png=False):
     """Read actual line rectangles only for the rendered deck, page and coordinate system."""
     layouts = {}
     if backend != 'office_com':
@@ -728,6 +728,9 @@ def _office_text_layouts(renders, backend, pptx_path, pages):
             if (data.get('pptx_sha256') != file_hash or data.get('slide') != index
                     or data.get('source_px') != list(page['image_size'])):
                 continue
+            if require_png or 'png_sha256' in data:
+                if data.get('png_sha256') != digest(Path(render)):
+                    continue
             objects = {}
             for oid, obj in data['objects'].items():
                 boxes = []
@@ -1155,77 +1158,233 @@ def _verify_calibrated_text(page, original, candidate, changes, before_lines, af
     return rejected
 
 
-def _calibrate_office_text(pages, compiled, renders, backend, directory, *, fit_spacing=False):
+class CalibrationVerificationError(RuntimeError):
+    """No complete Office-rendered package satisfies the delivery constraints."""
+
+
+def _calibrate_office_text(
+    pages, compiled, renders, backend, directory, *, fit_spacing=None, max_office_renders=None, report=None
+):
     from .text_calibration import propose_text_calibration
     from .table_calibration import propose_table_calibration
     from .text_spacing import propose_text_spacing
     from ..scorecard import fidelity
     from ..tolerance_config import load_tolerance_config
 
-    layouts = _office_text_layouts(renders, backend, compiled['pptx'], pages)
-    if not layouts:
-        return compiled, renders, backend, {}
-    images = [np.asarray(Image.open(path).convert('RGB')) for path in renders]
-    changes = {}
-    for idx, page in enumerate(pages, 1):
-        if layouts.get(idx):
-            if fit_spacing:
-                proposals = propose_text_spacing(page['source_rgb'], images[idx-1], page['ir'], layouts[idx])
-            else:
-                proposals = propose_text_calibration(page['source_rgb'], images[idx-1], page['ir'], layouts[idx])
-                proposals.update(propose_table_calibration(page['source_rgb'], images[idx-1], page['ir'], layouts[idx]))
-            if proposals:
-                changes[idx] = proposals
-    # Check the complete candidate, then the surviving subset. A page that still
-    # regresses on the second attempt reverts in full before the final render.
-    stage = 'spacing' if fit_spacing else 'font'
+    ledger = report if report is not None else {}
+    ledger.update(candidate_renders=0, final_verify_renders=0, office_calibrated_spacing={})
+    budget = 3 if max_office_renders is None else max_office_renders
+    if not isinstance(budget, int) or budget < 0:
+        raise ValueError('max_office_renders must be a nonnegative integer')
     thresholds = load_tolerance_config()['fidelity']
-    baseline_fidelity = {idx: fidelity(pages[idx-1]['source_rgb'], images[idx-1]) for idx in changes}
-    for attempt in range(3):
-        if not changes:
-            break
-        paths = []
-        for idx, page in enumerate(pages, 1):
-            path = page['ir_path']
-            if idx in changes:
-                ir = {**page['ir'], 'nodes': [changes[idx].get(n['id'], n) for n in page['ir']['nodes']]}
-                path = page['work_dir'] / f'{stage}-fit-{attempt}.json'
-                write(path, ir)
-            paths.append(path)
-        label = f'office_{stage}_{attempt}'
-        package = compile_slide_irs(paths, directory / f'{label}_compile')
-        pictures, method = _render_deck_with_provenance(package['pptx'], paths, directory / f'{label}_render', package['previews'])
-        measured = _office_text_layouts(pictures, method, package['pptx'], pages)
-        if len(pictures) != len(renders) or not measured:
-            break
-        bad = {}
-        for idx in changes:
-            if idx not in measured:
-                bad[idx] = set(changes[idx])
+    indexes = range(1, len(pages) + 1)
+
+    def read_package(package, pictures, method):
+        layouts = _office_text_layouts(pictures, method, package['pptx'], pages, require_png=True)
+        if len(pictures) != len(pages) or layouts.keys() != set(indexes):
+            raise CalibrationVerificationError('Incomplete or mismatched whole-deck Office receipts')
+        frames = {}
+        for idx, page, picture in zip(indexes, pages, pictures):
+            with Image.open(picture) as im:
+                image = np.asarray(im.convert('RGB'))
+            if image.shape != page['source_rgb'].shape:
+                raise CalibrationVerificationError(f'Page {idx} uses a different raster scale')
+            frames[idx] = (image, layouts[idx], fidelity(page['source_rgb'], image))
+        return frames
+
+    def passes(score, before=None):
+        if (
+            score['ssim'] < thresholds['hard_min_ssim']
+            or score['delta_e2000_p95'] > thresholds['hard_max_delta_e2000_p95']
+        ):
+            return False
+        return before is None or (
+            score['mae_rgb'] < before['mae_rgb']
+            and score['ssim'] >= before['ssim'] - 0.0005
+            and score['delta_e2000_p95'] <= before['delta_e2000_p95'] + 0.15
+        )
+
+    def render(states, phase):
+        ledger[phase + '_renders'] += 1
+        label = f"office_{phase}_{ledger[phase+'_renders']}"
+        paths = [s['path'] for s in states.values()]
+        package = compile_slide_irs(paths, directory / (label + '_compile'))
+        pictures, method = _render_deck_with_provenance(
+            package['pptx'], paths, directory / (label + '_render'), package['previews']
+        )
+        return (package, pictures, method), read_package(package, pictures, method)
+
+    initial = (compiled, renders, backend)
+    frames = read_package(*initial)
+    best = {
+        i: dict(ir=page['ir'], path=page['ir_path'], frame=frames[i], font=set(), spacing=set())
+        for i, page in zip(indexes, pages)
+    }
+    verified = []
+
+    def remember(package, states):
+        for idx, state in states.items():
+            if not passes(state['frame'][2]):
+                return False
+            page = pages[idx - 1]
+            if max_office_renders is not None and 'blueprint' in page.get('measured', {}):
+                image, lines, _ = state['frame']
+                gate = evaluate_regional_gate(
+                    page['source_rgb'],
+                    image,
+                    page['measured'],
+                    page.get('asset_bundle'),
+                    page.get('anchor_pack'),
+                    state['ir'],
+                    pptx_path=package[0]['pptx'],
+                    slide=idx,
+                    work_dir=page.get('work_dir'),
+                    office_text_lines=lines,
+                )
+                # High visual-error regions are soft review signals; ownership and editing defects are hard.
+                if any(
+                    set(region.triggers) - {'high_object_visual_error', 'high_tile_visual_error'}
+                    for region in gate['failing_regions']
+                ):
+                    return False
+                if any(count for key, count in gate['checks']['exploded_view'].items() if key.endswith('_count')):
+                    return False
+        verified.append((sum(s['frame'][2]['mae_rgb'] for s in states.values()), package, dict(states)))
+        return True
+
+    remember(initial, best)
+    fallback, second_spacing, proposals = {}, {}, {}
+    for i, page in zip(indexes, pages):
+        ir = best[i]['ir']
+        image, layout, _ = frames[i]
+        args = page['source_rgb'], image, ir, layout
+        font = {} if fit_spacing is True else propose_text_calibration(*args)
+        tables = {} if fit_spacing is True else propose_table_calibration(*args)
+        spacing = {} if fit_spacing is False else propose_text_spacing(*args)
+        original = {n['id']: n for n in ir['nodes']}
+        severe = {
+            key for key, n in font.items() if max(abs(n['bbox'][j] - original[key]['bbox'][j]) for j in (0, 1)) > 8
+        }
+        fallback[i] = font
+        second_spacing[i] = severe
+        proposals[i] = {k: (n, 'font') for k, n in {**font, **tables}.items()}
+        proposals[i].update({k: (n, 'spacing') for k, n in spacing.items() if k not in severe})
+
+    last = None
+    for round_no in range(1, min(2, budget) + 1):
+        if not any(proposals.values()):
+            if round_no == 1 or last or not any(s['font'] or s['spacing'] for s in best.values()):
+                break
+        states = dict(best)
+        for i, updates in proposals.items():
+            if not updates:
                 continue
-            image = np.asarray(Image.open(pictures[idx-1]).convert('RGB'))
-            rejected = _verify_calibrated_text(pages[idx-1], images[idx-1], image,
-                                               changes[idx], layouts[idx], measured[idx])
-            if not rejected:
-                before = baseline_fidelity[idx]
-                after = fidelity(pages[idx-1]['source_rgb'], image)
-                min_ssim = before['ssim'] if fit_spacing else min(before['ssim'], thresholds['hard_min_ssim'])
-                max_delta = before['delta_e2000_p95'] if fit_spacing else max(before['delta_e2000_p95'], thresholds['hard_max_delta_e2000_p95'])
-                if after['ssim'] < min_ssim or after['delta_e2000_p95'] > max_delta:
-                    rejected = set(changes[idx])
+            prior = best[i]
+            ir = {
+                **prior['ir'],
+                'nodes': [updates[n['id']][0] if n['id'] in updates else n for n in prior['ir']['nodes']],
+            }
+            path = pages[i - 1]['work_dir'] / f'joint-fit-{round_no}.json'
+            write(path, ir)
+            states[i] = {
+                **prior,
+                'ir': ir,
+                'path': path,
+                'font': prior['font'] | {k for k, v in updates.items() if v[1] == 'font'},
+                'spacing': prior['spacing'] | {k for k, v in updates.items() if v[1] == 'spacing'},
+            }
+        try:
+            package, actual = render(states, 'candidate')
+        except (OSError, RuntimeError, ValueError) as error:
+            ledger['office_calibration_error'] = str(error)
+            last = None
+            break
+        pending = {}
+        rejected_pages = set()
+        for i, page in zip(indexes, pages):
+            updates = proposals.get(i, {})
+            previous, previous_lines, previous_score = best[i]['frame']
+            image, lines, score = actual[i]
+            if not updates:
+                # Repackaging a frozen page must preserve the verified line layout and raster.
+                if lines != previous_lines or not np.array_equal(image, previous):
+                    rejected_pages.add(i)
+                continue
+            replacements = {k: v[0] for k, v in updates.items()}
+            rejected = _verify_calibrated_text(
+                {**page, 'ir': best[i]['ir']}, previous, image, replacements, previous_lines, lines
+            )
+            if not passes(score, previous_score) and not rejected:
+                rejected = set(updates)
             if rejected:
-                bad[idx] = rejected if attempt == 0 else set(changes[idx])
-        if not bad:
-            for idx, replacements in changes.items():
-                page = pages[idx-1]
-                page['ir'] = {**page['ir'], 'nodes': [replacements.get(n['id'], n) for n in page['ir']['nodes']]}
-                page['ir_path'] = paths[idx-1]
-            return package, pictures, method, {i: sorted(items) for i, items in changes.items()}
-        for idx, rejected in bad.items():
-            changes[idx] = {key: n for key,n in changes[idx].items() if key not in rejected}
-            if not changes[idx]:
-                del changes[idx]
-    return compiled, renders, backend, {}
+                rejected_pages.add(i)
+                if round_no == 1:
+                    retry = {k: v for k, v in updates.items() if k not in rejected}
+                    retry.update(
+                        {
+                            k: (fallback[i][k], 'font')
+                            for k in rejected
+                            if updates[k][1] == 'spacing' and k in fallback[i]
+                        }
+                    )
+                    pending[i] = retry
+                continue
+            best[i] = {**states[i], 'frame': actual[i]}
+            if round_no == 1 and second_spacing[i] and fit_spacing is None:
+                follow = propose_text_spacing(page['source_rgb'], image, states[i]['ir'], lines)
+                pending[i] = {k: (n, 'spacing') for k, n in follow.items() if k in second_spacing[i]}
+        if not rejected_pages:
+            last = (package, dict(best)) if remember(package, best) else None
+        else:
+            last = None
+        proposals = pending
+
+    if (
+        last is None
+        and any(s['font'] or s['spacing'] for s in best.values())
+        and budget > ledger['candidate_renders']
+    ):
+        # If every survivor already belongs to an intact verified package, reuse its exact bytes.
+        intact = next(
+            (
+                (pkg, state)
+                for _, pkg, state in verified
+                if all(state[i]['path'] == best[i]['path'] for i in indexes)
+            ),
+            None,
+        )
+        if intact:
+            last = intact
+        elif ledger['candidate_renders'] == 2 and all(passes(s['frame'][2]) for s in best.values()):
+            try:
+                package, actual = render(best, 'final_verify')
+            except (OSError, RuntimeError, ValueError) as error:
+                ledger['office_calibration_error'] = str(error)
+            else:
+                if all(
+                    np.array_equal(actual[i][0], best[i]['frame'][0]) and actual[i][1] == best[i]['frame'][1]
+                    for i in indexes
+                ):
+                    last = (package, best) if remember(package, best) else None
+    if last and all(passes(s['frame'][2]) for s in last[1].values()):
+        chosen, states = last
+    elif verified:
+        _, chosen, states = min(verified, key=lambda entry: entry[0])
+    elif max_office_renders is not None:
+        raise CalibrationVerificationError('No fully verified whole deck fits the Office render budget')
+    else:
+        ledger['office_calibration_error'] = 'No candidate satisfied all page fidelity gates'
+        return *initial, {}
+    ledger['unapplied_pages'] = [i for i in indexes if states[i]['path'] != best[i]['path']]
+    font_changes = {}
+    for i, page in zip(indexes, pages):
+        state = states[i]
+        page.update(ir=state['ir'], ir_path=state['path'])
+        if state['font']:
+            font_changes[i] = sorted(state['font'])
+        if state['spacing']:
+            ledger['office_calibrated_spacing'][i] = sorted(state['spacing'])
+    return *chosen, (ledger['office_calibrated_spacing'] if fit_spacing is True else font_changes)
 
 
 def reconstruct_deck_native(
@@ -1236,6 +1395,7 @@ def reconstruct_deck_native(
     canonical_16_9: tuple[int, int] | None = (1920, 1080),
     run_vlm_review: bool = True,
     use_matting: bool = True,
+    max_office_renders: int | None = None,
     job=None,
 ) -> dict:
     """Reconstruct a multi-slide deck end-to-end with upfront master clustering and Stage 5 closed-loop rollback."""
@@ -1339,6 +1499,7 @@ def reconstruct_deck_native(
                 office_render=pass1_rnd_rgb if draft_render_backend == 'office_com' else None,
             )
             page_rev['auto_repairs'] = det_meta.get('repairs', [])
+            page_rev['promotion_field_reviews'] = det_meta.get('promotion_field_reviews', [])
             rem_regions = det_meta.get('remaining_regions', [])
 
             # Phase 5B Step 2: 1-round 1:1 Crop-VLM on remaining failing clusters (only if `run_vlm_review=True`)
@@ -1368,6 +1529,7 @@ def reconstruct_deck_native(
                 res['fonts_data'],
                 anchor_pack=res['anchor_pack'],
                 masks=res['masks'],
+                ir=res['ir'],
             )
             if not changed and not (combined_patch.asset_patches or combined_patch.added_assets):
                 page_rev['staged_pass2'] = False
@@ -1636,15 +1798,28 @@ def reconstruct_deck_native(
     calibrated = {}
     spacing_changes = {}
     calibration_error = None
+    ledger = {'candidate_renders': 0, 'final_verify_renders': 0}
+    if final_render_backend != 'office_com' and max_office_renders is not None:
+        raise CalibrationVerificationError('A hard render budget requires a verified Office baseline')
     if final_render_backend == 'office_com':
         try:
             final_comp, final_renders, final_render_backend, calibrated = _calibrate_office_text(
-                page_results, final_comp, final_renders, final_render_backend, out_root)
-            final_comp, final_renders, final_render_backend, spacing_changes = _calibrate_office_text(
-                page_results, final_comp, final_renders, final_render_backend, out_root, fit_spacing=True)
+                page_results,
+                final_comp,
+                final_renders,
+                final_render_backend,
+                out_root,
+                report=ledger,
+                max_office_renders=max_office_renders,
+            )
+            spacing_changes = ledger.get('office_calibrated_spacing', {})
+        except CalibrationVerificationError:
+            raise
         except (OSError, RuntimeError, ValueError) as error:
             # Keep the already verified composition if the optional candidate
             # cannot be compiled or opened by the local Office installation.
+            if max_office_renders is not None:
+                raise
             calibration_error = str(error)
     for idx in calibrated.keys() | spacing_changes.keys():
         page = page_results[idx-1]
@@ -1656,25 +1831,32 @@ def reconstruct_deck_native(
         'pptx': str(final_pptx),
         'pptx_sha256': digest(final_pptx),
         'revised': revised_any or bool(calibrated) or bool(spacing_changes),
+        **ledger,
         'office_calibrated_text': calibrated,
         'office_calibrated_spacing': spacing_changes,
         **({'office_calibration_error': calibration_error} if calibration_error else {}),
         'render_backend': final_render_backend,
         'draft_render_backend': draft_render_backend,
         'final_render_backend': final_render_backend,
-        'theme_polarity': deck_master['theme'].theme_polarity if isinstance(deck_master.get('theme'), object) else 'light',
+        'theme_polarity': (
+            deck_master['theme'].theme_polarity if isinstance(deck_master.get('theme'), object) else 'light'
+        ),
         'renders': [str(p) for p in final_renders],
         'pages': [
             {
                 'page': i,
                 'source': str(r['source_path']),
                 'ir': str(r['ir_path']),
-                'bg_clean': str(r['work_dir'] / r['bg_result']['asset_path']) if r['bg_result'].get('asset_path') else None,
+                'bg_clean': (
+                    str(r['work_dir'] / r['bg_result']['asset_path']) if r['bg_result'].get('asset_path') else None
+                ),
                 'node_counts': {
                     'shapes': sum(1 for n in r['ir']['nodes'] if n['type'] == 'shape'),
                     'texts': sum(1 for n in r['ir']['nodes'] if n['type'] == 'text'),
                     'images': sum(1 for n in r['ir']['nodes'] if n['type'] == 'image'),
                     'groups': len(r['ir']['groups']),
+                    'charts': sum(n['type'] == 'chart' for n in r['ir']['nodes']),
+                    'tables': sum(n['type'] == 'table' for n in r['ir']['nodes']),
                 },
             }
             for i, r in enumerate(page_results, 1)

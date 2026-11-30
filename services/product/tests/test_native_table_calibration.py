@@ -64,3 +64,24 @@ def test_confirmed_rendered_cell_uses_its_own_ink_and_preserves_the_original():
     assert 'character_spacing_pt' not in fitted and fitted['insets'][0] == 7
     ir['evidence'][0]['text'] = 'text from a different owner'
     assert propose_table_calibration(source, office, ir, lines) == {}
+
+
+def test_transparent_table_requires_each_consumed_cell_in_its_own_slot():
+    from product.native_synthesis.data_graphics import text_ownership
+
+    measured = {'text_nodes': [dict(id='a', text='Loss'), dict(id='b', text='\u22121,200.50')]}
+    table = dict(
+        id='table',
+        type='table',
+        transparent_cells=True,
+        rows=[['Loss', '-1,200.50']],
+        evidence_ids=['ev-a', 'ev-b'],
+    )
+    ir = {'nodes': [table], 'evidence': [dict(id='ev-' + n['id'], kind='text') for n in measured['text_nodes']]}
+    assert not text_ownership(measured, ir)[2]
+    assert text_ownership(
+        measured,
+        ir,
+        [{'cells': [{'name': 'table[1,1]', 'text': 'Loss'}, {'name': 'table[1,2]', 'text': '1,200.50'}]}],
+    )[2] == {'b'}
+    assert text_ownership(measured, {**ir, 'nodes': [dict(table, rows=[['-1,200.50', 'Loss']])]})[2] == {'a', 'b'}

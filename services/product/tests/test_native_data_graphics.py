@@ -84,7 +84,11 @@ def test_chart_promotes_only_evidenced_percent_values_and_retains_outer_objects(
         unavailable = deepcopy(ir)
         promote_data_graphics(unavailable, bp, layout, texts)
         assert unavailable == ir
-    promote_data_graphics(ir, bp, layout, texts)
+    original_texts = deepcopy(texts)
+    report = []
+    promote_data_graphics(ir, bp, layout, texts, promotion_report=report)
+    assert texts == original_texts
+    assert len(report) == 1 and len(report[0]["consumed_ids"]) == 9
     chart, footer = ir['nodes']
     assert chart['type'] == 'chart' and chart['categories'] == ['North', 'South', 'West']
     assert chart['series'][0]['values'] == [0.3, 0.2, 0.1] and chart['value_format'] == '0%'
@@ -145,3 +149,51 @@ def test_table_requires_repeated_cell_ownership_and_keeps_icons_and_dividers():
     assert len([n for n in ir['nodes'] if n['type'] == 'shape']) == 6
     assert len([n for n in ir['nodes'] if n['type'] == 'image']) == 3
     assert all(len(g['member_ids']) == 3 for g in ir['groups'])
+
+
+def test_chart_format_and_padding_follow_rendered_tips(monkeypatch):
+    from product.native_synthesis import data_graphics as graphics
+    from types import SimpleNamespace
+
+    values = ['1,250.00', '1,000.00', '500.00']
+    nodes = []
+    shapes = {}
+    for row, (display, width) in enumerate(zip(values, [150, 140, 60])):
+        y = 40 + 40 * row
+        bar = dict(
+            id=f'b{row}', type='shape', geometry='rect', bbox=[100, y, width, 12], fill='226699', z=3 * row + 1
+        )
+        nodes.extend(
+            [
+                bar,
+                label(f'k{row}', 'ABC'[row], [20, y, 50, 16], 3 * row + 2),
+                label(f'v{row}', display, [100 + width + 3, y, 30, 16], 3 * row + 3),
+            ]
+        )
+        shapes[bar['id']] = SimpleNamespace(role='accent_bar')
+    monkeypatch.setattr(graphics, '_office_label_extents', lambda *args: ((52, 100, 42), 9))
+    region = {'bbox': [0, 0, 350, 180]}
+
+    def chart():
+        return graphics._horizontal_chart(region, nodes, shapes, [], None, [500, 250], [1, 1])
+
+    graphic, _ = chart()
+    assert graphic['value_format'] == '#,##0.00'
+    x, y, w, h = graphic['bbox']
+    px, _, pw, _ = graphic['bar_layout']['plot']
+    assert abs(x + w * px - 100) < 0.01 and abs(w * pw - 150) < 0.01
+    # Row two's actual tip is 220 (not the observed 240).
+    assert x + w == 360 + 12
+    # An obstacle between rows still owns the full extension height.
+    nodes.append(dict(id='neighbor', type='image', bbox=[365, 70, 40, 8], z=90))
+    assert sum(chart()[0]['bbox'][::2]) == 361
+    nodes[-1]['bbox'][0] = 305
+    monkeypatch.setattr(graphics, '_original_chart_fits', lambda *args: False)
+    assert chart() is None
+    monkeypatch.setattr(graphics, '_original_chart_fits', lambda *args: True)
+    assert sum(chart()[0]['bbox'][::2]) == 283
+    nodes.pop()
+    nodes[5]['text'] = '1,000.0'
+    assert chart() is None
+    nodes[5]['text'] = '-1,000.00'
+    assert chart() is None

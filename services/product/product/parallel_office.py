@@ -373,11 +373,12 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None,actions=('delete
             irpath=Path(file)
             ir=json.loads(irpath.read_text(encoding='utf-8'));slide=deck.Slides(i)
             before_png=output/f'page-{i:02d}-before.png'
-            slide.Export(str(before_png),'PNG',pw,ph)
+            source_width, source_height = ir.get('canvas', {}).get('source_px', (pw, ph))
+            export_size = (source_width, source_height) if render_only else (pw, ph)
+            slide.Export(str(before_png), 'PNG', *export_size)
             before_arrays[i]=np.array(Image.open(before_png).convert('RGB'))
             # A text frame can fit on the slide while its last rendered line spills
             # over the following heading. Record the actual lines in source pixels.
-            source_width, source_height = ir.get('canvas', {}).get('source_px', (pw, ph))
             text_scale_x = source_width / float(deck.PageSetup.SlideWidth)
             text_scale_y = source_height / float(deck.PageSetup.SlideHeight)
             text_ids = {node['id'] for node in ir['nodes'] if node['type'] == 'text'}
@@ -430,7 +431,7 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None,actions=('delete
                 except (AttributeError, com_error):
                     continue
             write(output / f'page-{i:02d}-text.json',
-                  {'pptx_sha256': original, 'slide': i, 'source_px': [source_width, source_height],
+                  {'pptx_sha256': original, 'png_sha256': digest(before_png), 'slide': i, 'source_px': [source_width, source_height],
                    'objects': text_layout})
             sig=signature(slide);targets=[] if render_only else [n['id'] for n in ir['nodes'] if n['id']!='source-plate'
                 and (target_ids is None or n['id'] in target_ids)]

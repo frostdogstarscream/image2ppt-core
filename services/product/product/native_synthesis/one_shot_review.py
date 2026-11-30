@@ -412,6 +412,7 @@ def apply_refinement_patch(
     ocr_lines: list[dict],
     fonts_manifest: dict,
     *,
+    ir: dict | None = None,
     anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
 ) -> tuple[dict, bool]:
@@ -447,7 +448,7 @@ def apply_refinement_patch(
     light_ink_hex = (pack.theme.measured_light_ink if pack is not None else 'FFFFFF').upper()
 
     # Pre-detect existing sibling overlaps (`IoA > 0.08`) so overlap-resolving moves bypass shift/edge caps
-    pre_overlaps = compute_sibling_overlaps(base_state)
+    pre_overlaps = compute_sibling_overlaps(base_state, ir=ir)
     overlapping_ids: set[str] = {oid for ov in pre_overlaps for oid in ov['ids']}
 
     orig_tn_by_id = {str(t['id']): t for t in base_state.get('text_nodes', [])}

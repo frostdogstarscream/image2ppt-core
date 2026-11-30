@@ -339,6 +339,9 @@ def run_deterministic_auto_repairs(
             d[k] = v
         asset_patches[aid] = AssetPatch.model_validate(d)
 
+    ir_nodes = (pass1_state.get('ir') or {}).get('nodes', ())
+    graphics = {n['id']: n for n in ir_nodes if n['type'] in ('chart', 'table')}
+    field_reviews = []
     for reg in failing_regions:
         trigs = set(reg.triggers)
         oids = list(reg.object_ids)
@@ -398,6 +401,17 @@ def run_deterministic_auto_repairs(
                 resolved_trigs.update(trigs & {'hollowed_or_tiny_icon', 'icon_parent_low_contrast', 'missing_visual_asset'})
 
         # 3. High-MAE Shapes: Phantom Pad Drop, Childless Badge -> `solid_core_png` (`P03`), or `fg_ink_mask` Fill Resample
+        affected_graphics = graphics.keys() & set(oids)
+        if 'high_object_visual_error' in trigs and affected_graphics:
+            from .data_graphics import text_ownership
+
+            _, _, invalid = text_ownership(measured, pass1_state['ir'])
+            for gid in sorted(affected_graphics):
+                refs = set(graphics[gid].get('evidence_ids', ()))
+                missing = sorted(tid for tid in invalid if 'ev-' + tid in refs)
+                field_reviews.append(dict(region=reg.region_id, graphic=gid, invalid_fields=missing))
+            if not (set(oids) - affected_graphics):
+                resolved_trigs.add('high_object_visual_error')
         if 'high_object_visual_error' in trigs:
             for oid in oids:
                 sh = sh_by_id.get(oid)
@@ -529,7 +543,7 @@ def run_deterministic_auto_repairs(
 
         # 5. Sibling Overlap Reflow (`P05` trailing pill, `P06` text-photo overflow, `P02/P08/P09` bar-title overlap)
         if trigs & {'sibling_shape_overlap', 'text_bar_overlap', 'text_photo_overlap'}:
-            ov_list = compute_sibling_overlaps(measured, bundle)
+            ov_list = compute_sibling_overlaps(measured, bundle, ir=pass1_state.get('ir'))
             for ov in ov_list:
                 if not (set(ov['ids']) & set(oids)):
                     continue
@@ -651,7 +665,7 @@ def run_deterministic_auto_repairs(
             rem_reg = reg.model_copy(deep=True)
             rem_reg.triggers = leftover
             remaining_regions.append(rem_reg)
-        else:
+        elif not affected_graphics:
             repaired_region_ids.append(reg.region_id)
 
     if office_render is not None and office_render.shape == src_rgb.shape:
@@ -682,6 +696,7 @@ def run_deterministic_auto_repairs(
     )
     meta = {
         'repairs': repair_log,
+        'promotion_field_reviews': field_reviews,
         'repaired_region_ids': repaired_region_ids,
         'remaining_regions': remaining_regions,
     }

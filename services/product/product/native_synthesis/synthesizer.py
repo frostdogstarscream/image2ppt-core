@@ -259,6 +259,7 @@ def synthesize_slide_ir(
     out_dir: str | Path = '.',
     asset_bundle: AssetBundle | dict | None = None,
     layout_data: dict | None = None,
+    promotion_report: list[dict] | None = None,
 ) -> tuple[dict, Path]:
     """Assemble validated SlideIR 0.1 JSON via topological DFS over the unified
     `shapes | host_photos` DAG without mutating `measured` or `extracted_assets`."""
@@ -845,7 +846,7 @@ def synthesize_slide_ir(
         if record.get('card_rgba') is not None and any(n['id']==sid and n['type']=='image' for n in ir_nodes):
             ir['review_notes'].append(f"{sid}: raster card with integral glow; native text retained")
     from .data_graphics import promote_data_graphics
-    promote_data_graphics(ir, bp, layout_data, ocr_lines, staged_source)
+    promote_data_graphics(ir, bp, layout_data, ocr_lines, staged_source, promotion_report)
     ir_path = out_root / 'slideir.json'
     write(ir_path, ir)
     return ir, ir_path
