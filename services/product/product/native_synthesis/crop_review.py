@@ -1010,7 +1010,7 @@ def request_crop_refinement_patches(
         })
 
     import hashlib
-    model_tag = vision_actor(job).model if has_vision_model(job) else 'no_vision'
+    model_tag = vision_actor(job, role='review').model if has_vision_model(job) else 'no_vision'
     src_hash = str(pack.source_sha256 if (pack and pack.source_sha256) else hashlib.sha256(src_rgb.tobytes()).hexdigest()[:16])
     rnd_hash = hashlib.sha256(render_rgb.tobytes()).hexdigest()[:16]
     ckey = key({
@@ -1032,7 +1032,7 @@ def request_crop_refinement_patches(
         write(receipt_file, rec)
         return CropRefinementPatch(verdict='PASS', notes=['crop_review_skipped:no_vision_model']), rec
 
-    actor = vision_actor(job)
+    actor = vision_actor(job, role='review')
     ctx = {
         'slide_size': [w, h],
         'triptych_image_order': [c['cluster_id'] for c in cluster_contexts],

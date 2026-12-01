@@ -1,0 +1,2 @@
+-r ../../services/product/requirements.txt
+cryptography>=44,<47

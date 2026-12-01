@@ -74,6 +74,9 @@ def render_pptx_slides_once(
     if out_root.exists():
         shutil.rmtree(out_root, ignore_errors=True)
     try:
+        from ..native_worker.key_pool_adapter import render_preference
+        if render_preference.get() == 'preview' or os.name != 'nt':
+            raise RuntimeError('Compiler preview rendering selected')
         from ..parallel_office import inspect
         inspect(pptx_path, ir_paths, out_root, render_only=True)
         rendered = [out_root / f'page-{i:02d}-before.png' for i in range(1, len(ir_paths) + 1)]

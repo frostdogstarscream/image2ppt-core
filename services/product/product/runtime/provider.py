@@ -446,6 +446,11 @@ def has_independent_vlm_reviewer(job=None) -> bool:
 
 
 def review_actor(job, session: str):
+    from ..native_worker.key_pool_adapter import active_pool
+    pool = active_pool.get()
+    if pool is not None:
+        actor = pool.actor('review')
+        return actor.provider, actor.model, actor
     prov, base_url, keys, model = resolve_review_config(job, mutate_env=False)
     thinking_mode = 'thinking' if prov in ('deepseek', 'opencode_go') else 'enable_thinking'
     return prov, model, OpenAICompatReviewer(
@@ -501,6 +506,10 @@ def resolve_vision_spec(job=None) -> tuple[str, str, list[str], str]:
 
 def has_vision_model(job=None) -> bool:
     """Return True when a multimodal vision model is configured for image inspection."""
+    from ..native_worker.key_pool_adapter import active_pool
+    pool = active_pool.get()
+    if pool is not None:
+        return bool(pool.keys['vision'])
     try:
         resolve_vision_spec(job)
         return True
@@ -508,8 +517,12 @@ def has_vision_model(job=None) -> bool:
         return False
 
 
-def vision_actor(job=None) -> OpenAICompatReviewer:
+def vision_actor(job=None, *, role='vision') -> OpenAICompatReviewer:
     """Return an OpenAICompatReviewer pinned to a multimodal-capable vision provider."""
+    from ..native_worker.key_pool_adapter import active_pool
+    pool = active_pool.get()
+    if pool is not None:
+        return pool.actor(role)
     prov, base_url, keys, model = resolve_vision_spec(job)
     thinking_mode = 'thinking' if prov == 'opencode_go' else 'enable_thinking'
     session = Path(job).name if job is not None else 'vision'

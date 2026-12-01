@@ -1,0 +1,1 @@
+"""Durable native synthesis worker."""

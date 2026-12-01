@@ -161,7 +161,7 @@ def request_one_shot_patch(
         if saved.get('status') == 'READY' and saved.get('patch'):
             return _unwrap_refinement_patch(saved['patch']), saved
 
-    actor = vision_actor(job)
+    actor = vision_actor(job, role='review')
     ctx = {
         'image_order': ['1_source_slide', '2_rendered_native_pptx'],
         'current_layout': summary,

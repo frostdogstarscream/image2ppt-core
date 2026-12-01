@@ -1,0 +1,27 @@
+services:
+  worker:
+    build:
+      context: ../..
+      dockerfile: deploy/worker/Dockerfile
+    env_file: ${WORKER_ENV_FILE:-.env}
+    environment:
+      IMAGE2PPT_WORK_ROOT: /data/jobs
+      IMAGE2PPT_NODE_MODULES: /runtime/node_modules
+    ports:
+      - '8775:8775'
+    volumes:
+      - worker-jobs:/data/jobs
+      - ${WORKER_RUNTIME_DIR}:/runtime:ro
+      - ${WORKER_RUNTIME_DIR}/runtime.local.json:/app/runtime.local.json:ro
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+volumes:
+  worker-jobs:

@@ -1,0 +1,10 @@
+.git
+.build
+.runtime
+outputs
+runs
+**/__pycache__
+**/.env
+runtime.local.json
+**/*.sqlite3
+**/*secret*
