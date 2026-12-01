@@ -1126,6 +1126,14 @@ def _sample_shape_style(
             line_spec['dash'] = shape.stroke_dash
         return {'fill': 'none', 'line': line_spec}, None
 
+    if shape.fill_mode == 'none':
+        line = (
+            {'color': shape.stroke_color, 'width_pt': shape.stroke_width_pt or 1.0}
+            if shape.stroke_color
+            else _ridge_outline(source_rgb, fg_exclusion, shape)
+        )
+        return {'fill': 'none', **({'line': line} if line else {})}, None
+
     # Estimate radius & adj defaults synchronized with scripts/ir.mjs & scripts/pptx_xml.py
     lw_cur, lh_cur = max(1.0, float(shape.bbox[2])), max(1.0, float(shape.bbox[3]))
     r_px = shape.corner_radius_px
@@ -3632,6 +3640,8 @@ def _calibrate_text_block(
     shape_styles: dict[str, dict],
     photo_ids: set[str],
     theme: ThemePaletteSpec,
+    preserved_shell: bool = False,
+    gutter_icons: Sequence = (),
     sole_text_in_card: bool = False,
     text_count_in_parent: int = 1,
     locked_fields: dict[str, set[str]] | None = None,
@@ -3736,6 +3746,14 @@ def _calibrate_text_block(
         raw_lines_txt, line_boxes = expanded_text, expanded_boxes
     bullet_lines = [_strip_bullet_prefix(t) for t in raw_lines_txt]
     has_bullets = tb.is_bullet_list or tb.role == 'bullet_list' or sum(1 for _, b in bullet_lines if b) >= 2
+    graphical_list = has_bullets and gutter_icons and not any(b for _, b in bullet_lines)
+    if graphical_list:
+        has_bullets = False
+    from .blueprint import _union_boxes
+
+    ink_box = _union_boxes([ln['bbox'] for ln in lines], w_img, h_img) if lines and not bbox_locked else tb.bbox
+    if preserved_shell:
+        enclosing_shape = None
     is_single_line = len(raw_lines_txt) == 1 and not has_bullets
 
     locked_sz = getattr(tb, 'size_pt', None) if size_locked else None
@@ -3750,6 +3768,13 @@ def _calibrate_text_block(
     bg_rgb = _composite_ancestor_bg_rgb(
         source_rgb, fg_ink_mask, tb.bbox, tb.id, host_of, shape_by_id, shape_styles, photo_ids, theme.canvas_primary_hex
     )
+    if preserved_shell or enclosing_shape is None:
+        x, y, ww, hh = map(round, _clip_box(ink_box, w_img, h_img))
+        pixels = source_rgb[y : y + hh, x : x + ww]
+        if fg_ink_mask is not None:
+            pixels = pixels[~fg_ink_mask[y : y + hh, x : x + ww]]
+        if pixels.size >= 36:
+            bg_rgb = tuple(np.median(pixels.reshape(-1, 3), axis=0))
     bg_lab = rgb_to_lab(np.asarray(bg_rgb, dtype=np.float32))
 
     if color_locked and _parse_hex(tb.color_hint):
@@ -3852,6 +3877,13 @@ def _calibrate_text_block(
     bx, by, bw, bh = [float(v) for v in tb.bbox]
     tb_cx = bx + bw * 0.5
     max_em = max((_estimate_em(t) for t in raw_lines_txt), default=1.0)
+    if preserved_shell and lines and not size_locked:
+        # Under perspective a tall ink rectangle can greatly overestimate glyph advance.
+        advances = [
+            b[2] / (PX_PER_PT * _estimate_em(t)) for t, b in zip(raw_lines_txt, line_boxes) if _estimate_em(t) >= 3
+        ]
+        if advances:
+            size_pt = min(size_pt, round(float(np.median(advances)), 1))
     est_text_w = PX_PER_PT * size_pt * max_em
     want_w = max(bw, est_text_w + max(8.0, bw * 0.08)) if is_single_line else max(bw, est_text_w + 8.0)
     if text_locked and not bbox_locked and is_single_line:
@@ -4048,6 +4080,26 @@ def _calibrate_text_block(
             new_h = max(20.0, enclosing_shape.bbox[3] - 12.0)
             v_anchor = 'middle'
 
+    if preserved_shell and not bbox_locked:
+        new_x, new_y, bw, bh = ink_box
+        available = min(
+            [float(w_img) - new_x]
+            + [
+                p[0] - new_x - 4
+                for p in same_parent_peers
+                if p[0] >= new_x + bw and p[1] < new_y + bh and p[1] + p[3] > new_y
+            ]
+        )
+        if not size_locked and est_text_w + 14 > available:
+            size_pt *= max(0.94, min(1, (available - 14) / max(1, est_text_w)))
+        new_w = min(available, max(bw, PX_PER_PT * size_pt * max_em + 14))
+        if t_align == 'center':
+            new_x = max(0, new_x + (bw - new_w) / 2)
+        new_h, v_anchor = bh, 'top'
+    if graphical_list and not bbox_locked:
+        start = max(new_x, max(b[0] + b[2] for b in gutter_icons) + 8)
+        new_w = max(12, new_w - (start - new_x))
+        new_x = start
     single_wrap = (
         len(raw_lines_txt) > 1
         or has_bullets
@@ -4059,7 +4111,8 @@ def _calibrate_text_block(
     out: dict = {
         'id': tb.id,
         'bbox': _clip_box([new_x, new_y, new_w, new_h], w_img, h_img),
-        'source_text_bbox': _clip_box(tb.bbox, w_img, h_img),
+        'source_text_bbox': _clip_box(ink_box, w_img, h_img),
+        '_surface_bg_rgb': list(bg_rgb),
         'orig_bbox': _clip_box(tb.bbox, w_img, h_img),
         'source_text': orig_source_text,
         'explicit_text': str(tb.explicit_text or '').strip(),
@@ -4130,6 +4183,170 @@ def _calibrate_text_block(
     return out
 
 
+def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink, *, eligible_ids=None):
+    """Keep difficult text-bearing scenery surfaces only within the page plate budget."""
+    if bp.background.mode != 'scenery_cleanplate':
+        return []
+    from ..scorecard import content_mask
+
+    height, width = source.shape[:2]
+
+    def roi(box, pad=0):
+        x, y, w, h = box
+        return np.s_[
+            max(0, round(y) - pad) : max(0, min(height, round(y + h) + pad)),
+            max(0, round(x) - pad) : max(0, min(width, round(x + w) + pad)),
+        ]
+
+    excluded = np.zeros((height, width), bool) if ink is None else ink.copy()
+    content = content_mask(source)
+    for box in bp.background.scenery_keep_bboxes:
+        content[roi(box)] = False
+    owners = np.zeros(content.shape, np.int16)
+    for item in bp.text_blocks:
+        owners[roi(item.bbox)] += 1
+    for asset in bp.visual_assets:
+        occupied = np.zeros_like(content)
+        occupied[roi(asset.bbox)] = True
+        if asset.asset_kind == 'hero_cutout':
+            # The extractor clips lower overlaid panels out of a hero's alpha.
+            ax, ay, aw, ah = asset.bbox
+            for panel in bp.shapes:
+                x, y, w, h = panel.bbox
+                if (
+                    panel.role in ('card', 'subcard', 'banner', 'header_pill')
+                    and panel.fill_mode != 'none'
+                    and y >= ay + 0.48 * ah
+                    and w >= 0.30 * aw
+                ):
+                    occupied[roi(panel.bbox, 5)] = False
+        owners += occupied
+        excluded |= occupied
+    # Preserve the native row containers required for transparent table promotion.
+    table_hosts = set()
+    rows_by_host = {}
+    for divider in bp.shapes:
+        if divider.role == 'divider_line' and divider.bbox[3] > 3 * divider.bbox[2]:
+            row = parents.get(divider.id) or divider.parent_id
+            if row and parents.get(row):
+                rows_by_host.setdefault(parents[row], set()).add(row)
+    for host, rows in rows_by_host.items():
+        if len(rows) >= 3:
+            table_hosts.update(rows)
+            table_hosts.add(host)
+
+    candidates = []
+    for shape in bp.shapes:
+        box = shape.bbox
+        area = roi(box)
+        if shape.fill_mode != 'none' and shape.geometry != 'line':
+            owners[area] += 1
+        if eligible_ids is not None and shape.id not in eligible_ids:
+            continue
+        if (
+            shape.fill_mode == 'none'
+            or shape.geometry == 'line'
+            or shape.role not in ('card', 'subcard', 'banner', 'header_pill', 'section_tag')
+        ):
+            continue
+        children = [
+            t
+            for t in bp.text_blocks
+            if not t.intrinsic
+            and t.role != 'badge_symbol'
+            and (parents.get(t.id) == shape.id or t.parent_id == shape.id)
+        ]
+        if (
+            shape.id in table_hosts
+            or not children
+            or any(
+                a.asset_kind in ('photo', 'embedded_ui') and (a.parent_id == shape.id or _center_in(a.bbox, box))
+                for a in bp.visual_assets
+            )
+        ):
+            continue
+        if any(s.role == 'accent_bar' and parents.get(s.id) == shape.id for s in bp.shapes) and len(children) >= 4:
+            continue  # leave candidates for chart/table promotion
+        x, y, w, h = box
+        if min(w, h) < 12:
+            continue
+        core = ~excluded[area].copy()
+        core[:3] = core[-3:] = False
+        core[:, :3] = core[:, -3:] = False
+        if core.sum() < 24:
+            continue
+
+        def samples(bb):
+            sl = roi(bb)
+            return lab[sl][~excluded[sl]]
+
+        sides = [
+            [x - 3, y + h * 0.2, 7, h * 0.6],
+            [x + w - 3, y + h * 0.2, 7, h * 0.6],
+            [x + w * 0.2, y - 3, w * 0.6, 7],
+            [x + w * 0.2, y + h - 3, w * 0.6, 7],
+        ]
+        outer = [
+            [x - 9, y + h * 0.2, 5, h * 0.6],
+            [x + w + 4, y + h * 0.2, 5, h * 0.6],
+            [x + w * 0.2, y - 9, w * 0.6, 5],
+            [x + w * 0.2, y + h + 4, w * 0.6, 5],
+        ]
+        inner = [
+            [x + 5, y + h * 0.2, 4, h * 0.6],
+            [x + w - 9, y + h * 0.2, 4, h * 0.6],
+            [x + w * 0.2, y + 5, w * 0.6, 4],
+            [x + w * 0.2, y + h - 9, w * 0.6, 4],
+        ]
+        rim = np.concatenate([samples(b) for b in sides])
+        surround = np.concatenate([samples(b) for b in outer])
+        if min(len(rim), len(surround)) < 12:
+            continue
+        outside = np.median(surround, axis=0)
+        inside = np.median(lab[area][core], axis=0)
+        hh, ww = core.shape
+        analytic = _render_analytic_style_patch(ww, hh, styles[shape.id], lab_to_rgb(outside))
+        mae = np.abs(analytic[core] - source[area][core]).mean()
+        de90 = np.percentile(delta_e_cie2000(rgb_to_lab(analytic)[core], lab[area][core]), 90)
+        steps = [
+            float(delta_e_cie2000(np.median(a, axis=0), np.median(b, axis=0)))
+            for ib, ob in zip(inner, outer)
+            if len(a := samples(ib)) >= 6 and len(b := samples(ob)) >= 6
+        ]
+        open_edge = len(steps) >= 2 and min(steps) < 2.8 and max(steps) >= 2.8 and max(steps) - min(steps) >= 1.6
+        glow = np.percentile(rim[:, 0], 85) >= max(inside[0], outside[0]) + 1.6
+        mismatch = mae >= 11 or de90 >= 9.5
+        if (mae <= 1.0 and de90 <= 1.0) or (mae <= 4.5 and de90 <= 3.8 and not glow and not open_edge):
+            continue
+        frosted = (
+            inside[0] >= 78 and delta_e_cie2000(inside, outside) <= 13.5
+        ) or shape.fill_mode == 'semi_transparent'
+        if (
+            frosted
+            and (
+                open_edge
+                or mismatch
+                or glow
+                and (
+                    mae >= 6
+                    or de90 >= 5
+                    or decorations.get(shape.id, {}).get('diagnostic') == 'unfitted_shadow_gap'
+                )
+            )
+        ) or (shape.role != 'card' and mae >= 18 and de90 >= 14):
+            candidates.append((float(mae + de90), shape.id, area))
+    total = max(1, int(content.sum()))
+    plate = int((content & (owners == 0)).sum())
+    accepted = []
+    for _, sid, area in sorted(candidates, key=lambda item: -item[0]):
+        extra = int((content[area] & (owners[area] == 1)).sum())
+        if (plate + extra) / total <= 0.32:
+            owners[area] -= 1
+            plate += extra
+            accepted.append(sid)
+    return accepted
+
+
 def _detect_line_multicolor_runs(
     crop_rgb: np.ndarray,
     crop_lab: np.ndarray,
@@ -4139,6 +4356,9 @@ def _detect_line_multicolor_runs(
     bold_flag: bool,
     *,
     bg_lab_field: np.ndarray | None = None,
+    surface_rgb=None,
+    ink_mask=None,
+    size_pt=16.0,
 ) -> list[dict] | None:
     """Detect highlight color spans inside a single-line image band in CIELAB."""
     if '\n' in txt or len(txt.strip()) < 6 or txt.lstrip().startswith(('•', '·')):
@@ -4146,6 +4366,19 @@ def _detect_line_multicolor_runs(
     eff_bg_lab = bg_lab_field if bg_lab_field is not None else bg_lab
     de = delta_e_cie2000(crop_lab, eff_bg_lab)
     ink_m = de >= 16.0
+    surface_rgb = lab_to_rgb(bg_lab) if surface_rgb is None else surface_rgb
+    surface_lab = rgb_to_lab(surface_rgb)
+    ink_m &= delta_e_cie2000(crop_lab, surface_lab) >= 18
+    if ink_mask is not None and np.count_nonzero(ink_mask & ink_m) >= max(8, 0.20 * ink_m.sum()):
+        ink_m &= ink_mask
+
+    def readable(color):
+        rgb = _parse_hex(color)
+        return (
+            _contrast_ratio(rgb, surface_rgb) >= (3 if size_pt < 20 else 2.6)
+            and delta_e_cie2000(rgb_to_lab(rgb), surface_lab) >= 22
+        )
+
     cols_with_ink = np.nonzero(ink_m.sum(axis=0) >= 1)[0]
     if len(cols_with_ink) < 12:
         return None
@@ -4198,6 +4431,10 @@ def _detect_line_multicolor_runs(
     non_hi_rgbs = [char_rgb[i] for i in range(len(txt)) if not is_hi[i] and char_rgb[i] is not None]
     non_hi_hex = _rgb_to_hex(np.median(np.vstack(non_hi_rgbs), axis=0)) if non_hi_rgbs else base_hex
 
+    if not readable(non_hi_hex):
+        if not readable(base_hex):
+            return None
+        non_hi_hex = base_hex
     for idx in range(1, len(txt) - 1):
         if txt[idx].isspace() and is_hi[idx - 1] and is_hi[idx + 1]:
             is_hi[idx] = True
@@ -4223,6 +4460,8 @@ def _detect_line_multicolor_runs(
                 run_col = _rgb_to_hex(cand_rgb_f)
         else:
             run_col = non_hi_hex
+        if not readable(run_col):
+            run_col = non_hi_hex
         if runs and runs[-1]['color'] == run_col:
             runs[-1]['text'] += r_txt
         else:
@@ -4243,6 +4482,13 @@ def _detect_line_multicolor_runs(
     if cur_buf:
         _flush_run(''.join(cur_buf), cur_hi, hi_rgbs, hi_bgs)
 
+    if len(runs) >= 4 and size_pt < 28:
+        non_hi_lab = rgb_to_lab(_parse_hex(non_hi_hex))
+        for run in runs:
+            if run['color'] != non_hi_hex:
+                color_lab = rgb_to_lab(_parse_hex(run['color']))
+                if np.linalg.norm(color_lab[1:]) < 22 or delta_e_cie2000(color_lab, non_hi_lab) < 24:
+                    return None
     if len(runs) >= 2 and any(r['color'] != non_hi_hex for r in runs) and ''.join(r['text'] for r in runs) == txt:
         return runs
     return None
@@ -4255,6 +4501,7 @@ def _detect_multicolor_runs(
     *,
     src_lab: np.ndarray | None = None,
     enclosing_bbox: Sequence[float] | None = None,
+    fg_ink_mask=None,
 ) -> list[dict] | None:
     """Detect highlight color spans on single-line text (or populate per-paragraph `runs` on multi-line)."""
     bb = text_node.get('source_text_bbox') or text_node.get('bbox')
@@ -4297,6 +4544,10 @@ def _detect_multicolor_runs(
     base_hex = str(text_node.get('color') or 'FFFFFF').upper()
     bold_flag = bool(text_node.get('bold', False))
 
+    ink_crop = fg_ink_mask[y0:y1, x0:x1] if fg_ink_mask is not None else None
+    run_args = dict(
+        surface_rgb=text_node.get('_surface_bg_rgb'), size_pt=text_node.get('font', {}).get('size_pt', 16)
+    )
     if 'paragraphs' in text_node:
         paras = text_node['paragraphs']
         n_p = len(paras)
@@ -4308,9 +4559,15 @@ def _detect_multicolor_runs(
                 if py1 - py0 >= 8:
                     sub_bg_f = bg_lab_field[py0:py1] if bg_lab_field is not None else None
                     pruns = _detect_line_multicolor_runs(
-                        crop_rgb[py0:py1], crop_lab[py0:py1], bg_lab,
-                        str(p.get('text', '')), str(p.get('color', base_hex)).upper(), bool(p.get('bold', bold_flag)),
+                        crop_rgb[py0:py1],
+                        crop_lab[py0:py1],
+                        bg_lab,
+                        str(p.get('text', '')),
+                        str(p.get('color', base_hex)).upper(),
+                        bool(p.get('bold', bold_flag)),
                         bg_lab_field=sub_bg_f,
+                        ink_mask=ink_crop[py0:py1] if ink_crop is not None else None,
+                        **run_args,
                     )
                     if pruns:
                         p['runs'] = pruns
@@ -4326,9 +4583,21 @@ def _detect_multicolor_runs(
             ly0 = int(round(idx_l * bh_tot / n_l))
             ly1 = int(round((idx_l + 1) * bh_tot / n_l))
             sub_bg_f = bg_lab_field[ly0:ly1] if bg_lab_field is not None else None
-            lruns = _detect_line_multicolor_runs(
-                crop_rgb[ly0:ly1], crop_lab[ly0:ly1], bg_lab, lt, base_hex, bold_flag, bg_lab_field=sub_bg_f,
-            ) if (ly1 - ly0 >= 8) else None
+            lruns = (
+                _detect_line_multicolor_runs(
+                    crop_rgb[ly0:ly1],
+                    crop_lab[ly0:ly1],
+                    bg_lab,
+                    lt,
+                    base_hex,
+                    bold_flag,
+                    bg_lab_field=sub_bg_f,
+                    ink_mask=ink_crop[ly0:ly1] if ink_crop is not None else None,
+                    **run_args,
+                )
+                if (ly1 - ly0 >= 8)
+                else None
+            )
             if lruns:
                 found_any = True
             per_line_runs.append(lruns)
@@ -4348,7 +4617,17 @@ def _detect_multicolor_runs(
             ]
         return None
 
-    return _detect_line_multicolor_runs(crop_rgb, crop_lab, bg_lab, txt, base_hex, bold_flag, bg_lab_field=bg_lab_field)
+    return _detect_line_multicolor_runs(
+        crop_rgb,
+        crop_lab,
+        bg_lab,
+        txt,
+        base_hex,
+        bold_flag,
+        bg_lab_field=bg_lab_field,
+        ink_mask=ink_crop,
+        **run_args,
+    )
 
 
 def crossing_frames(header, shapes):
@@ -5360,10 +5639,14 @@ def _fit_nonwrapping_single_line_texts(
             continue
         pid = parent_of.get(tn['id'])
         p_sh = shape_by_id.get(pid) if pid else None
-        if p_sh is None or p_sh.role not in ('dropdown_box', 'subcard', 'header_pill', 'banner', 'section_tag'):
+        if (
+            p_sh is None
+            or p_sh.role not in ('dropdown_box', 'subcard', 'header_pill', 'banner', 'section_tag', 'card')
+            or pid in measured.get('preserved_shell_shape_ids', ())
+        ):
             continue
         sz = float(tn.get('font', {}).get('size_pt') or 14.0)
-        est_w = PX_PER_PT * sz * _estimate_em(txt) + 6.0
+        est_w = PX_PER_PT * sz * _estimate_em(txt) + 8.0
         _, right_limit = _container_usable_chord_x(p_sh, tn['bbox'][1], tn['bbox'][1] + tn['bbox'][3], pad_x=6.0)
         right_icons = [
             ic for ic in extracted
@@ -5381,8 +5664,14 @@ def _fit_nonwrapping_single_line_texts(
             max_box_w = round(max(24.0, right_limit - tn['bbox'][0]), 1)
             if tn.get('align') == 'center' and p_sh.role in ('header_pill', 'banner', 'section_tag'):
                 # Preserve exact horizontal center on centered pills/tags!
-                if est_w > tn['bbox'][2] + 1.5 and not _is_locked(locked_fields, tn['id'], 'size_pt'):
-                    pass
+                left_limit, _ = _container_usable_chord_x(
+                    p_sh, tn['bbox'][1], tn['bbox'][1] + tn['bbox'][3], pad_x=6.0
+                )
+                center = tn['bbox'][0] + tn['bbox'][2] / 2
+                available = max(1.0, 2 * min(center - left_limit, right_limit - center))
+                width = min(available, max(tn['bbox'][2], est_w))
+                tn['bbox'][0] = round(center - width / 2, 2)
+                tn['bbox'][2] = round(width, 2)
             elif tn['bbox'][2] > max_box_w:
                 tn['bbox'][2] = max_box_w
             elif est_w > tn['bbox'][2] and max_box_w > tn['bbox'][2]:
@@ -5424,6 +5713,10 @@ def _finalize_layout(
     shape_styles: dict[str, dict] = measured.get('shape_styles', {})
     lf = locked_fields if locked_fields is not None else measured.get('_locked_fields')
 
+    shell_ids = set(measured.get('preserved_shell_shape_ids', ()))
+    shell_slots = {
+        n['id']: (list(n['bbox']), n['font']['size_pt']) for n in text_nodes if parent_of.get(n['id']) in shell_ids
+    }
     _unify_text_siblings(text_nodes, bp.text_blocks, locked_fields=lf)
     _align_text_grid(text_nodes, bp, parent_of, slide_size, shape_styles=shape_styles, host_of=host_of, locked_fields=lf)
     _deoverlap_sibling_texts(text_nodes, slide_size, bp=bp, parent_of=parent_of, locked_fields=lf)
@@ -5448,6 +5741,12 @@ def _finalize_layout(
     _fit_nonwrapping_single_line_texts(measured, slide_size, locked_fields=lf)
     _lock_measured_font_sizes(measured, bp, parent_of, lf)
 
+    for node in text_nodes:
+        if node['id'] in shell_slots:
+            node['bbox'], max_pt = shell_slots[node['id']]
+            node['font']['size_pt'] = min(node['font']['size_pt'], max_pt)
+            for paragraph in node.get('paragraphs', []):
+                paragraph['font']['size_pt'] = node['font']['size_pt']
     if source_rgb is not None:
         src_lab = rgb_to_lab(source_rgb)
         sh_by_id_mc = {s.id: s for s in bp.shapes}
@@ -5456,7 +5755,11 @@ def _finalize_layout(
             enc_style = shape_styles.get(pid) if pid else None
             enc_sh = sh_by_id_mc.get(pid) if pid else None
             runs = _detect_multicolor_runs(
-                source_rgb, tn, enc_style, src_lab=src_lab,
+                source_rgb,
+                tn,
+                enc_style,
+                src_lab=src_lab,
+                fg_ink_mask=(measured.get('masks') or {}).get('fg_ink_union'),
                 enclosing_bbox=(enc_sh.bbox if enc_sh is not None else None),
             )
             if runs and 'paragraphs' not in tn and '\n' not in tn['text']:
@@ -5634,6 +5937,17 @@ def solve_style_and_layout(
                     s.corner_radius_px = p_anc.corner_radius_px
         else:
             s.bbox = orig_bb
+        if (
+            s.bbox_source == 'vlm_fallback'
+            and s.role in ('header_pill', 'section_tag', 'banner')
+            and not _is_locked(lf, s.id, 'bbox')
+            and s.fill_mode != 'none'
+        ):
+            grounded = dark_banner_surface_bbox(src_lab, s.bbox)
+            if grounded != s.bbox and measure_boundary_de2000(
+                src_lab, grounded, local_masks.get('fg_ink_union')
+            ) > measure_boundary_de2000(src_lab, s.bbox, local_masks.get('fg_ink_union')):
+                s.bbox = grounded
         source_bboxes[s.id] = list(s.bbox)
 
     for va in bp.visual_assets:
@@ -6061,6 +6375,23 @@ def solve_style_and_layout(
     shape_by_id = {s.id: s for s in bp.shapes}
     parent_of = _resolve_shape_children(bp.shapes, bp.visual_assets, bp.text_blocks)
     host_of = _resolve_unified_host_dag(bp.shapes, bp.visual_assets, bp.text_blocks, parent_of=parent_of)
+    shells = _preserved_scenery_shells(src_rgb, src_lab, bp, parent_of, shape_styles, decorations, fg_ink_mask)
+    shell_shapes = [s for s in bp.shapes if s.id in shells]
+    for block in bp.text_blocks:
+        if block.parent_id in shells:
+            host_of[block.id] = parent_of[block.id] = block.parent_id
+    for asset in bp.visual_assets:
+        if asset.asset_kind != 'icon' or asset.parent_id or parent_of.get(asset.id):
+            continue
+        ax, ay, aw, ah = asset.bbox
+        adjacent = [
+            s
+            for s in shell_shapes
+            if abs((ay + ah / 2) - (s.bbox[1] + s.bbox[3] / 2)) <= 0.55 * s.bbox[3]
+            and max(s.bbox[0] - ax - aw, ax - s.bbox[0] - s.bbox[2]) <= 24
+        ]
+        if len(adjacent) == 1:
+            host_of[asset.id] = parent_of[asset.id] = adjacent[0].id
     latin_font, ea_font = _pick_fonts(fonts_copy)
     accent_bar_shapes = _collect_accent_bars(bp.shapes)
     photo_ids = {a.id for a in bp.visual_assets if a.asset_kind == 'photo'}
@@ -6077,31 +6408,47 @@ def solve_style_and_layout(
         enc_shape = shape_by_id.get(pid) if pid else None
         enc_style = shape_styles.get(pid) if pid else None
         same_parent_peers, _ = _collect_sibling_obstacles_for_text(tb, pid, enc_shape, host_of, parent_of, bp)
+        if pid in shells:
+            same_parent_peers.extend(
+                a.bbox for a in bp.visual_assets if a.asset_kind in ('photo', 'embedded_ui', 'icon')
+            )
         t_count = text_counts_by_parent.get(pid or '', 1)
         sole_in_card = bool(enc_shape is not None and enc_shape.role == 'card' and t_count == 1 and not same_parent_peers)
-        text_nodes.append(_calibrate_text_block(
-            src_rgb,
-            src_lab,
-            fg_ink_mask,
-            tb,
-            ocr_by_id,
-            enc_shape,
-            enc_style,
-            same_parent_peers,
-            accent_bar_shapes,
-            (w_img, h_img),
-            latin_font,
-            ea_font,
-            font_faces=fonts_copy.get('fonts', []),
-            host_of=host_of,
-            shape_by_id=shape_by_id,
-            shape_styles=shape_styles,
-            photo_ids=photo_ids,
-            theme=pack.theme,
-            sole_text_in_card=sole_in_card,
-            text_count_in_parent=t_count,
-            locked_fields=lf,
-        ))
+        text_nodes.append(
+            _calibrate_text_block(
+                src_rgb,
+                src_lab,
+                fg_ink_mask,
+                tb,
+                ocr_by_id,
+                enc_shape,
+                enc_style,
+                same_parent_peers,
+                accent_bar_shapes,
+                (w_img, h_img),
+                latin_font,
+                ea_font,
+                font_faces=fonts_copy.get('fonts', []),
+                host_of=host_of,
+                shape_by_id=shape_by_id,
+                shape_styles=shape_styles,
+                photo_ids=photo_ids,
+                theme=pack.theme,
+                preserved_shell=pid in shells,
+                gutter_icons=[
+                    a.bbox
+                    for a in bp.visual_assets
+                    if a.asset_kind == 'icon'
+                    and max(a.bbox[2:]) >= 18
+                    and tb.bbox[0] - 80 <= a.bbox[0]
+                    and a.bbox[0] + a.bbox[2] <= tb.bbox[0] + 20
+                    and min(tb.bbox[1] + tb.bbox[3], a.bbox[1] + a.bbox[3]) > max(tb.bbox[1], a.bbox[1])
+                ],
+                sole_text_in_card=sole_in_card,
+                text_count_in_parent=t_count,
+                locked_fields=lf,
+            )
+        )
 
     # Deduplicate tiny VLM-emitted bullet-dot icon assets against native <a:buChar> paragraphs
     bullet_dot_drop_ids: set[str] = set()
@@ -6115,7 +6462,7 @@ def solve_style_and_layout(
         for va in bp.visual_assets:
             if va.asset_kind != 'icon' or va.id.startswith('va_dd_'):
                 continue
-            if va.bbox[2] <= 42.0 and va.bbox[3] <= 34.0:
+            if va.bbox[2] <= 18.0 and va.bbox[3] <= 18.0:
                 vx0, vy0, vw, vh = [float(v) for v in va.bbox]
                 in_gutter_x = (sx0 - 48.0) <= vx0 and (vx0 + vw) <= (sx0 + 12.0)
                 ov_y_dot = min(sy0 + sh_d + 8.0, vy0 + vh) - max(sy0 - 4.0, vy0)
@@ -6136,6 +6483,7 @@ def solve_style_and_layout(
         'text_nodes': text_nodes,
         'text_styles': _sync_text_styles_dict(text_nodes),
         'source_bboxes': source_bboxes,
+        'preserved_shell_shape_ids': shells,
         'shape_recon_suspect': shape_recon_suspect,
         'decorations': decorations,
         'masks': local_masks,

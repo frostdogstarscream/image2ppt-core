@@ -836,6 +836,60 @@ def sanitize_blueprint(
                 or (s.role == 'subcard' and max(sw, sh_s) <= 115.0 and 0.62 <= (sw / max(1.0, sh_s)) <= 1.60)
                 or (s.role in ('section_tag', 'accent_bar') and min(sw, sh_s) <= 18.0)
             )
+            if (
+                (
+                    (s.bbox_source == 'vlm_fallback' and not s.anchor_id)
+                    or (s.fill_mode == 'none' and bp.background.mode == 'scenery_cleanplate')
+                )
+                and not s.stroke_color
+                and s.role in ('subcard', 'header_pill')
+            ):
+                area = sw * sh_s
+                containers = [
+                    outer
+                    for outer in bp.shapes
+                    if outer.id != s.id
+                    and outer.role in ('card', 'banner', 'subcard', 'outer_group_frame')
+                    and outer.bbox[2] * outer.bbox[3] > area
+                    and _inter_area(s.bbox, outer.bbox) >= 0.80 * area
+                ]
+                wraps_text = any(tb.parent_id == s.id or _center_in(tb.bbox, s.bbox) for tb in bp.text_blocks)
+                if wraps_text and s.fill_mode == 'none' and bp.background.mode == 'scenery_cleanplate':
+                    from .style_measure import _ridge_outline
+
+                    if not _ridge_outline(src_rgb, excl_for_pads, s):
+                        dropped_parent_map[s.id] = s.parent_id
+                        continue
+                if wraps_text and (containers or bp.background.mode == 'scenery_cleanplate'):
+                    x, y, bw, bh = (round(v) for v in s.bbox)
+
+                    def samples(box):
+                        bx, by, ww, hh = (round(v) for v in box)
+                        roi = np.s_[max(0, by) : max(0, min(h, by + hh)), max(0, bx) : max(0, min(w, bx + ww))]
+                        return src_lab[roi][~excl_for_pads[roi]]
+
+                    interior = samples(s.bbox)
+                    strips = [
+                        [x - 12, y, 8, bh],
+                        [x + bw + 4, y, 8, bh],
+                        [x, y - 12, bw, 8],
+                        [x, y + bh + 4, bw, 8],
+                    ]
+                    exterior = np.concatenate([samples(r) for r in strips])
+                    if min(len(interior), len(exterior)) >= 12:
+                        step = measure_boundary_de2000(src_lab, s.bbox, excl_for_pads)
+                        inside = np.median(interior, axis=0)
+                        parent = min(containers, key=lambda q: q.bbox[2] * q.bbox[3], default=None)
+                        redundant = False
+                        if s.role == 'subcard' and parent and parent.role == 'card' and step < 4.2:
+                            card_pixels = samples(parent.bbox)
+                            redundant = (
+                                len(card_pixels) >= 12
+                                and delta_e_cie2000(inside, np.median(card_pixels, axis=0)) <= 3.8
+                            )
+                        if redundant or (step < 3.8 and delta_e_cie2000(inside, np.median(exterior, axis=0)) < 4):
+                            dropped_parent_map[s.id] = s.parent_id or (parent.id if parent else None)
+                            continue
             if s.bbox_source == 'vlm_fallback' and not s.anchor_id and is_small_pad:
                 bde = measure_boundary_de2000(src_lab, s.bbox, excl_for_pads, is_ellipse=(s.geometry == 'ellipse'))
                 if bde < 4.5 and not (s.geometry == 'ellipse' and has_visible_ellipse_surface(src_lab, s.bbox, excl_for_pads)):

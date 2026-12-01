@@ -277,6 +277,12 @@ def _run_stage3_clean_canvas(
             decorations=measured.get('decorations'),
             extra_erase_mask=extra_erase_mask,
             confirmed_asset_ids=confirmed_asset_ids,
+            preserved_shell_shape_ids=set(
+                asset_bundle.preserved_shell_shape_ids
+                if asset_bundle is not None
+                else measured.get('preserved_shell_shape_ids', ())
+            ),
+            extracted_assets=asset_bundle.assets if asset_bundle else (),
             suppressed_shape_ids=suppressed_shape_ids,
             out_filename=out_fname,
         )
@@ -301,6 +307,12 @@ def _run_stage3_clean_canvas(
             decorations=measured.get('decorations'),
             extra_erase_mask=extra_erase_mask,
             confirmed_asset_ids=confirmed_asset_ids,
+            preserved_shell_shape_ids=set(
+                asset_bundle.preserved_shell_shape_ids
+                if asset_bundle is not None
+                else measured.get('preserved_shell_shape_ids', ())
+            ),
+            extracted_assets=asset_bundle.assets if asset_bundle else (),
             suppressed_shape_ids=suppressed_shape_ids,
             out_filename=out_fname,
         )
@@ -497,7 +509,7 @@ def _compute_foreground_footprint(
     fp = np.zeros((h, w), dtype=bool)
     bp: NativeSlideBlueprint = measured['blueprint']
     bundle = normalize_asset_bundle(asset_bundle, measured)
-    sup_s = set(bundle.suppressed_shape_ids)
+    sup_s = set(bundle.suppressed_shape_ids) | set(bundle.preserved_shell_shape_ids)
     sup_t = set(bundle.suppressed_text_ids)
     src_bbs = _extracted_source_boxes(measured, bundle)
 
@@ -509,7 +521,9 @@ def _compute_foreground_footprint(
         if x1 > x0 and y1 > y0:
             fp[y0:y1, x0:x1] = True
 
-    for record in measured.get('decorations', {}).values():
+    for sid, record in measured.get('decorations', {}).items():
+        if sid in bundle.preserved_shell_shape_ids:
+            continue
         if 'roi_bbox' in record:
             x,y,rw,rh = record['roi_bbox']
             fp[y:y+rh,x:x+rw] |= record['local_bool_mask']
@@ -581,6 +595,16 @@ def refresh_clean_background_incremental(
     newly_erased = new_fp & (~old_fp)
     uncovered = old_fp & (~new_fp)
     delta_mask = newly_erased | uncovered
+    shell_changes = set(pass1_bundle.preserved_shell_shape_ids) ^ set(cand_bundle.preserved_shell_shape_ids)
+    shell_region = np.zeros_like(delta_mask)
+    for state in (pass1_measured, cand_measured):
+        for shape in state['blueprint'].shapes:
+            if shape.id in shell_changes:
+                x, y, width, height = shape.bbox
+                shell_region[
+                    max(0, int(y)) : max(0, math.ceil(y + height)), max(0, int(x)) : max(0, math.ceil(x + width))
+                ] = True
+    delta_mask |= shell_region
     for sid in pass1_measured.get('decorations', {}).keys() | cand_measured.get('decorations', {}).keys():
         old = pass1_measured.get('decorations', {}).get(sid, {})
         new = cand_measured.get('decorations', {}).get(sid, {})
@@ -645,7 +669,7 @@ def refresh_clean_background_incremental(
             out_arr = p1_arr.copy()
             out_arr[blend_region] = c_arr[blend_region]
             if master_plate is not None and master_plate.shape == (h, w, 3):
-                restore_m = uncovered & (~new_fp)
+                restore_m = uncovered & (~new_fp) & ~shell_region
                 if master_valid is not None and master_valid.shape == (h, w):
                     restore_m &= master_valid
                 if restore_m.any():
@@ -679,6 +703,17 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
                 measured['decorations'][shape.id] = _style_measure_mod.measure_decoration(
                     source, shape, measured['blueprint'], ink, measured['shape_styles'][shape.id]
                 )
+    # Individually accepted groups can combine two separately budgeted selections.
+    bundle = state['asset_bundle']
+    if bundle.preserved_shell_shape_ids:
+        source = page['source_rgb']
+        bundle.preserved_shell_shape_ids = _style_measure_mod._preserved_scenery_shells(
+            source, rgb_to_lab(source), measured['blueprint'], measured['parent_of'],
+            measured['shape_styles'], measured.get('decorations', {}),
+            (measured.get('masks') or {}).get('fg_ink_mask'),
+            eligible_ids=set(bundle.preserved_shell_shape_ids),
+        )
+        measured['preserved_shell_shape_ids'] = list(bundle.preserved_shell_shape_ids)
     bg, _ = refresh_clean_background_incremental(
         page['source_rgb'], base['measured'], base['asset_bundle'], base['bg_result'],
         state['measured'], state['asset_bundle'], ocr_lines, wdir,

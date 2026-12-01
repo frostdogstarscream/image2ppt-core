@@ -102,6 +102,7 @@ def clone_measured_state(measured: dict) -> dict:
         elif k == '_asset_bundle' and isinstance(v, AssetBundle):
             out[k] = AssetBundle(
                 assets=[_clone_asset_record(a) for a in v.assets],
+                preserved_shell_shape_ids=list(v.preserved_shell_shape_ids),
                 suppressed_shape_ids=list(v.suppressed_shape_ids),
                 suppressed_text_ids=list(v.suppressed_text_ids),
                 discovered_dividers=[d.model_copy(deep=True) for d in v.discovered_dividers],
@@ -128,6 +129,7 @@ def normalize_asset_bundle(
     if isinstance(cand, AssetBundle):
         return AssetBundle(
             assets=[_clone_asset_record(a) for a in cand.assets],
+            preserved_shell_shape_ids=list(cand.preserved_shell_shape_ids),
             suppressed_shape_ids=list(cand.suppressed_shape_ids),
             suppressed_text_ids=list(cand.suppressed_text_ids),
             discovered_dividers=[
@@ -135,6 +137,7 @@ def normalize_asset_bundle(
                 for d in cand.discovered_dividers
             ],
         )
+    measured_shells = (measured or {}).get('preserved_shell_shape_ids', ())
     if isinstance(cand, dict):
         divs = []
         for d in cand.get('discovered_dividers', []) or []:
@@ -144,13 +147,21 @@ def normalize_asset_bundle(
                 divs.append(NativeShapeSpec.model_validate(d))
         return AssetBundle(
             assets=[_clone_asset_record(a) for a in (cand.get('assets') or [])],
-            suppressed_shape_ids=[str(x) for x in (cand.get('suppressed_shape_ids') or cand.get('solid_fallbacks') or [])],
-            suppressed_text_ids=[str(x) for x in (cand.get('suppressed_text_ids') or cand.get('suppressed_tids') or [])],
+            preserved_shell_shape_ids=list(cand.get('preserved_shell_shape_ids', measured_shells)),
+            suppressed_shape_ids=[
+                str(x) for x in (cand.get('suppressed_shape_ids') or cand.get('solid_fallbacks') or [])
+            ],
+            suppressed_text_ids=[
+                str(x) for x in (cand.get('suppressed_text_ids') or cand.get('suppressed_tids') or [])
+            ],
             discovered_dividers=divs,
         )
     if isinstance(cand, list):
-        return AssetBundle(assets=[_clone_asset_record(a) for a in cand if isinstance(a, dict)])
-    return AssetBundle()
+        return AssetBundle(
+            assets=[_clone_asset_record(a) for a in cand if isinstance(a, dict)],
+            preserved_shell_shape_ids=list(measured_shells),
+        )
+    return AssetBundle(preserved_shell_shape_ids=list(measured_shells))
 
 
 def _lab_otsu_fg_bg(crop_lab: np.ndarray) -> tuple[float, float, np.ndarray]:
@@ -259,7 +270,7 @@ def compute_sibling_overlaps(
     parent_of: dict[str, str] = measured.get('parent_of') or {}
     host_of: dict[str, str] = measured.get('host_of') or {}
     bundle = normalize_asset_bundle(asset_bundle, measured)
-    sup_shapes = set(bundle.suppressed_shape_ids)
+    sup_shapes = set(bundle.suppressed_shape_ids) | set(bundle.preserved_shell_shape_ids)
     sup_texts = set(bundle.suppressed_text_ids)
 
     active_ids = None if ir is None else {n['id'] for n in ir.get('nodes', ())}
@@ -610,7 +621,11 @@ def _office_card_overflows(measured, office_lines, pack):
     if not office_lines or pack is None:
         return {}
     blueprint = measured['blueprint']
-    cards = {s.id: s.bbox for s in blueprint.shapes if s.role in ('card', 'subcard')}
+    cards = {
+        s.id: s.bbox
+        for s in blueprint.shapes
+        if s.role in ('card', 'subcard') and s.id not in measured.get('preserved_shell_shape_ids', ())
+    }
     source = {ln.id: ln.clean_bbox for ln in pack.ocr_lines}
     parents = measured.get('parent_of') or {}
     overflows = {}
@@ -708,7 +723,7 @@ def evaluate_regional_gate(
     max_ch_diff = abs_diff_rgb.max(axis=2)
     global_mae = float(mae_map.mean())
 
-    sup_shapes = set(bundle.suppressed_shape_ids)
+    sup_shapes = set(bundle.suppressed_shape_ids) | set(bundle.preserved_shell_shape_ids)
     sup_texts = set(bundle.suppressed_text_ids)
     raw_regions: list[FailingRegion] = []
     reg_seq = 1
@@ -1160,7 +1175,7 @@ def composite_local_preview(
     bp: NativeSlideBlueprint = measured['blueprint']
     styles: dict[str, dict] = measured.get('shape_styles') or {}
     bundle = normalize_asset_bundle(asset_bundle, measured)
-    sup_s = set(bundle.suppressed_shape_ids)
+    sup_s = set(bundle.suppressed_shape_ids) | set(bundle.preserved_shell_shape_ids)
     sup_t = set(bundle.suppressed_text_ids)
 
     for s in list(bp.shapes) + list(bundle.discovered_dividers):
@@ -1226,7 +1241,7 @@ def _unpack_state(state: dict) -> tuple[dict, AssetBundle, dict | None, dict | N
 def _collect_object_inventory(measured: dict, bundle: AssetBundle) -> dict[str, dict]:
     bp: NativeSlideBlueprint = measured['blueprint']
     styles: dict[str, dict] = measured.get('shape_styles') or {}
-    sup_s = set(bundle.suppressed_shape_ids)
+    sup_s = set(bundle.suppressed_shape_ids) | set(bundle.preserved_shell_shape_ids)
     sup_t = set(bundle.suppressed_text_ids)
     inv: dict[str, dict] = {}
 
@@ -1595,6 +1610,8 @@ def _merge_accepted_groups_into_state(
 
     merged_bundle = AssetBundle(
         assets=merged_assets,
+        preserved_shell_shape_ids=[s for s in b1_orig.preserved_shell_shape_ids if s not in accepted_ids]
+        + [s for s in b2_orig.preserved_shell_shape_ids if s in accepted_ids],
         suppressed_shape_ids=list(dict.fromkeys(sup_s_merged)),
         suppressed_text_ids=list(dict.fromkeys(sup_t_merged)),
         discovered_dividers=divs_merged,
@@ -1605,6 +1622,7 @@ def _merge_accepted_groups_into_state(
         elif oid not in active_all_ids:
             m_merged.get('source_bboxes', {}).pop(oid, None)
 
+    m_merged['preserved_shell_shape_ids'] = list(merged_bundle.preserved_shell_shape_ids)
     m_merged['_asset_bundle'] = merged_bundle
     m_merged['extracted_assets'] = merged_assets
 
@@ -1761,7 +1779,11 @@ def verify_and_merge_patch_groups(
         return live
 
     lost_assets = live_assets(ir1, b1) - live_assets(ir2, b2)
-    active_shapes = {s.id for s in m2['blueprint'].shapes if s.id not in b2.suppressed_shape_ids}
+    active_shapes = {
+        s.id
+        for s in m2['blueprint'].shapes
+        if s.id not in b2.suppressed_shape_ids and s.id not in b2.preserved_shell_shape_ids
+    }
     lost_assets = {aid for aid in lost_assets if not (aid.startswith('va_solid_') and aid[9:] in active_shapes)}
     inventory1 = _collect_object_inventory(m1, b1)
     inventory2 = _collect_object_inventory(m2, b2)

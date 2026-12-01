@@ -510,6 +510,7 @@ class AssetBundle(BaseModel):
     model_config = ConfigDict(extra='ignore')
 
     assets: list[dict] = Field(default_factory=list)
+    preserved_shell_shape_ids: list[str] = Field(default_factory=list)
     suppressed_shape_ids: list[str] = Field(default_factory=list)
     suppressed_text_ids: list[str] = Field(default_factory=list)
     discovered_dividers: list[NativeShapeSpec] = Field(default_factory=list)

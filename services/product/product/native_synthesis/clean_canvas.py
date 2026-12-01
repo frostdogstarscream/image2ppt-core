@@ -1079,6 +1079,8 @@ def build_clean_background(
     extra_erase_mask: np.ndarray | None = None,
     confirmed_asset_ids: set[str] | None = None,
     suppressed_shape_ids: set[str] | None = None,
+    preserved_shell_shape_ids: set[str] | None = None,
+    extracted_assets: Sequence[dict] = (),
     out_filename: str = 'bg-clean.png',
 ) -> dict:
     """Build native background color or clean deterministic background PNG without UI/text."""
@@ -1121,6 +1123,8 @@ def build_clean_background(
 
     # Build rough foreground seed union so local background estimators ignore sibling objects
     all_seed_union = np.zeros((h, w), dtype=bool)
+    shells = set(preserved_shell_shape_ids or ())
+    sup_shapes = set(suppressed_shape_ids or ())
     shape_u_boxes: dict[str, list[float]] = {}
     asset_u_boxes: dict[str, list[float]] = {}
     for s in blueprint.shapes:
@@ -1140,7 +1144,8 @@ def build_clean_background(
             if len(matches) == 1:
                 ub = list(matches[0])
         shape_u_boxes[s.id] = ub
-        _mask_bbox(all_seed_union, ub, pad=8)
+        if s.id not in shells:
+            _mask_bbox(all_seed_union, ub, pad=8)
     for a in blueprint.visual_assets:
         ub = _get_source_union_box(a.id, a.bbox, getattr(a, 'anchor_id', None), getattr(a, 'merge_anchor_ids', ()))
         if a.asset_kind == 'logo':
@@ -1174,19 +1179,39 @@ def build_clean_background(
         if right > left and bottom > top:
             owners[top:bottom, left:right] += 1
 
-    for box in shape_u_boxes.values():
-        count_owner(box)
+    opaque_boxes = []
+    for s in blueprint.shapes:
+        style = shape_styles.get(s.id) or {}
+        opaque = (
+            s.id not in sup_shapes
+            and s.id not in shells
+            and s.fill_mode != 'none'
+            and style.get('fill', s.fill_color) != 'none'
+            and style.get('fill_opacity', s.fill_opacity) >= 0.98
+            and all(
+                stop.get('opacity', 1.0) >= 0.98 for stop in (style.get('fill_gradient') or {}).get('stops', [])
+            )
+            and s.geometry != 'line'
+        )
+        if opaque:
+            opaque_boxes.append(s.bbox)
+
+    for sid, box in shape_u_boxes.items():
+        if sid not in shells:
+            count_owner(box)
     for aid, box in asset_u_boxes.items():
         if confirmed_asset_ids is None or aid in confirmed_asset_ids or f'svec-{aid}' in confirmed_asset_ids:
             count_owner(box)
-        else:
+        elif not any(_inter_area(box, ob) >= 0.8 * box[2] * box[3] for ob in opaque_boxes):
             _mask_bbox(global_protect_mask, box, pad=2)
     for text in blueprint.text_blocks:
         if not text.intrinsic:
             count_owner(text.bbox)
     known_core = owners > 0
     decoration_mask = np.zeros_like(known_core)
-    for record in (decorations or {}).values():
+    for sid, record in (decorations or {}).items():
+        if sid in shells:
+            continue
         if 'roi_bbox' in record:
             x, y, rw, rh = record['roi_bbox']
             decoration_mask[y : y + rh, x : x + rw] |= record['local_bool_mask']
@@ -1201,11 +1226,53 @@ def build_clean_background(
         known_core=known_core,
     )
 
+    icon_repairs = []
+    extracted_by_id = {a['id']: a for a in extracted_assets}
+    shell_asset_support = {}
     # 1. Erase ONLY confirmed extracted visual assets (NEVER erase unextracted icons/spheres/photos!)
     for a in blueprint.visual_assets:
         if confirmed_asset_ids is not None and a.id not in confirmed_asset_ids and f'svec-{a.id}' not in confirmed_asset_ids:
             continue
         ub = asset_u_boxes[a.id]
+        if a.asset_kind in ('icon', 'hero_cutout') and any(
+            _inter_area(ub, [x - 24, y, width + 48, height]) > 0
+            for sid in shells
+            if sid in shape_u_boxes
+            for x, y, width, height in [shape_u_boxes[sid]]
+        ):
+            extracted = extracted_by_id.get(a.id, {})
+            path = out_root / extracted.get('path', '')
+            if path.is_file():
+                ax, ay, aw, ah = map(round, extracted['bbox'])
+                with Image.open(path) as png:
+                    alpha = np.array(png.convert('RGBA').resize((aw, ah)).getchannel('A')) >= 12
+                support = np.zeros_like(erase_mask)
+                bx, by, ex, ey = max(0, ax), max(0, ay), min(w, ax + aw), min(h, ay + ah)
+                if bx < ex and by < ey:
+                    support[by:ey, bx:ex] = alpha[by - ay : ey - ay, bx - ax : ex - ax]
+                support = cv2.dilate(support.astype('uint8'), np.ones((3, 3), np.uint8)).astype(bool)
+            else:
+                support = _expand_footprint_and_shadow(
+                    src_rgb,
+                    src_lab,
+                    ub,
+                    all_seed_union,
+                    **protection,
+                    grow_x=6,
+                    grow_y=6,
+                    shadow_sweep_px=0,
+                    base_pad=3,
+                )
+                support &= _compute_scenic_text_halo_mask(src_rgb, src_lab, ub, ub[3], blocked=global_protect_mask)
+            shell_asset_support[a.id] = support
+            support &= ~global_protect_mask
+            erase_mask |= support
+            iy, ix = np.where(support)
+            if ix.size and a.asset_kind == 'icon':
+                x, y = int(ix.min()), int(iy.min())
+                w_icon, h_icon = int(np.ptp(ix)) + 1, int(np.ptp(iy)) + 1
+                icon_repairs.append(([x, y, w_icon, h_icon], None, support[y : y + h_icon, x : x + w_icon].copy()))
+            continue
         if a.asset_kind == 'logo':
             erase_mask |= _expand_footprint_and_shadow(
                 src_rgb, src_lab, ub, all_seed_union, **protection,
@@ -1220,8 +1287,9 @@ def build_clean_background(
             )
 
     # 2. Erase emitted native/suppressed shapes (including semi_transparent cards/pills at y >= 0.84*h) with CC + 28px shadow sweep
-    sup_shapes = suppressed_shape_ids or set()
     for s in blueprint.shapes:
+        if s.id in shells:
+            continue
         # Note: suppressed childless badges (`solid_badge_fallback`) had their owning PNG in `confirmed_asset_ids` -> safe to erase!
         ub = shape_u_boxes[s.id]
         is_pill_or_badge = s.role in ('header_pill', 'banner', 'section_tag', 'circle_badge', 'arrow_tag', 'connector_arrow', 'subcard', 'dropdown_box')
@@ -1259,24 +1327,18 @@ def build_clean_background(
     scenic_records = []
     scenic_mask = np.zeros_like(erase_mask)
     blocked_text = global_protect_mask | untouched_scenery
-    opaque_boxes = []
     for s in blueprint.shapes:
-        style = shape_styles.get(s.id) or {}
-        opaque = (
-            s.id not in sup_shapes
-            and s.fill_mode != 'none'
-            and style.get('fill', s.fill_color) != 'none'
-            and style.get('fill_opacity', s.fill_opacity) >= 0.98
-            and all(stop.get('opacity', 1.0) >= 0.98 for stop in (style.get('fill_gradient') or {}).get('stops', []))
-            and s.geometry != 'line'
-        )
-        if opaque:
-            opaque_boxes.append(s.bbox)
+        if s.id in shells:
+            continue
+        if s.bbox in opaque_boxes:
             _mask_bbox(blocked_text, shape_u_boxes[s.id], pad=0)
         elif s.geometry == 'line':
             _mask_bbox(blocked_text, shape_u_boxes[s.id], pad=1)
-    for box in asset_u_boxes.values():
-        _mask_bbox(blocked_text, box, pad=0)
+    for aid, box in asset_u_boxes.items():
+        if aid in shell_asset_support:
+            blocked_text |= shell_asset_support[aid]
+        else:
+            _mask_bbox(blocked_text, box, pad=0)
     for intrinsic in blueprint.text_blocks:
         if intrinsic.intrinsic:
             _mask_bbox(blocked_text, intrinsic.bbox, pad=2)
@@ -1387,6 +1449,15 @@ def build_clean_background(
     # Donor feathering and model dilation can also reach beyond erase_mask.
     preserve = ~erase_mask | untouched_scenery | global_protect_mask
     work[preserve] = src_rgb[preserve]
+    _repair_under_text_residuals(
+        work,
+        src_lab,
+        icon_repairs,
+        erase_mask,
+        global_protect_mask | untouched_scenery,
+        all_seed_union,
+        lama_client,
+    )
     _repair_under_text_residuals(work, src_lab, scenic_records, erase_mask, blocked_text, all_seed_union, lama_client)
     rel_out = Path(out_filename)
     bg_file = out_root / rel_out

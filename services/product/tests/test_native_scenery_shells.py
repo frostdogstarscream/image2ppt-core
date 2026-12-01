@@ -1,0 +1,217 @@
+"""Pixel fixtures for scenery shells, native text ownership, and extracted icons."""
+
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from product.native_synthesis import asset_cutout, clean_canvas, style_measure
+from product.native_synthesis.blueprint import sanitize_blueprint
+from product.native_synthesis.contracts import CVAnchorPack, NativeSlideBlueprint
+from product.native_synthesis.cv_anchors import rgb_to_lab
+
+
+def test_invisible_wrappers_remap_children_but_visible_outline_survives():
+    img = np.full((200, 400, 3), 235, np.uint8)
+    plan = NativeSlideBlueprint(
+        background=dict(mode='scenery_cleanplate'),
+        shapes=[
+            dict(id='outer', role='card', bbox=[20, 20, 360, 160]),
+            dict(id='slot', role='subcard', bbox=[40, 60, 240, 60], parent_id='outer', fill_mode='none'),
+            dict(
+                id='rim',
+                role='outer_group_frame',
+                bbox=[15, 15, 370, 170],
+                fill_mode='none',
+                stroke_color='112233',
+            ),
+        ],
+        text_blocks=[dict(id='title', parent_id='slot', bbox=[62, 38, 88, 18], explicit_text='Title')],
+    )
+    sanitized = sanitize_blueprint(plan, [], (400, 200), src_rgb=img)
+    assert {s.id for s in sanitized.shapes} == {'outer', 'rim'}
+    assert sanitized.text_blocks[0].parent_id == 'outer' and sanitized.text_blocks[0].bbox[1] == 38
+    style, _ = style_measure._sample_shape_style(img, sanitized.shapes[1], np.zeros((200, 400), bool))
+    assert style['fill'] == 'none' and style['line']['color'] == '112233'
+
+
+def test_shell_gate_uses_pixels_scenery_and_plate_budget():
+    shape = dict(id='sheet', role='banner', geometry='rect', bbox=[25, 30, 180, 70], fill_mode='semi_transparent')
+    plan = NativeSlideBlueprint(
+        background=dict(mode='scenery_cleanplate', scenery_keep_bboxes=[[0, 0, 240, 120]]),
+        shapes=[shape],
+        text_blocks=[dict(id='label', parent_id='sheet', bbox=[80, 60, 72, 22], explicit_text='label')],
+    )
+    img = np.full((120, 240, 3), 224, np.uint8)
+    img[30:100, 25:205, 0] = np.rint(160 + 60 * np.sin(np.arange(180) / 20))
+
+    def selected(style):
+        return style_measure._preserved_scenery_shells(
+            img, rgb_to_lab(img), plan, {'label': 'sheet'}, {'sheet': style}, {}, None
+        )
+
+    assert selected(dict(fill='EEEEEE')) == ['sheet']
+    plan.background.mode = 'solid'
+    assert selected(dict(fill='EEEEEE')) == []
+    plan.background.mode = 'scenery_cleanplate'
+    img[30:100, 25:205] = 246
+    assert selected(dict(fill='F6F6F6')) == []
+    img[30:100, 25:205] = np.linspace([201, 210, 215], [250, 250, 253], 180)
+    assert (
+        selected(dict(fill_gradient=dict(angle_deg=0, stops=[dict(color='C9D2D7'), dict(color='FAFAFD')]))) == []
+    )
+    plan.background.scenery_keep_bboxes = []
+    img[:] = np.random.default_rng(1).integers(0, 255, img.shape, dtype=np.uint8)
+    assert selected(dict(fill='EEEEEE')) == []
+
+
+def test_preserved_shell_is_cleaned_only_at_glyphs(tmp_path):
+    img = np.full((140, 260, 3), 206, np.uint8)
+    img[30:110, 40:220] = (209, 223, 240)
+    cv2.rectangle(img, (40, 30), (219, 109), (250, 253, 255), 2)
+    expected = img.copy()
+    img[58:78, 114:120] = (22, 38, 59)
+    plan = NativeSlideBlueprint(
+        background=dict(mode='scenery_cleanplate'),
+        shapes=[dict(id='surface', role='card', bbox=[40, 30, 180, 80])],
+        text_blocks=[dict(id='label', parent_id='surface', bbox=[110, 55, 16, 26], explicit_text='I')],
+    )
+    clean_canvas.build_clean_background(img, plan, {}, [], tmp_path, preserved_shell_shape_ids={'surface'})
+    clean = np.array(Image.open(tmp_path / 'bg-clean.png'))
+    assert np.abs(clean.astype(int) - expected).max() <= 4
+    assert np.array_equal(clean[29:34], expected[29:34])
+
+
+def test_surface_contrast_blocks_pale_runs_and_preserves_real_accent():
+    for accent, visible in [([226, 238, 248], False), ([34, 114, 243], True)]:
+        surface = [235, 241, 254]
+        img = np.full((28, 120, 3), surface, np.uint8)
+        for i in range(8):
+            img[6:23, i * 15 + 3 : i * 15 + 12] = accent if i in (3, 4) else [11, 35, 75]
+        runs = style_measure._detect_line_multicolor_runs(
+            img, rgb_to_lab(img), rgb_to_lab(surface), 'ABCXXDEF', '0B234B', False, surface_rgb=surface
+        )
+        assert bool(runs) == visible
+        if visible:
+            assert {r['color'] for r in runs} == {'2272F3', '0B234B'}
+
+
+def test_icon_limits_and_final_alpha_exclusion():
+    img = np.full((130, 160, 3), 245, np.uint8)
+    img[38:85, 50:95] = 80
+    box = [46, 32, 56, 62]
+    limits = asset_cutout._icon_clearance(box, [[42, 80, 70, 20], [40, 17, 85, 20]])
+    assert limits == {'top_limit_y': 39, 'bottom_limit_y': 78}
+    cropped = asset_cutout._expand_asset_bbox_outward_cc(img, rgb_to_lab(img), box, asset_kind='icon', **limits)
+    assert cropped[1] >= 39 and cropped[1] + cropped[3] <= 78
+    excl = np.zeros(img.shape[:2], bool)
+    excl[78:, 40:110] = True
+    rgba = np.full((64, 65, 4), 255, np.uint8)
+    result, (x, y, w, h) = asset_cutout._pad_transparent(rgba, (42, 30, 65, 64), (160, 130), text_excl=excl)
+    assert not np.any(result[..., 3][excl[y : y + h, x : x + w]])
+    assert y + h <= 82
+
+
+def test_graphical_list_keeps_three_icons_and_clears_card_backing(tmp_path):
+    img = np.full((200, 360, 3), 247, np.uint8)
+    img[20:180, 20:340] = [226, 231, 236]
+    icons = []
+    lines = []
+    for i, y in enumerate((45, 85, 125)):
+        cv2.circle(img, (55, y + 12), 13, (24, 110, 158), -1)
+        icons.append(dict(id=f'icon{i}', asset_kind='icon', bbox=[40, y - 2, 30, 30], parent_id='card'))
+        lines.append(dict(id=f'l{i}', text='Item', bbox=[76, y, 52, 20], score=1))
+    plan = NativeSlideBlueprint(
+        background=dict(mode='scenery_cleanplate'),
+        shapes=[dict(id='card', role='card', geometry='rect', bbox=[20, 20, 320, 160])],
+        visual_assets=icons,
+        text_blocks=[
+            dict(
+                id='list',
+                role='bullet_list',
+                ocr_ids=[r['id'] for r in lines],
+                parent_id='card',
+                bbox=[76, 45, 52, 100],
+                is_bullet_list=True,
+            )
+        ],
+    )
+    m = style_measure.solve_style_and_layout(img, CVAnchorPack(image_size=(360, 200)), plan, lines, {})
+    assert len(m['blueprint'].visual_assets) == 3
+    assert all('bullet' not in p for p in m['text_nodes'][0].get('paragraphs', []))
+    clean_canvas.build_clean_background(
+        img, plan, {'card': {'fill': 'E2E7EC'}}, lines, tmp_path, confirmed_asset_ids=set()
+    )
+    clean = np.asarray(Image.open(tmp_path / 'bg-clean.png'))
+    assert np.min(clean[45:61, 48:59]) > 230
+
+
+def test_photo_and_icon_consensus_slots_are_parent_relative():
+    boxes = [[20, 20, 140, 150], [180, 20, 140, 150], [340, 20, 140, 150]]
+    shapes = [dict(id=f'c{i}', role='card', bbox=b) for i, b in enumerate(boxes)]
+    visuals = []
+    for i, b in enumerate(boxes):
+        visuals.extend(
+            [
+                dict(
+                    id=f'p{i}',
+                    asset_kind='photo',
+                    parent_id=f'c{i}',
+                    bbox=[b[0] + 4, 25, 132, 78 if i < 2 else 56],
+                ),
+                dict(
+                    id=f'i{i}',
+                    asset_kind='icon',
+                    parent_id=f'c{i}',
+                    bbox=[b[0] + 10, 85 if i < 2 else 78, 30 if i < 2 else 52, 30 if i < 2 else 51],
+                ),
+            ]
+        )
+    plan = NativeSlideBlueprint(shapes=shapes, visual_assets=visuals)
+    assert asset_cutout._homologous_row_slots(plan, 'photo', 0.12)['p2'] == [344, 25, 132, 78]
+    assert asset_cutout._homologous_row_slots(plan, 'icon', 0.2)['i2'] == [350, 85, 30, 30]
+
+
+def test_centered_pill_label_fits_actual_container():
+    plan = NativeSlideBlueprint(
+        shapes=[dict(id='pill', role='header_pill', geometry='rect', bbox=[20, 20, 150, 40])]
+    )
+    label = dict(
+        id='label',
+        text='Enterprise services',
+        align='center',
+        wrap=False,
+        bbox=[8, 24, 174, 32],
+        font=dict(size_pt=24),
+    )
+    measured = dict(blueprint=plan, parent_of={'label': 'pill'}, text_nodes=[label])
+    style_measure._fit_nonwrapping_single_line_texts(measured, (200, 80))
+    assert label['bbox'][0] + label['bbox'][2] / 2 == 95
+    estimate = style_measure.PX_PER_PT * label['font']['size_pt'] * style_measure._estimate_em(label['text'])
+    assert estimate + 8 <= label['bbox'][2] <= 138
+
+
+def test_suppressed_surface_groups_editable_children_without_emitting_shape(tmp_path):
+    import hashlib
+    from product.native_synthesis.contracts import AssetBundle
+    from product.native_synthesis.synthesizer import synthesize_slide_ir
+
+    img = np.full((140, 260, 3), 220, np.uint8)
+    source = tmp_path / 'source.png'
+    Image.fromarray(img).save(source)
+    lines = [dict(id=f'row{i}', text=value, bbox=[60, y, 80, 20], score=1)
+             for i, (y, value) in enumerate([(40, 'First'), (76, 'Second')])]
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'), shapes=[
+        dict(id='surface', role='card', bbox=[40, 30, 180, 80])], text_blocks=[
+        dict(id=row['id'], parent_id='surface', bbox=row['bbox'], ocr_ids=[row['id']]) for row in lines])
+    measured = style_measure.solve_style_and_layout(img, CVAnchorPack(image_size=(260, 140)), plan, lines, {})
+    bundle = AssetBundle(preserved_shell_shape_ids=['surface'])
+    ir, _ = synthesize_slide_ir(source, hashlib.sha256(source.read_bytes()).hexdigest(), (260, 140),
+                                (260, 140), measured, {'mode': 'solid', 'color': 'DCDCDC'},
+                                asset_bundle=bundle, ocr_lines=lines, out_dir=tmp_path)
+    assert {node['id'] for node in ir['nodes'] if node['type'] == 'text'} == {'row0', 'row1'}
+    assert all(node['id'] != 'surface' for node in ir['nodes'])
+    assert any(set(group['member_ids']) == {'row0', 'row1'} for group in ir['groups'])

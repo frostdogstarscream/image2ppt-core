@@ -273,6 +273,15 @@ def synthesize_slide_ir(
         eff_bundle, extracted_assets
     )
 
+    shells = set(
+        eff_bundle.preserved_shell_shape_ids
+        if isinstance(eff_bundle, AssetBundle)
+        else (
+            (eff_bundle or {}).get('preserved_shell_shape_ids', ())
+            if isinstance(eff_bundle, dict)
+            else measured.get('preserved_shell_shape_ids', ())
+        )
+    )
     # Non-mutating copies of blueprint shapes, styles, text nodes, and containment maps
     bp: NativeSlideBlueprint = measured['blueprint']
     local_shapes: list[NativeShapeSpec] = [
@@ -442,6 +451,8 @@ def synthesize_slide_ir(
         if item_kind == 'shape':
             s = shape_by_id[obj_id]
             area = float(s.bbox[2]) * float(s.bbox[3])
+            if obj_id in shells:
+                return (7, -area, float(s.bbox[1]), float(s.bbox[0]))
             if s.role == 'outer_group_frame':
                 return (0, -area, float(s.bbox[1]), float(s.bbox[0]))
             if s.role == 'divider_line' or s.geometry == 'line':
@@ -555,6 +566,13 @@ def synthesize_slide_ir(
         nonlocal z_seq
         if kind == 'shape':
             s = shape_by_id[obj_id]
+            if obj_id in shells:
+                members = [ref for ck, cid in children.get(obj_id, []) if (ref := _emit_subtree(ck, cid))]
+                if len(members) < 2:
+                    return members[0] if members else None
+                group = _alloc_group_id(f'grp-{obj_id}')
+                ir_groups.append({'id': group, 'member_ids': members})
+                return group
             st = local_shape_styles.get(s.id) or {'fill': s.fill_color or 'FFFFFF', 'fill_opacity': s.fill_opacity}
             ir_node = _shape_to_ir_node(s, st, z_seq, f'ev-{s.id}', (cw, ch))
             record = measured.get('decorations', {}).get(s.id, {})
