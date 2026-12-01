@@ -12,7 +12,7 @@ import numpy as np
 
 from ..materialize import digest, write
 from ..parallel_store import key
-from ..runtime.provider import format_vlm_error, vision_actor
+from ..runtime.provider import format_vlm_error, has_vision_model, vision_actor
 from . import style_measure as _style_measure
 from .contracts import (
     AssetPatch,
@@ -160,6 +160,11 @@ def request_one_shot_patch(
         saved = json.loads(receipt.read_text('utf-8'))
         if saved.get('status') == 'READY' and saved.get('patch'):
             return _unwrap_refinement_patch(saved['patch']), saved
+
+    if not has_vision_model(job, role='review'):
+        rec = {'status': 'SKIPPED_NO_VISION_MODEL'}
+        write(receipt, rec)
+        return RefinementPatch(verdict='PASS', notes=['review_skipped:no_vision_model']), rec
 
     actor = vision_actor(job, role='review')
     ctx = {

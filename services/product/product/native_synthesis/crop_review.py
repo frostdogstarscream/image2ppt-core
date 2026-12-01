@@ -1010,7 +1010,7 @@ def request_crop_refinement_patches(
         })
 
     import hashlib
-    model_tag = vision_actor(job, role='review').model if has_vision_model(job) else 'no_vision'
+    model_tag = vision_actor(job, role='review').model if has_vision_model(job, role='review') else 'no_vision'
     src_hash = str(pack.source_sha256 if (pack and pack.source_sha256) else hashlib.sha256(src_rgb.tobytes()).hexdigest()[:16])
     rnd_hash = hashlib.sha256(render_rgb.tobytes()).hexdigest()[:16]
     ckey = key({
@@ -1027,7 +1027,7 @@ def request_crop_refinement_patches(
         if saved.get('status') == 'READY' and saved.get('patch'):
             return _unwrap_crop_refinement_patch(saved['patch']), saved
 
-    if not has_vision_model(job):
+    if not has_vision_model(job, role='review'):
         rec = {'status': 'SKIPPED_NO_VISION_MODEL', 'clusters': [c['cluster_id'] for c in cluster_contexts]}
         write(receipt_file, rec)
         return CropRefinementPatch(verdict='PASS', notes=['crop_review_skipped:no_vision_model']), rec

@@ -68,13 +68,25 @@ class NativeWorker:
                 lama = bool(endpoint and _probe_lama_endpoint(endpoint))
         except Exception:
             pass
+        render_backend = self.config.render_backend
+        if render_backend == 'auto':
+            render_backend = 'preview'
+            if os.name == 'nt':
+                try:
+                    import win32com.client
+                    render_backend = 'office_com'
+                except ImportError:
+                    pass
+            if render_backend == 'preview' and (shutil.which('libreoffice') or shutil.which('soffice')):
+                render_backend = 'libreoffice'
         return dict(workerId=self.config.worker_id, hostname=socket.gethostname(),
-                    renderBackend='preview' if self.config.render_backend == 'auto' else self.config.render_backend,
+                    renderBackend=render_backend,
                     lamaHealthy=lama, gpuAvailable=gpu, activeJobs=self.active)
 
     def backend(self, suffix, body):
         response = self.runner.client.post(self.config.backend_url.rstrip('/') + '/ppt/internal/worker/' + suffix,
-            headers={'Authorization': 'Bearer ' + self.config.token}, json=body)
+            headers={'Authorization': 'Bearer ' + self.config.token,
+                     'X-Worker-Id': self.config.worker_id}, json=body)
         response.raise_for_status()
         payload = response.json()
         if payload.get('code') != 200:

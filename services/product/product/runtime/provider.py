@@ -504,12 +504,12 @@ def resolve_vision_spec(job=None) -> tuple[str, str, list[str], str]:
     raise VisionUnavailable('no_vision_model')
 
 
-def has_vision_model(job=None) -> bool:
+def has_vision_model(job=None, *, role: str = 'vision') -> bool:
     """Return True when a multimodal vision model is configured for image inspection."""
     from ..native_worker.key_pool_adapter import active_pool
     pool = active_pool.get()
     if pool is not None:
-        return bool(pool.keys['vision'])
+        return bool(pool.keys.get(role))
     try:
         resolve_vision_spec(job)
         return True

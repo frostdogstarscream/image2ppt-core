@@ -35,7 +35,7 @@ class Config:
         result = cls(**values)
         if result.mode not in ('pull', 'push', 'both'):
             raise ValueError('Invalid worker mode')
-        if result.render_backend not in ('auto', 'office_com', 'preview'):
+        if result.render_backend not in ('auto', 'office_com', 'libreoffice', 'preview'):
             raise ValueError('Invalid render backend')
         if not result.token:
             raise ValueError('IMAGE2PPT_WORKER_TOKEN is required')

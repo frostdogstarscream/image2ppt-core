@@ -42,7 +42,8 @@ class Runner:
         if urlsplit(address).netloc != urlsplit(self.base).netloc:
             raise ValueError('Worker file URL must use the backend origin')
         response = self.client.request(method, address,
-            headers={'Authorization': 'Bearer ' + self.config.token, **kwargs.pop('headers', {})}, **kwargs)
+            headers={**kwargs.pop('headers', {}), 'Authorization': 'Bearer ' + self.config.token,
+                     'X-Worker-Id': self.config.worker_id}, **kwargs)
         response.raise_for_status()
         return response
 

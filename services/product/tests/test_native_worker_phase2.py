@@ -77,6 +77,7 @@ def backend(tmp_path, job):
 
     def handle(request):
         assert request.headers['Authorization'] == 'Bearer test-worker-secret'
+        assert request.headers['X-Worker-Id'] == Config().worker_id
         calls.append(request.url.path)
         if request.method == 'GET':
             return httpx.Response(200, content=(tmp_path / 'previous.zip').read_bytes() if '/bundle/' in request.url.path else source)
@@ -167,3 +168,43 @@ def test_pull_push_shared_runner(tmp_path):
     worker.tick()
     assert worker.snapshot(pushed['jobKey'])['state'] == 'COMPLETE'
     assert api.post('/internal/v1/jobs', json=pushed, headers=headers).json()['state'] == 'COMPLETE'
+
+
+def test_libreoffice_config(monkeypatch):
+    monkeypatch.delenv('IMAGE2PPT_WORKER_CONFIG', raising=False)
+    monkeypatch.setenv('IMAGE2PPT_WORKER_TOKEN', 'test-worker-secret')
+    monkeypatch.setenv('IMAGE2PPT_RENDER_BACKEND', 'libreoffice')
+    assert Config.from_env().render_backend == 'libreoffice'
+
+
+def test_empty_review_keys_skip_both_review_paths(tmp_path, monkeypatch):
+    import numpy as np
+    from product.runtime.provider import has_vision_model
+    from product.native_synthesis import crop_review, one_shot_review
+    from product.native_synthesis.contracts import NativeSlideBlueprint, FailingRegion
+
+    job = spec()
+    job['modelConfig']['runVlmReview'] = True
+    job['visionKeys'] = [dict(keyId=1, fingerprint='abc', apiKey='vision-only-key')]
+    measured = dict(blueprint=NativeSlideBlueprint(), shape_styles={}, text_nodes=[])
+    source = tmp_path / 'source.png'
+    Image.new('RGB', (400, 300), 'white').save(source)
+    pixels = np.asarray(Image.open(source))
+
+    def forbidden_actor(*args, **kwargs):
+        raise AssertionError('Empty review pool must not construct an actor')
+
+    monkeypatch.setattr(crop_review, 'vision_actor', forbidden_actor)
+    monkeypatch.setattr(one_shot_review, 'vision_actor', forbidden_actor)
+    with KeyPool(job).scope():
+        assert has_vision_model()
+        assert not has_vision_model(role='review')
+        patch, receipt = one_shot_review.request_one_shot_patch(source, source, measured, tmp_path / 'one-shot')
+        assert patch.verdict == 'PASS'
+        assert receipt['status'] == 'SKIPPED_NO_VISION_MODEL'
+        patch, receipt = crop_review.request_crop_refinement_patches(
+            pixels, pixels, measured,
+            [FailingRegion(region_id='region-1', bbox=[10, 10, 50, 50])], None, tmp_path / 'crop')
+        assert patch.verdict == 'PASS'
+        assert receipt['status'] == 'SKIPPED_NO_VISION_MODEL'
+    assert measured['text_nodes'] == []
