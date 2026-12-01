@@ -10,7 +10,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from product.native_synthesis import asset_cutout, clean_canvas, style_measure
 from product.native_synthesis.blueprint import sanitize_blueprint
-from product.native_synthesis.contracts import CVAnchorPack, NativeSlideBlueprint
+from product.native_synthesis.contracts import CVAnchorPack, NativeSlideBlueprint, VisualAssetSpec
 from product.native_synthesis.cv_anchors import rgb_to_lab
 
 
@@ -315,3 +315,125 @@ def test_extracted_alpha_erases_intrinsic_badge_next_to_glass_without_touching_r
     clean = np.asarray(Image.open(tmp_path / 'bg-clean.png'))
     assert np.abs(clean.astype(int) - expected).max() <= 4
     assert np.array_equal(clean[18:20], expected[18:20])
+
+
+def test_icon_clearance_uses_dominant_axis_and_real_overlap():
+    icon = [50, 50, 60, 40]
+    for label_left in [98, 110, 123]:
+        limits = asset_cutout._icon_clearance(icon, [[label_left, 36, 70, 27]])
+        assert 'top_limit_y' not in limits and 'bottom_limit_y' not in limits
+    assert asset_cutout._icon_clearance(icon, [[52, 20, 64, 31]]) == {'top_limit_y': 53}
+    assert asset_cutout._icon_clearance(icon, [[52, 86, 64, 22]]) == {'bottom_limit_y': 84}
+
+
+def test_compact_photo_badge_recenters_outside_seed_and_preserves_white_glyph(tmp_path):
+    image = np.full((180, 280, 3), 187, np.uint8)
+    cv2.rectangle(image, (50, 80), (129, 139), (33, 111, 211), -1)
+    cv2.rectangle(image, (76, 96), (100, 119), (255, 255, 255), -1)
+    plan = NativeSlideBlueprint(
+        background=dict(mode='scenery_cleanplate'),
+        shapes=[
+            dict(id='tile', role='subcard', bbox=[50, 80, 80, 60], geometry='roundRect', stroke_color='FFFFFF')
+        ],
+        visual_assets=[
+            dict(id='photo', asset_kind='photo', bbox=[20, 20, 240, 120]),
+            dict(id='glyph', asset_kind='icon', parent_id='tile', bbox=[60, 12, 30, 20], anchor_id='stray'),
+        ],
+    )
+    bp = sanitize_blueprint(plan, [], (280, 180), src_rgb=image)
+    glyph = next(a for a in bp.visual_assets if a.id == 'glyph')
+    assert glyph.anchor_id is None and 80 <= glyph.bbox[1] <= 120
+    assets, meta = asset_cutout.extract_visual_assets(
+        image, bp, {'glyph': 'tile'}, {'tile': {'fill': '216FD3'}}, [], tmp_path, use_matting=False
+    )
+    badge = next(a for a in assets if a['id'] == 'glyph')
+    assert badge['is_composite_widget'] and 'tile' in meta['asset_bundle'].suppressed_shape_ids
+    assert badge['bbox'][2] >= 78 and badge['bbox'][3] >= 58
+    rgba = np.asarray(Image.open(tmp_path / badge['path']).convert('RGBA'))
+    assert np.all(rgba[100 - int(badge['bbox'][1]), 80 - int(badge['bbox'][0])] == 255)
+    clone = {**badge, 'id': 'replacement', 'is_composite_widget': False}
+    assert asset_cutout.duplicate_badge_icons([clone, badge], bp) == {'replacement'}
+
+
+def test_invisible_card_and_tight_translucent_text_slot_on_scenery():
+    image = np.full((150, 260, 3), 240, np.uint8)
+    plan = NativeSlideBlueprint(
+        background=dict(mode='scenery_cleanplate', scenery_keep_bboxes=[[0, 0, 260, 150]]),
+        shapes=[
+            dict(id='empty', role='card', bbox=[25, 80, 190, 45], fill_mode='none'),
+            dict(id='slot', role='card', bbox=[25, 25, 185, 40], fill_mode='semi_transparent'),
+        ],
+        text_blocks=[dict(id='title', parent_id='slot', bbox=[26, 26, 180, 38], explicit_text='Message')],
+    )
+    plan = sanitize_blueprint(plan, [], (260, 150), src_rgb=image)
+    assert 'empty' not in {s.id for s in plan.shapes}
+    assert style_measure._preserved_scenery_shells(
+        image, rgb_to_lab(image), plan, {'title': 'slot'}, {'slot': {'fill': 'F0F0F0'}}, {}, None
+    ) == ['slot']
+
+
+def test_padded_logo_keeps_wave_pixels_outside_its_alpha(tmp_path):
+    yy, xx = np.mgrid[:160, :240]
+    source = np.stack([180 + (yy + xx // 6) % 38, 194 + yy % 42, 220 + yy % 22], axis=-1).astype(np.uint8)
+    rgba = np.zeros((65, 120, 4), np.uint8)
+    rgba[20:40, 32:60] = (15, 66, 190, 255)
+    source[60:80, 72:100] = rgba[20:40, 32:60, :3]
+    Image.fromarray(rgba).save(tmp_path / 'logo.png')
+    plan = NativeSlideBlueprint(
+        background=dict(mode='scenery_cleanplate'),
+        visual_assets=[dict(id='logo', asset_kind='logo', bbox=[40, 40, 120, 65])],
+    )
+    for box in [[40, 40, 120, 65], [40, 40, 0, 65]]:
+        clean_canvas.build_clean_background(
+            source,
+            plan,
+            {},
+            [],
+            tmp_path,
+            confirmed_asset_ids={'logo'},
+            extracted_assets=[dict(id='logo', path='logo.png', bbox=box)],
+        )
+        cleaned = np.asarray(Image.open(tmp_path / 'bg-clean.png'))
+        if box[2]:
+            assert np.min(cleaned[62:78, 74:98, 0]) > 140
+            mask = np.ones(source.shape[:2], bool)
+            mask[57:83, 69:103] = False
+            assert np.array_equal(source[mask], cleaned[mask])
+
+
+def test_scenic_logo_ink_separates_light_waves_from_dark_glyphs():
+    image = np.full((100, 210, 3), 244, np.uint8)
+    cv2.line(image, (0, 66), (209, 84), (170, 223, 241), 5)
+    cv2.ellipse(image, (90, 42), (17, 12), 0, 0, 360, (16, 73, 148), 5)
+    rgba, (x, y, w, h) = asset_cutout._scenic_logo_ink(image, (10, 10, 180, 85))
+    assert y + h < 66 and x < 78 and x + w > 104
+    assert rgba[42 - y, 73 - x, 3] == 255
+
+
+def test_touching_native_panels_require_glass_or_hero_evidence():
+    source = np.full((160, 430, 3), (224, 235, 249), np.uint8)
+    shapes, labels = [], []
+    for i, (role, mode) in enumerate(
+        (('card', 'solid'), ('card', 'linear_gradient'), ('banner', 'solid'), ('section_tag', 'linear_gradient'))
+    ):
+        x = 12 + 100 * i
+        source[90:140, x : x + 100] = (246, 250, 255)
+        shapes.append(dict(id=f's{i}', role=role, bbox=[x, 90, 100, 50], fill_mode=mode))
+        labels.append(dict(id=f't{i}', parent_id=f's{i}', bbox=[x + 12, 106, 55, 15], explicit_text='Label'))
+    # Severe radial mismatch on both banners cannot justify preserving a native tag by itself.
+    yy, xx = np.indices((50, 100))
+    source[90:140, 212:312, 0] = source[90:140, 312:412, 0] = 110 + 90 * np.cos((xx**2 + yy**2) ** 0.5 / 20)
+    plan = NativeSlideBlueprint(
+        background=dict(mode='scenery_cleanplate', scenery_keep_bboxes=[[0, 0, 430, 160]]),
+        shapes=shapes,
+        text_blocks=labels,
+    )
+    styles = {s.id: dict(fill='FFFFFF') for s in plan.shapes}
+
+    def selected():
+        return set(style_measure._preserved_scenery_shells(source, rgb_to_lab(source), plan, {}, styles, {}, None))
+
+    assert selected() == set()
+    plan.shapes[3].fill_mode = 'semi_transparent'
+    plan.visual_assets.append(VisualAssetSpec(id='figure', asset_kind='hero_cutout', bbox=[212, 16, 100, 100]))
+    assert selected() == {'s2', 's3'}

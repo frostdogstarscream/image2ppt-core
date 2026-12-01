@@ -1576,6 +1576,11 @@ def _merge_accepted_groups_into_state(
             merged_assets.append(_clone_asset_record(a2))
             seen_aids.add(aid)
 
+    from .asset_cutout import duplicate_badge_icons
+
+    duplicates = duplicate_badge_icons(merged_assets, bp1, preferred=accepted_ids)
+    merged_assets = [a for a in merged_assets if a['id'] not in duplicates]
+    bp1.visual_assets = [a for a in bp1.visual_assets if a.id not in duplicates]
     sup_s_merged = [
         sid for sid in b1_orig.suppressed_shape_ids if sid not in accepted_ids
     ] + [

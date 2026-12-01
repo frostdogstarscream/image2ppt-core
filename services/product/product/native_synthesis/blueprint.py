@@ -473,6 +473,38 @@ def _trim_text_bbox_against_obstacles(
     return cur
 
 
+def _ground_compact_children(bp, anchor_by_id, w, h, locked_fields=None):
+    """Keep an explicitly owned widget glyph inside its compact host before anchor expansion."""
+    compact_hosts = {
+        s.id: s
+        for s in bp.shapes
+        if max(s.bbox[2:]) <= 180
+        and s.role in ('subcard', 'circle_badge', 'header_pill', 'section_tag', 'arrow_tag')
+    }
+    for child in (*bp.shapes, *bp.visual_assets):
+        host = compact_hosts.get(child.parent_id)
+        if host is None or 'bbox' in (locked_fields or {}).get(child.id, ()):
+            continue
+        anchors = [
+            anchor_by_id[key].source_bbox
+            for key in [child.anchor_id, *child.merge_anchor_ids]
+            if key in anchor_by_id
+        ]
+        resolved = _union_boxes(anchors, w, h) if anchors else child.bbox
+        if _inter_area(resolved, host.bbox) >= 0.20 * resolved[2] * resolved[3]:
+            if anchors and _inter_area(child.bbox, host.bbox) < 0.20 * child.bbox[2] * child.bbox[3]:
+                child.bbox = list(resolved)
+            continue
+        child.anchor_id = None
+        child.merge_anchor_ids = []
+        child.bbox_source = 'vlm_fallback'
+        if _inter_area(child.bbox, host.bbox) < 0.20 * child.bbox[2] * child.bbox[3]:
+            x, y, width, height = host.bbox
+            cw, ch = min(0.7 * width, child.bbox[2]), min(0.7 * height, child.bbox[3])
+            child.bbox = [x + (width - cw) / 2, y + (height - ch) / 2, cw, ch]
+    return compact_hosts
+
+
 def sanitize_blueprint(
     blueprint: NativeSlideBlueprint,
     ocr_lines: list[dict],
@@ -597,6 +629,7 @@ def sanitize_blueprint(
     anchor_by_id: dict[str, CVAnchor] = {
         a.id: a for a in (anchor_pack.anchors if anchor_pack else []) if a.id not in rejected_aids
     }
+    compact_hosts = _ground_compact_children(bp, anchor_by_id, w, h)
     raw_children_by_parent: dict[str, list[list[float]]] = {}
     for ch_item in (*bp.shapes, *bp.visual_assets, *bp.text_blocks):
         p_raw = getattr(ch_item, 'parent_id', None)
@@ -661,7 +694,14 @@ def sanitize_blueprint(
                 if slices_or_orphans_child and ch_bbs and not (crosses_peer or shrinks_visible_header):
                     kid_u = _union_boxes(ch_bbs, w, h)
                     exp_u = [max(0.0, kid_u[0] - 8.0), max(0.0, kid_u[1] - 6.0), min(w, kid_u[0] + kid_u[2] + 8.0) - max(0.0, kid_u[0] - 8.0), min(h, kid_u[1] + kid_u[3] + 8.0) - max(0.0, kid_u[1] - 6.0)]
-                    s.bbox = _union_boxes([orig_bb, cand_bb, exp_u], w, h)
+                    expanded = _union_boxes([orig_bb, cand_bb, exp_u], w, h)
+                    if (
+                        orig_raw_sid in compact_hosts
+                        and max(orig_bb[2:]) <= 160
+                        and any(expanded[k] > 1.35 * orig_bb[k] for k in (2, 3))
+                    ):
+                        expanded = orig_bb
+                    s.bbox = expanded
                 else:
                     s.bbox = orig_bb
             else:
@@ -831,6 +871,18 @@ def sanitize_blueprint(
         kept_shapes: list[NativeShapeSpec] = []
         for s in bp.shapes:
             sw, sh_s = s.bbox[2], s.bbox[3]
+            if (
+                s.role in ('card', 'subcard', 'header_pill')
+                and s.fill_mode == 'none'
+                and not s.stroke_color
+                and bp.background.mode == 'scenery_cleanplate'
+                and measure_boundary_de2000(src_lab, s.bbox, excl_for_pads) < 5.5
+            ):
+                from .style_measure import _ridge_outline
+
+                if not _ridge_outline(src_rgb, excl_for_pads, s):
+                    dropped_parent_map[s.id] = s.parent_id
+                    continue
             is_small_pad = (
                 s.role == 'circle_badge'
                 or (s.role == 'subcard' and max(sw, sh_s) <= 115.0 and 0.62 <= (sw / max(1.0, sh_s)) <= 1.60)

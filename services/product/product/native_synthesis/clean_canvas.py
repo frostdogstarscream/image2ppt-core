@@ -1182,6 +1182,7 @@ def build_clean_background(
             owners[top:bottom, left:right] += 1
 
     opaque_boxes = []
+    opaque_shape_ids = set()
     for s in blueprint.shapes:
         style = shape_styles.get(s.id) or {}
         opaque = (
@@ -1197,6 +1198,7 @@ def build_clean_background(
         )
         if opaque:
             opaque_boxes.append(s.bbox)
+            opaque_shape_ids.add(s.id)
 
     for sid, box in shape_u_boxes.items():
         if sid not in shells:
@@ -1236,23 +1238,29 @@ def build_clean_background(
         if confirmed_asset_ids is not None and a.id not in confirmed_asset_ids and f'svec-{a.id}' not in confirmed_asset_ids:
             continue
         ub = asset_u_boxes[a.id]
-        if a.asset_kind in ('icon', 'hero_cutout') and any(
+        near_shell = a.asset_kind in ('icon', 'hero_cutout') and any(
             _inter_area(ub, [x - 28, y - 28, width + 56, height + 56]) > 0
             for sid in shells
             if sid in shape_u_boxes
             for x, y, width, height in [shape_u_boxes[sid]]
-        ):
+        )
+        alpha = None
+        if (near_shell or bg.mode == 'scenery_cleanplate') and a.asset_kind in ('logo', 'icon', 'hero_cutout'):
             extracted = extracted_by_id.get(a.id, {})
             path = out_root / extracted.get('path', '')
             if path.is_file():
                 ax, ay, aw, ah = map(round, extracted['bbox'])
+                if aw <= 0 or ah <= 0:
+                    continue
                 with Image.open(path) as png:
-                    alpha = np.array(png.convert('RGBA').resize((aw, ah)).getchannel('A')) >= 12
+                    alpha = np.asarray(png.convert('RGBA').getchannel('A').resize((aw, ah))) >= 12
+        if near_shell or (alpha is not None and (~alpha).mean() >= 0.15):
+            if alpha is not None:
                 support = np.zeros_like(erase_mask)
                 bx, by, ex, ey = max(0, ax), max(0, ay), min(w, ax + aw), min(h, ay + ah)
                 if bx < ex and by < ey:
                     support[by:ey, bx:ex] = alpha[by - ay : ey - ay, bx - ax : ex - ax]
-                radius = 5 if a.asset_kind == 'icon' else 1
+                radius = 5 if a.asset_kind == 'icon' else 3
                 kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
                 support = cv2.dilate(support.astype('uint8'), kernel).astype(bool)
                 untouched_scenery &= ~support
@@ -1335,7 +1343,7 @@ def build_clean_background(
     for s in blueprint.shapes:
         if s.id in shells:
             continue
-        if s.bbox in opaque_boxes:
+        if s.id in opaque_shape_ids:
             _mask_bbox(blocked_text, shape_u_boxes[s.id], pad=0)
         elif s.geometry == 'line':
             _mask_bbox(blocked_text, shape_u_boxes[s.id], pad=1)

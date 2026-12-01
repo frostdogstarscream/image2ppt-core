@@ -480,6 +480,54 @@ def _unmix_fg_solid_core(
     return np.dstack([rgb_out, alpha_u8]), raw_cut
 
 
+def _scenic_logo_ink(source, box):
+    """Separate compact dark brand strokes from broad, light scenic bands in a padded crop."""
+    x, y, w, h = box
+    pad = min(32, max(8, round(h / 3)))
+    left, top = max(0, x - pad), max(0, y - pad)
+    crop = source[top : min(source.shape[0], y + h + pad), left : min(source.shape[1], x + w + pad)]
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    if np.median(gray) < 190:
+        return None
+    radius = max(6, min(22, round(min(w, h) / 5)))
+    element = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    local_light = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, element)
+    contrast = cv2.subtract(local_light, gray)
+    cores = ((contrast >= 40) & (gray < np.median(gray) - 42)).astype('uint8')
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(cores)
+    # Exclude scenery entering the observation at its edge, and structures from outside the logo.
+    candidates = []
+    for k in range(1, n):
+        cx, cy, cw, ch, count = stats[k]
+        if (
+            count < 4
+            or min(cx, cy) <= 0
+            or cx + cw >= gray.shape[1]
+            or cy + ch >= gray.shape[0]
+            or not (x <= left + cx + cw / 2 <= x + w and y - pad <= top + cy + ch / 2 <= y + h)
+        ):
+            continue
+        candidates.append(k)
+    if not candidates:
+        return None
+    main = max(candidates, key=lambda k: stats[k, cv2.CC_STAT_AREA])
+    mx, my, mw, mh, _ = stats[main]
+    near = max(mw, mh) * 0.35
+    group = [
+        k
+        for k in candidates
+        if _inter_area_box(stats[k, :4], [mx - near, my - near, mw + 2 * near, mh + 2 * near]) > 0
+    ]
+    core = np.isin(labels, group).astype('uint8')
+    if core.sum() < 40 or core.sum() > 0.48 * gray.size:
+        return None
+    fringe = cv2.dilate(core, np.ones((5, 5), np.uint8)).astype(bool) & (contrast >= 5)
+    rgba = np.dstack([crop, (fringe * 255).astype('uint8')])
+    return _pad_transparent(
+        rgba, (left, top, crop.shape[1], crop.shape[0]), (source.shape[1], source.shape[0]), pad_px=2
+    )
+
+
 def _unmix_fg_planar(
     crop_rgb: np.ndarray,
     *,
@@ -791,6 +839,34 @@ def _filter_hero_primary_subject(alpha_u8: np.ndarray) -> np.ndarray:
     return cleaned
 
 
+def duplicate_badge_icons(records, blueprint, preferred=()):
+    """Resolve competing glyphs within one compact badge, retaining its solid composite first."""
+    slots = {
+        s.id: s.bbox for s in blueprint.shapes if s.role in ('subcard', 'circle_badge') and max(s.bbox[2:]) <= 160
+    }
+    parents = {a.id: a.parent_id for a in blueprint.visual_assets}
+    retained = {}
+    duplicates = set()
+    icons = sorted(
+        (a for a in records if a.get('asset_kind') == 'icon'),
+        key=lambda a: (not a.get('is_composite_widget'), a['id'] not in preferred),
+    )
+    for icon in icons:
+        box = icon['bbox']
+        area = max(1, box[2] * box[3])
+        slot = parents.get(icon['id'])
+        if slot not in slots:
+            slot = next((sid for sid, sb in slots.items() if _inter_area_box(box, sb) >= 0.65 * area), None)
+        if slot is None:
+            continue
+        peers = retained.setdefault(slot, [])
+        if any(_inter_area_box(box, peer) >= 0.65 * min(area, peer[2] * peer[3]) for peer in peers):
+            duplicates.add(icon['id'])
+        else:
+            peers.append(box)
+    return duplicates
+
+
 def _sibling_icon_bounds(box, siblings):
     """Separate adjacent rows and columns at the midpoint of the gap between seeds."""
     x, y, width, height = box
@@ -827,14 +903,12 @@ def _icon_clearance(box, text_boxes):
         vertical_overlap = min(y + h, ty + th) - max(y, ty)
         # A diagonal label can enter both search bands. Clip the facing side
         # rather than slicing the icon across its other axis as well.
-        beside = horizontal_overlap < 0.18 * min(w, tw) and vertical_overlap > horizontal_overlap
-        above_below = vertical_overlap < 0.18 * min(h, th) and horizontal_overlap > vertical_overlap
-        if not beside and tx < x + w + 16 and tx + tw > x - 16:
+        if horizontal_overlap >= max(4.0, 0.25 * min(w, tw)) and horizontal_overlap > vertical_overlap:
             if ty + th / 2 >= y + 0.75 * h and ty - 2 > y + 0.25 * h:
                 constrain('bottom_limit_y', ty - 2, min)
             elif ty + th / 2 <= y + 0.25 * h and ty + th + 2 < y + 0.75 * h:
                 constrain('top_limit_y', ty + th + 2, max)
-        if not above_below and ty < y + h + 16 and ty + th > y - 16:
+        if vertical_overlap >= max(4.0, 0.25 * min(h, th)) and vertical_overlap > horizontal_overlap:
             if tx + tw / 2 >= x + 0.75 * w and tx - 2 > x + 0.25 * w:
                 constrain('right_limit_x', tx - 2, min)
             elif tx + tw / 2 <= x + 0.25 * w and tx + tw + 2 < x + 0.75 * w:
@@ -1312,6 +1386,7 @@ def extract_solid_core_widget_png(
     container_inner_mask: np.ndarray | None = None,
     bounds_clip_box: Sequence[float] | None = None,
     is_circle_badge: bool = False,
+    badge_corner_radius: float | None = None,
 ) -> tuple[np.ndarray, tuple[int, int, int, int], dict] | None:
     """Solid-Core Transparent PNG `<p:pic>` Fallback:
     - Flood-fills exterior background strictly from the outer crop border ring,
@@ -1324,7 +1399,46 @@ def extract_solid_core_widget_png(
 
     # Circular badges clip strictly to a crisp 4x supersampled circle of `widget_bbox` so adjacent
     # row cards never bleed into the PNG (`raw_cut_edge_px == 0` guaranteed!)
-    if is_circle_badge:
+    if badge_corner_radius is not None:
+        # A bright rim separates the saturated tile from both its photograph and its label.
+        # Follow a closed source component; its convex hull includes the white glyph and skewed corners.
+        pad = max(8, round(0.32 * min(bw, bh)))
+        left, top = max(0, math.floor(bx) - pad), max(0, math.floor(by) - pad)
+        patch = source_rgb[top : min(h_img, math.ceil(by + bh) + pad), left : min(w_img, math.ceil(bx + bw) + pad)]
+        saturation = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)[..., 1]
+        for threshold in (48, 70, 90, 110):
+            _, labels, stats, _ = cv2.connectedComponentsWithStats((saturation > threshold).astype('uint8'))
+            for index, (x, y, width, height, count) in enumerate(stats[1:], 1):
+                if (
+                    min(x, y) <= 0
+                    or x + width >= patch.shape[1]
+                    or y + height >= patch.shape[0]
+                    or not (0.70 * bw <= width <= 1.35 * bw and 0.70 * bh <= height <= 1.35 * bh)
+                    or abs(left + x + width / 2 - bx - bw / 2) > 0.22 * bw
+                    or abs(top + y + height / 2 - by - bh / 2) > 0.25 * bh
+                    or count < 0.40 * width * height
+                ):
+                    continue
+                component = (labels == index).astype('uint8')
+                hull = cv2.convexHull(cv2.findNonZero(component))
+                filled = np.zeros_like(component)
+                cv2.fillConvexPoly(filled, hull, 255)
+                rim = cv2.dilate(filled, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+                alpha = cv2.GaussianBlur(rim, (3, 3), 0.65)
+                rgba, final_box = _pad_transparent(
+                    np.dstack([patch, alpha]),
+                    (left, top, patch.shape[1], patch.shape[0]),
+                    (w_img, h_img),
+                    pad_px=2,
+                    text_excl=text_excl,
+                )
+                if np.mean(rgba[..., 3] >= 200) >= 0.35:
+                    return (
+                        rgba,
+                        final_box,
+                        {'raw_cut_edge_px': 0, 'opaque_core_fraction': float((rgba[..., 3] >= 200).mean())},
+                    )
+    if is_circle_badge or badge_corner_radius is not None:
         cx0 = max(0, int(math.floor(bx)))
         cy0 = max(0, int(math.floor(by)))
         cx1 = min(w_img, int(math.ceil(bx + bw)))
@@ -1335,7 +1449,12 @@ def extract_solid_core_widget_png(
         canv = Image.new('L', (cbw * ss, cbh * ss), 0)
         dr = ImageDraw.Draw(canv)
         # Inset by 1 subpixel so outer border after padding is guaranteed zero-cut
-        dr.ellipse([2, 2, cbw * ss - 3, cbh * ss - 3], fill=255)
+        if badge_corner_radius is None:
+            dr.ellipse([2, 2, cbw * ss - 3, cbh * ss - 3], fill=255)
+        else:
+            dr.rounded_rectangle(
+                [2, 2, cbw * ss - 3, cbh * ss - 3], radius=max(0, round(badge_corner_radius * ss)), fill=255
+            )
         alpha_c = np.array(canv.resize((cbw, cbh), Image.Resampling.LANCZOS), dtype=np.uint8)
         gy_c, gx_c = np.mgrid[0:cbh, 0:cbw]
         rad_s = min(cbw, cbh) * 0.43
@@ -3355,13 +3474,19 @@ def extract_visual_assets(
     )
 
     def finalize_icon_boxes():
+        duplicates = duplicate_badge_icons(extracted_assets, work_bp)
+        extracted_assets[:] = [a for a in extracted_assets if a['id'] not in duplicates]
         actual = {a['id']: a for a in extracted_assets if a.get('asset_kind') == 'icon'}
         for icon in work_bp.visual_assets:
             if icon.id in actual:
                 icon.bbox = list(actual[icon.id]['bbox'])
         for aid, slot in _homologous_row_slots(work_bp, 'icon', 0.20).items():
             asset = actual.get(aid)
-            if not asset or max(asset['bbox'][k] / slot[k] for k in (2, 3)) <= 1.45:
+            if (
+                not asset
+                or asset.get('is_composite_widget')
+                or max(asset['bbox'][k] / slot[k] for k in (2, 3)) <= 1.45
+            ):
                 continue
             x, y, w, h = map(round, asset['bbox'])
             sx, sy, sw, sh = map(round, slot)
@@ -3670,6 +3795,14 @@ def extract_visual_assets(
             else:
                 padded_logo = np.dstack([crop, np.full((bh, bw), 255, dtype=np.uint8)])
                 lx, ly, lw, lh = x0, y0, bw, bh
+            if (
+                work_bp.background.mode == 'scenery_cleanplate'
+                and not close_logo_holes
+                and np.mean(raw_logo_rgba[..., 3] >= 12) > 0.60
+            ):
+                scenic = _scenic_logo_ink(source_rgb, (x0, y0, bw, bh))
+                if scenic is not None:
+                    padded_logo, (lx, ly, lw, lh) = scenic
             padded_logo, (lx, ly, lw, lh) = _ensure_min_rgba_canvas(padded_logo, (lx, ly, lw, lh), (w_img, h_img), min_side=14)
             cand_logo_bb = [float(lx), float(ly), float(lw), float(lh)]
             # Deduplicate adjacent brand logo specs that merged onto the same expanded bbox (`IoU >= 0.75`, e.g. P10 `a_logo_cm` + `a_logo_5g`)
@@ -3732,6 +3865,14 @@ def extract_visual_assets(
             ):
                 p_sh = encl[0]
 
+            # A layout snap can move a pad away from its glyph. Ground the
+            # declared parent in its source pixels before falling back to containment.
+            declared_pad = icon_shapes.get(va.parent_id)
+            if declared_pad and declared_pad.role == 'subcard' and max(declared_pad.bbox[2:]) <= 140:
+                pad_source = source_bboxes.get(declared_pad.id, declared_pad.bbox)
+                if _inter_area_box(base_box, pad_source) >= 0.55 * base_box[2] * base_box[3]:
+                    p_sh = declared_pad
+
             is_dd_chevron = va.id.startswith('va_dd_') or (
                 p_sh is not None
                 and p_sh.role == 'dropdown_box'
@@ -3761,7 +3902,28 @@ def extract_visual_assets(
                 and not _has_regular_child_text(p_sh.id, p_sh.bbox, has_icon_asset=True)
             )
             # Always attempt `_extract_icon_zero_clip` FIRST unless Stage 5 explicitly forced `solid_core_png` / `solid_composite_png`
-            explicit_solid_patch = re_mode in ('solid_core_png', 'solid_composite_png')
+            composite_pad = False
+            pad_source = source_bboxes.get(p_sh.id, p_sh.bbox) if p_sh else None
+            if (
+                p_sh
+                and p_sh.role == 'subcard'
+                and max(p_sh.bbox[2:]) <= 140
+                and (
+                    va.parent_id == p_sh.id
+                    or _inter_area_box(base_box, p_sh.bbox) >= 0.55 * base_box[2] * base_box[3]
+                )
+                and not _has_regular_child_text(p_sh.id, pad_source, has_icon_asset=True)
+            ):
+                composite_pad = any(_inter_area_box(pad_source, photo) > 0 for photo in photo_boxes)
+                if not composite_pad and work_bp.background.mode == 'scenery_cleanplate':
+                    bx, by, bw, bh = map(round, pad_source)
+                    tile = source_rgb[by : by + bh, bx : bx + bw]
+                    predicted = _render_actual_parent_backing((bx, by, bw, bh), source_rgb, work_bp, work_styles)
+                    clear = ~text_excl[by : by + bh, bx : bx + bw].copy()
+                    ix, iy, iw, ih = map(round, base_box)
+                    clear[max(0, iy - by) : max(0, iy + ih - by), max(0, ix - bx) : max(0, ix + iw - bx)] = False
+                    composite_pad = clear.any() and np.abs(tile.astype(float) - predicted)[clear].mean() > 2.2
+            explicit_solid_patch = composite_pad or re_mode in ('solid_core_png', 'solid_composite_png')
             prefer_solid_hint = explicit_solid_patch or bool(va.is_composite_widget)
 
             ic_excl = text_excl.copy()
@@ -3892,8 +4054,14 @@ def extract_visual_assets(
 
             if need_solid_fallback and not is_dd_chevron:
                 # 1. Whole childless badge fallback (`P03` spheres / `cb_bad` fallback)
-                if is_standalone_childless_widget and p_sh is not None and (p_sh.role == 'circle_badge' or p_sh.id in shape_recon_suspect or re_mode in ('solid_core_png', 'solid_composite_png')):
+                if composite_pad or (
+                    is_standalone_childless_widget
+                    and p_sh is not None
+                    and (p_sh.role == 'circle_badge' or p_sh.id in shape_recon_suspect or explicit_solid_patch)
+                ):
                     p_src_b = _resolve_seed_bbox(p_sh.id, p_sh.bbox, getattr(p_sh, 'anchor_id', None), getattr(p_sh, 'merge_anchor_ids', ()))
+                    if composite_pad:
+                        p_src_b = list(source_bboxes.get(p_sh.id, p_sh.bbox))
                     sc_fb = extract_solid_core_widget_png(
                         source_rgb,
                         p_src_b,
@@ -3901,7 +4069,11 @@ def extract_visual_assets(
                         work_styles,
                         bg_clean_rgb=bg_clean_rgb,
                         exclude_shape_ids={p_sh.id},
-                        text_excl=ic_excl,
+                        text_excl=text_excl if composite_pad else ic_excl,
+                        bounds_clip_box=p_src_b if composite_pad else None,
+                        badge_corner_radius=(
+                            work_styles.get(p_sh.id, {}).get('corner_radius_px', 0) if composite_pad else None
+                        ),
                         is_circle_badge=(p_sh.role == 'circle_badge'),
                     )
                     if sc_fb is not None:
@@ -3914,17 +4086,24 @@ def extract_visual_assets(
                         _suppress_icon_duplicate_texts([float(fx), float(fy), float(fw), float(fh)])
                         extracted_icon_boxes.append([float(fx), float(fy), float(fw), float(fh)])
                         quality_by_id[va.id] = {**gate_report, **sc_meta, 'mode': 'solid_badge_fallback'}
-                        extracted_assets.append({
-                            'id': va.id,
-                            'asset_kind': 'icon',
-                            'bbox': [float(fx), float(fy), float(fw), float(fh)],
-                            'raw_bbox': [float(fx), float(fy), float(fw), float(fh)],
-                            'path': rel_asset_path,
-                            'sha256': digest(png_path),
-                            'purpose': 'module',
-                            'raw_cut_edge_px': int(sc_meta.get('raw_cut_edge_px', 0)),
-                            'description': 'Solid circle_badge fallback icon',
-                        })
+                        extracted_assets.append(
+                            {
+                                'id': va.id,
+                                'asset_kind': 'icon',
+                                'bbox': [float(fx), float(fy), float(fw), float(fh)],
+                                'raw_bbox': [float(fx), float(fy), float(fw), float(fh)],
+                                'path': rel_asset_path,
+                                'sha256': digest(png_path),
+                                'purpose': 'module',
+                                'raw_cut_edge_px': int(sc_meta.get('raw_cut_edge_px', 0)),
+                                'is_composite_widget': True,
+                                'description': (
+                                    'Composite badge with glyph'
+                                    if composite_pad
+                                    else 'Solid circle_badge fallback icon'
+                                ),
+                            }
+                        )
                         continue
 
                 # 2. Composite icon sub-widget fallback inside text-bearing pill/card (keeps pill & text 100% native, masking parent walls!)

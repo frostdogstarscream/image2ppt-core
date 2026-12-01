@@ -4235,6 +4235,18 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
             table_hosts.update(rows)
             table_hosts.add(host)
 
+    lineage = {}
+    shape_parents = {s.id: {s.parent_id, parents.get(s.id)} - {None} for s in bp.shapes}
+    for sid, direct in shape_parents.items():
+        ancestors = set()
+        pending = list(direct)
+        while pending:
+            ancestor = pending.pop()
+            if ancestor not in ancestors:
+                ancestors.add(ancestor)
+                pending.extend(shape_parents.get(ancestor, ()))
+        lineage[sid] = ancestors
+
     candidates = []
     for shape in bp.shapes:
         box = shape.bbox
@@ -4268,7 +4280,11 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
         if any(s.role == 'accent_bar' and parents.get(s.id) == shape.id for s in bp.shapes) and len(children) >= 4:
             continue  # leave candidates for chart/table promotion
         x, y, w, h = box
-        if min(w, h) < 12:
+        frosted = shape.fill_mode == 'semi_transparent'
+        on_hero = shape.role != 'card' and any(
+            a.asset_kind == 'hero_cutout' and _inter(box, a.bbox) >= 0.10 * w * h for a in bp.visual_assets
+        )
+        if min(w, h) < 12 or not (frosted or on_hero):
             continue
         core = ~excluded[area].copy()
         core[:3] = core[-3:] = False
@@ -4276,9 +4292,15 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
         if core.sum() < 24:
             continue
 
-        def samples(bb):
+        # A neighboring cell is not evidence of this panel's backdrop or rim.
+        boundary_excluded = excluded.copy()
+        for other in bp.shapes:
+            if other.id != shape.id and other.id not in lineage[shape.id] and shape.id not in lineage[other.id]:
+                boundary_excluded[roi(other.bbox)] = True
+
+        def samples(bb, *, boundary=True):
             sl = roi(bb)
-            return lab[sl][~excluded[sl]]
+            return lab[sl][~(boundary_excluded if boundary else excluded)[sl]]
 
         sides = [
             [x - 3, y + h * 0.2, 7, h * 0.6],
@@ -4311,16 +4333,31 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
         steps = [
             float(delta_e_cie2000(np.median(a, axis=0), np.median(b, axis=0)))
             for ib, ob in zip(inner, outer)
-            if len(a := samples(ib)) >= 6 and len(b := samples(ob)) >= 6
+            if len(a := samples(ib, boundary=False)) >= 6 and len(b := samples(ob)) >= 6
         ]
         open_edge = len(steps) >= 2 and min(steps) < 2.8 and max(steps) >= 2.8 and max(steps) - min(steps) >= 1.6
         glow = np.percentile(rim[:, 0], 85) >= max(inside[0], outside[0]) + 1.6
         mismatch = mae >= 11 or de90 >= 9.5
+        # A specified vivid linear surface with an independently visible boundary remains native.
+        if (
+            shape.host_id
+            and shape.fill_mode == 'linear_gradient'
+            and shape.role in ('banner', 'header_pill', 'section_tag')
+            and styles[shape.id].get('fill_gradient')
+            and measure_boundary_de2000(lab, box, ink) >= 6.5
+        ):
+            continue
+        text_area = sum(_inter(box, t.bbox) for t in children)
+        if (
+            shape.fill_mode == 'semi_transparent'
+            and text_area >= 0.5 * w * h
+            and (w * h <= 1.65 * text_area or h <= 68)
+            and measure_boundary_de2000(lab, box, ink) < 6.5
+        ):
+            candidates.append((float(mae + de90), shape.id, area))
+            continue
         if (mae <= 1.0 and de90 <= 1.0) or (mae <= 4.5 and de90 <= 3.8 and not glow and not open_edge):
             continue
-        frosted = (
-            inside[0] >= 78 and delta_e_cie2000(inside, outside) <= 13.5
-        ) or shape.fill_mode == 'semi_transparent'
         if (
             frosted
             and (
@@ -4333,7 +4370,7 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
                     or decorations.get(shape.id, {}).get('diagnostic') == 'unfitted_shadow_gap'
                 )
             )
-        ) or (shape.role != 'card' and mae >= 18 and de90 >= 14):
+        ) or (on_hero and mae >= 18 and de90 >= 14):
             candidates.append((float(mae + de90), shape.id, area))
     total = max(1, int(content.sum()))
     plate = int((content & (owners == 0)).sum())
@@ -4374,6 +4411,8 @@ def _detect_line_multicolor_runs(
 
     def readable(color):
         rgb = _parse_hex(color)
+        if rgb is None:
+            return False
         return (
             _contrast_ratio(rgb, surface_rgb) >= (3 if size_pt < 20 else 2.6)
             and delta_e_cie2000(rgb_to_lab(rgb), surface_lab) >= 22
@@ -5865,7 +5904,8 @@ def solve_style_and_layout(
         }
 
     # Apply validated blueprint OCR corrections to local `ocr_by_id` without mutating inputs
-    from .blueprint import _is_valid_ocr_typo_fix
+    from .blueprint import _ground_compact_children, _is_valid_ocr_typo_fix
+
     for corr in bp.ocr_corrections:
         if corr.ocr_id in ocr_by_id and corr.corrected_text and not corr.is_logo_brand:
             row = ocr_by_id[corr.ocr_id]
@@ -5881,6 +5921,7 @@ def solve_style_and_layout(
     # Bind explicit CV anchors where unlocked & capture immutable pre-layout `source_bboxes`
     rejected_aids = set(bp.rejected_anchor_ids or [])
     anchor_by_id: dict[str, CVAnchor] = {a.id: a for a in pack.anchors if a.id not in rejected_aids}
+    _ground_compact_children(bp, anchor_by_id, w_img, h_img, lf)
     source_bboxes: dict[str, list[float]] = {}
 
     for s in bp.shapes:
