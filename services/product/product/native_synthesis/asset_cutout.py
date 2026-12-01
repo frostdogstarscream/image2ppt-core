@@ -573,7 +573,7 @@ def _clean_photo_overlays(
 
     # 1. Explicit `overlay_erase_ids` across shapes, assets, text blocks, and OCR lines
     for sh in blueprint.shapes:
-        sb = _src_box(sh.id, sh.bbox)
+        sb = list(sh.bbox)
         is_hosted = (
             sh.id in erase_id_set
             or getattr(sh, 'host_id', None) == photo_id
@@ -585,19 +585,19 @@ def _clean_photo_overlays(
             )
         )
         if is_hosted and _inside_photo(sb, 0.25):
-            boxes_to_clean.append((sb, 5))
+            boxes_to_clean.append((sb, 0))
 
     for b in extra_icon_boxes:
         if _inside_photo(b, 0.35):
-            boxes_to_clean.append(([float(v) for v in b[:4]], 4))
+            boxes_to_clean.append(([float(v) for v in b[:4]], 0))
 
     if clean_blueprint_icons or erase_id_set:
         for a in blueprint.visual_assets:
             if a.id == photo_id:
                 continue
-            ab = _src_box(a.id, a.bbox)
+            ab = list(a.bbox) if a.asset_kind == 'icon' else _src_box(a.id, a.bbox)
             if a.id in erase_id_set or (clean_blueprint_icons and a.asset_kind == 'icon' and _inside_photo(ab, 0.50)):
-                boxes_to_clean.append((ab, 4))
+                boxes_to_clean.append((ab, 0 if a.asset_kind == 'icon' else 4))
 
     for tb in blueprint.text_blocks:
         if getattr(tb, 'intrinsic', False) and tb.id not in erase_id_set:
@@ -678,7 +678,8 @@ def _clean_photo_overlays(
     if not dil.any():
         return crop_rgb
     if lama_client is not None:
-        return lama_client(crop_rgb.copy(), dil)
+        filled = lama_client(crop_rgb.copy(), dil)
+        return np.where(dil[..., None], filled, crop_rgb)
     return cv2.inpaint(crop_rgb, dil.astype(np.uint8) * 255, 4, cv2.INPAINT_TELEA)
 
 
@@ -788,6 +789,30 @@ def _filter_hero_primary_subject(alpha_u8: np.ndarray) -> np.ndarray:
             cleaned = np.where(filled, 255, cleaned).astype(np.uint8)
 
     return cleaned
+
+
+def _sibling_icon_bounds(box, siblings):
+    """Separate adjacent rows and columns at the midpoint of the gap between seeds."""
+    x, y, width, height = box
+    right, bottom = x + width, y + height
+    limits = {}
+    others = []
+    for other in siblings:
+        if _iou_box(box, other) >= 0.25:
+            continue
+        ox, oy, ow, oh = other
+        others.append(other)
+        if min(right, ox + ow) > max(x, ox):
+            if oy >= bottom:
+                limits['bottom_limit_y'] = min(limits.get('bottom_limit_y', math.inf), (bottom + oy) / 2)
+            elif oy + oh <= y:
+                limits['top_limit_y'] = max(limits.get('top_limit_y', -math.inf), (y + oy + oh) / 2)
+        if min(bottom, oy + oh) > max(y, oy):
+            if ox >= right:
+                limits['right_limit_x'] = min(limits.get('right_limit_x', math.inf), (right + ox) / 2)
+            elif ox + ow <= x:
+                limits['left_limit_x'] = max(limits.get('left_limit_x', -math.inf), (x + ox + ow) / 2)
+    return limits, others
 
 
 def _icon_clearance(box, text_boxes):
@@ -1320,6 +1345,8 @@ def extract_solid_core_widget_png(
             raw_rgba_c, (cx0, cy0, cbw, cbh), (w_img, h_img), pad_px=2, text_excl=text_excl
         )
         zf = float((padded_rgba[..., 3] < 8).mean())
+        if zf >= 0.88:
+            return None
         oc = float((padded_rgba[..., 3] >= 200).sum()) / float(max(1, int((padded_rgba[..., 3] > 0).sum())))
         return padded_rgba, final_box, {'zero_alpha_fraction': round(zf, 4), 'opaque_core_fraction': round(oc, 4), 'raw_cut_edge_px': 0}
 
@@ -1866,6 +1893,7 @@ def _extract_icon_zero_clip(
     *,
     bg_clean_rgb: np.ndarray | None = None,
     extra_cc_pad: int = 0,
+    sibling_limits: dict | None = None,
 ) -> tuple[np.ndarray, tuple[int, int, int, int], int] | None:
     """Zero-clip icon extractor returning `(padded_rgba, final_bbox, pre_pad_raw_cut_edge_px)`."""
     h_img, w_img = source_rgb.shape[:2]
@@ -2249,6 +2277,11 @@ def _extract_icon_zero_clip(
         if ex1 <= ex0 + 4 or ey1 <= ey0 + 4:
             ex0, ey0 = max(0, int(round(bx))), max(0, int(round(by)))
             ex1, ey1 = min(w_img, int(round(bx + bw))), min(h_img, int(round(by + bh)))
+        if sibling_limits:
+            ex0 = max(ex0, math.ceil(sibling_limits.get('left_limit_x', ex0)))
+            ey0 = max(ey0, math.ceil(sibling_limits.get('top_limit_y', ey0)))
+            ex1 = min(ex1, math.floor(sibling_limits.get('right_limit_x', ex1)))
+            ey1 = min(ey1, math.floor(sibling_limits.get('bottom_limit_y', ey1)))
         if ex1 <= ex0 + 2 or ey1 <= ey0 + 2:
             return None
 
@@ -2562,6 +2595,7 @@ def _homologous_row_slots(blueprint, kind, tolerance):
                 and abs((ay - hy) - (y - py)) <= min(48, 0.16 * ph)
             ):
                 peers.append((other.parent_id, [ax - hx, ay - hy, aw, ah]))
+        peers.sort(key=lambda peer: abs((peer[1][1] + peer[1][3] / 2) - (y - py + h / 2)))
         for i, (host_a, a) in enumerate(peers):
             for host_b, b in peers[i + 1 :]:
                 if host_a == host_b or any(abs(a[k] - b[k]) > tolerance * max(a[k], b[k]) for k in (2, 3)):
@@ -3166,10 +3200,18 @@ def extract_visual_assets(
     else:
         cleaned_ocr = []
 
+    native_ocr_ids = {oid for t in work_bp.text_blocks if not t.intrinsic for oid in t.ocr_ids}
+    icon_seeds = {v.id: list(v.bbox) for v in work_bp.visual_assets if v.asset_kind == 'icon'}
+    # OCR printed inside an extracted icon belongs to its pixels unless claimed by editable text.
+    icon_print = {
+        ln.id for ln in cleaned_ocr if ln.id not in native_ocr_ids
+        and any(_inter_area_box(ln.clean_bbox, box) >= 0.8 * ln.clean_bbox[2] * ln.clean_bbox[3]
+                for box in icon_seeds.values())
+    }
     regular_text_boxes = [
         ln.clean_bbox
         for ln in cleaned_ocr
-        if not ln.suspect_icon_ocr and not ln.intrinsic_hint and len(ln.text.strip()) > 1
+        if ln.id not in icon_print and not ln.suspect_icon_ocr and not ln.intrinsic_hint and len(ln.text.strip()) > 1
     ]
     regular_text_boxes += [
         t.bbox
@@ -3225,9 +3267,12 @@ def extract_visual_assets(
     _discover_photo_white_icons_readonly(source_rgb, work_bp, work_parent_of)
     shape_by_id = {s.id: s for s in work_bp.shapes}
     photo_boxes = [a.bbox for a in work_bp.visual_assets if a.asset_kind == 'photo']
-    icon_boxes = [a.bbox for a in work_bp.visual_assets if a.asset_kind == 'icon']
+    # Photo analysis can discover additional icon seeds after OCR ownership is resolved.
+    icon_seeds.update({a.id: list(a.bbox) for a in work_bp.visual_assets if a.asset_kind == 'icon'})
+    icon_boxes = list(icon_seeds.values())
 
-    text_excl = _build_decoupled_text_excl(source_rgb, source_lab, work_bp, cleaned_ocr, merged_masks, icon_boxes)
+    text_excl = _build_decoupled_text_excl(source_rgb, source_lab, work_bp,
+                                          [ln for ln in cleaned_ocr if ln.id not in icon_print], merged_masks, icon_boxes)
 
     extracted_assets: list[dict] = []
     vector_shapes: list[Shape] = []
@@ -3309,7 +3354,45 @@ def extract_visual_assets(
         + [v for v in work_bp.visual_assets if v.asset_kind == 'photo']
     )
 
+    def finalize_icon_boxes():
+        actual = {a['id']: a for a in extracted_assets if a.get('asset_kind') == 'icon'}
+        for icon in work_bp.visual_assets:
+            if icon.id in actual:
+                icon.bbox = list(actual[icon.id]['bbox'])
+        for aid, slot in _homologous_row_slots(work_bp, 'icon', 0.20).items():
+            asset = actual.get(aid)
+            if not asset or max(asset['bbox'][k] / slot[k] for k in (2, 3)) <= 1.45:
+                continue
+            x, y, w, h = map(round, asset['bbox'])
+            sx, sy, sw, sh = map(round, slot)
+            left, top = max(x, sx), max(y, sy)
+            right, bottom = min(x + w, sx + sw), min(y + h, sy + sh)
+            if min(right - left, bottom - top) < 14:
+                continue
+            path = out_root / asset['path']
+            with Image.open(path) as im:
+                trimmed = np.array(im.convert('RGBA').crop((left - x, top - y, right - x, bottom - y)))
+            if (
+                np.count_nonzero(trimmed[..., 3] >= 128) < 0.35 * np.count_nonzero(trimmed[..., 3] > 0)
+                or not trimmed[..., 3].any()
+            ):
+                continue
+            rgba, box = _pad_transparent(trimmed, (left, top, right - left, bottom - top), (w_img, h_img), pad_px=2)
+            Image.fromarray(rgba).save(path)
+            asset.update(bbox=list(box), raw_bbox=list(box), sha256=digest(path))
+        for icon in work_bp.visual_assets:
+            if icon.id in actual:
+                icon.bbox = list(actual[icon.id]['bbox'])
+                source_bboxes[icon.id] = list(icon.bbox)
+        return [list(a['bbox']) for a in actual.values()] + [
+            list(s.bbox) for s in vector_shapes if s.id.startswith('svec-')
+        ]
+
+    icons_finalized = False
     for va in ordered_vas:
+        if va.asset_kind == 'photo' and not icons_finalized:
+            extracted_icon_boxes = finalize_icon_boxes()
+            icons_finalized = True
         ap = _resolve_asset_patch(va)
         re_mode = (ap.re_extract_mode or 'auto') if ap is not None else 'auto'
         if re_mode == 'drop':
@@ -3321,6 +3404,7 @@ def extract_visual_assets(
         peer_slot = icon_slots.get(va.id)
         if peer_slot and ap is None and (base_box[2] > 1.45 * peer_slot[2] or base_box[3] > 1.45 * peer_slot[3]):
             base_box = list(peer_slot)
+            source_bboxes[va.id] = list(base_box)
         if va.asset_kind == 'logo' and anchor_pack is not None and anchor_pack.theme.master_logo_bbox:
             if base_box[1] <= 0.18 * h_img and matching_logo_bounds(base_box, anchor_pack.theme.master_logo_bbox):
                 base_box = _union_box(base_box, anchor_pack.theme.master_logo_bbox)
@@ -3335,6 +3419,12 @@ def extract_visual_assets(
             va.bbox = exp_box
         elif va.asset_kind == 'icon':
             # Respect right-side sibling text limit and parent container inner mask so outward CC expansion never swallows walls/text
+            seed = icon_seeds[va.id]
+            sibling_limits, sibling_boxes = _sibling_icon_bounds(seed, (b for key, b in icon_seeds.items() if key != va.id))
+            limits = dict(sibling_limits)
+            for key, value in _icon_clearance(base_box, regular_text_boxes).items():
+                choose = max if key in ('left_limit_x', 'top_limit_y') else min
+                limits[key] = choose(limits.get(key, value), value)
             b_cx = base_box[0] + base_box[2] * 0.5
             b_cy = base_box[1] + base_box[3] * 0.5
             pid_va = work_parent_of.get(va.id)
@@ -3371,7 +3461,7 @@ def extract_visual_assets(
                     r_sibs = [
                         ln.clean_bbox[0] - 2.0
                         for ln in cleaned_ocr
-                        if not ln.suspect_icon_ocr
+                        if not ln.suspect_icon_ocr and ln.id not in icon_print
                         and ln.clean_bbox[0] >= base_box[0] + base_box[2] * 0.65
                         and abs((ln.clean_bbox[1] + ln.clean_bbox[3] * 0.5) - b_cy) <= max(28.0, base_box[3])
                     ]
@@ -3392,7 +3482,6 @@ def extract_visual_assets(
                             cr_p = min(p_va_sh.bbox[2], p_va_sh.bbox[3]) * 0.5
                         cont_rim_excl = ~_container_inner_mask(p_va_sh, 0, 0, w_img, h_img, inset_px=4, corner_radius_px=cr_p)
                 pad_ovr = ap.pad_px if ap is not None else (24.0 if re_mode in ('padded_cc', 'reextract_padded') else None)
-                limits = _icon_clearance(base_box, regular_text_boxes)
                 if sib_r_lim is not None:
                     limits['right_limit_x'] = min(limits.get('right_limit_x', sib_r_lim), sib_r_lim)
                 exp_box = _expand_asset_bbox_outward_cc(
@@ -3680,7 +3769,10 @@ def extract_visual_assets(
             ix_c = max(0, min(w_img - 1, int(round(ic_cx))))
             if not hero_fg_mask[iy_c, ix_c]:
                 ic_excl = ic_excl | hero_fg_mask
-            for edge, limit in _icon_clearance(base_box, regular_text_boxes).items():
+            for sx, sy, sw, sh in sibling_boxes:
+                ic_excl[max(0, math.floor(sy)-2):math.ceil(sy+sh)+2,
+                        max(0, math.floor(sx)-2):math.ceil(sx+sw)+2] = True
+            for edge, limit in limits.items():
                 v = round(limit)
                 if edge == 'top_limit_y':
                     ic_excl[: max(0, v)] = True
@@ -3716,6 +3808,7 @@ def extract_visual_assets(
                     raw_discovered_dividers,
                     bg_clean_rgb=bg_clean_rgb,
                     extra_cc_pad=extra_pad_arg,
+                    sibling_limits=sibling_limits,
                 )
                 if res_ic is not None:
                     if float((res_ic[0][..., 3] >= 32).mean()) < 0.03 or _is_displaced_icon_scrap(res_ic[1], base_box):
@@ -3849,6 +3942,13 @@ def extract_visual_assets(
                     ]
                     if r_txts:
                         clip_bounds = [clip_bounds[0], clip_bounds[1], max(12.0, min(r_txts) - clip_bounds[0]), clip_bounds[3]]
+                if sibling_limits:
+                    sx, sy, sw, sh = clip_bounds or [0, 0, w_img, h_img]
+                    left = max(sx, sibling_limits.get('left_limit_x', 0))
+                    top = max(sy, sibling_limits.get('top_limit_y', 0))
+                    right = min(sx + sw, sibling_limits.get('right_limit_x', w_img))
+                    bottom = min(sy + sh, sibling_limits.get('bottom_limit_y', h_img))
+                    clip_bounds = [left, top, right - left, bottom - top]
                 sc_sub = extract_solid_core_widget_png(
                     source_rgb,
                     va.bbox,
@@ -4106,31 +4206,8 @@ def extract_visual_assets(
 
     # CC extraction can grow an initially correct seed into a neighbouring panel.
     # Compare the actual alpha extents against the other instances before publishing.
-    actual = {a['id']: a for a in extracted_assets if a.get('asset_kind') == 'icon'}
-    for icon in work_bp.visual_assets:
-        if icon.id in actual:
-            icon.bbox = list(actual[icon.id]['bbox'])
-    for aid, slot in _homologous_row_slots(work_bp, 'icon', 0.20).items():
-        asset = actual.get(aid)
-        if not asset or max(asset['bbox'][k] / slot[k] for k in (2, 3)) <= 1.45:
-            continue
-        x, y, w, h = map(round, asset['bbox'])
-        sx, sy, sw, sh = map(round, slot)
-        left, top = max(x, sx), max(y, sy)
-        right, bottom = min(x + w, sx + sw), min(y + h, sy + sh)
-        if min(right - left, bottom - top) < 14:
-            continue
-        path = out_root / asset['path']
-        with Image.open(path) as im:
-            trimmed = np.array(im.convert('RGBA').crop((left - x, top - y, right - x, bottom - y)))
-        if (
-            np.count_nonzero(trimmed[..., 3] >= 128) < 0.35 * np.count_nonzero(trimmed[..., 3] > 0)
-            or not trimmed[..., 3].any()
-        ):
-            continue
-        rgba, box = _pad_transparent(trimmed, (left, top, right - left, bottom - top), (w_img, h_img), pad_px=2)
-        Image.fromarray(rgba).save(path)
-        asset.update(bbox=list(box), raw_bbox=list(box), sha256=digest(path))
+    if not icons_finalized:
+        finalize_icon_boxes()
     bundle = AssetBundle(
         assets=extracted_assets,
         preserved_shell_shape_ids=sorted(shells),

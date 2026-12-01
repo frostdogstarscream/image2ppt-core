@@ -5591,6 +5591,11 @@ def _strip_glued_cjk_icon_prefixes(
         if not ('\u4e00' <= ch0 <= '\u9fff'):
             continue
         src_bb = tn.get('source_text_bbox') or tn['bbox']
+        # A modeled icon on a photo label can itself be transcribed as the first glyph.
+        # Preserve continuous prose elsewhere, even when a provisional icon box drifts over it.
+        on_photo = any(_center_in(src_bb, pb) for pb in (photo_boxes or ()))
+        if '\u4e00' <= txt[1] <= '\u9fff' and not on_photo:
+            continue
         sz = float((tn.get('font') or {}).get('size_pt') or 14.0)
         char_px_est = max(14.0, PX_PER_PT * sz)
         if len(txt) <= 5 and float(src_bb[2]) > (len(txt) + 0.75) * char_px_est:
@@ -5609,7 +5614,6 @@ def _strip_glued_cjk_icon_prefixes(
             stripped = txt[1:].lstrip()
             if not stripped:
                 continue
-            on_photo = bool(photo_boxes and any(_inter(src_bb, pb) > 0.0 for pb in photo_boxes))
             tag = 'photo_icon_glyph_strip' if on_photo else 'icon_glyph_prefix_strip'
             tn['text'] = stripped
             tn['text_override_reason'] = f'{reason};{tag}' if reason else tag

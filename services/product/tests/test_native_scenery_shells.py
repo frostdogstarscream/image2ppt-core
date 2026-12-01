@@ -215,3 +215,103 @@ def test_suppressed_surface_groups_editable_children_without_emitting_shape(tmp_
     assert {node['id'] for node in ir['nodes'] if node['type'] == 'text'} == {'row0', 'row1'}
     assert all(node['id'] != 'surface' for node in ir['nodes'])
     assert any(set(group['member_ids']) == {'row0', 'row1'} for group in ir['groups'])
+
+
+def test_three_adjacent_icon_rows_keep_their_own_source_components(tmp_path):
+    image = np.full((190, 220, 3), 240, np.uint8)
+    specs = []
+    for i, y in enumerate([25, 70, 115]):
+        cv2.circle(image, (55, y + 14), 14, (20, 90, 165), -1)
+        cv2.line(image, (49, y + 13), (54, y + 18), (255, 255, 255), 2)
+        specs.append(dict(id=f'item{i}', asset_kind='icon', bbox=[40, y, 30, 30], parent_id='panel'))
+    bp = NativeSlideBlueprint(shapes=[dict(id='panel', role='card', bbox=[10, 10, 200, 170])], visual_assets=specs)
+    assets, meta = asset_cutout.extract_visual_assets(
+        image,
+        bp,
+        {a.id: 'panel' for a in bp.visual_assets},
+        {'panel': {'fill': 'F0F0F0'}},
+        [],
+        tmp_path,
+        use_matting=False,
+    )
+    rows = {a['id']: a['bbox'] for a in assets}
+    rows.update({v.id.removeprefix('svec-'): v.bbox for v in meta['vector_shapes']})
+    assert set(rows) == {'item0', 'item1', 'item2'}
+    for i, y in enumerate([25, 70, 115]):
+        x, top, w, h = rows[f'item{i}']
+        assert abs(top + h / 2 - (y + 14)) <= 3
+        assert y - 7 <= top < top + h <= y + 37
+
+
+def test_contiguous_cjk_and_strokes_crossing_scenery_keep_boundary(tmp_path):
+    node = dict(id='caption', text='基于大模型', bbox=[50, 35, 100, 24], font={'size_pt': 18})
+    for x in [0, 49]:
+        style_measure._strip_glued_cjk_icon_prefixes([node], [dict(asset_kind='icon', bbox=[x, 35, 22, 24])])
+        assert node['text'] == '基于大模型'
+    image = np.full((100, 200, 3), 225, np.uint8)
+    image[44:47, 36:67] = 40
+    box = [50, 35, 90, 23]
+    bp = NativeSlideBlueprint(
+        background=dict(mode='scenery_cleanplate', scenery_keep_bboxes=[[0, 0, 200, 100]]),
+        text_blocks=[dict(id='caption', bbox=box, ocr_ids=['line'])],
+    )
+    clean_canvas.build_clean_background(image, bp, {}, [dict(id='line', text='一键', bbox=box)], tmp_path)
+    clean = np.asarray(Image.open(tmp_path / 'bg-clean.png'))
+    assert np.abs(clean[44:47, 36:67].astype(int) - 225).max() <= 3
+
+
+def test_photo_overlay_cleanup_respects_final_geometry_even_with_bloated_source_boxes():
+    image = np.random.default_rng(42).integers(0, 255, (100, 200, 3), np.uint8)
+    final = [40, 60, 30, 20]
+    bp = NativeSlideBlueprint(
+        shapes=[dict(id='pill', role='header_pill', bbox=[70, 62, 70, 18])],
+        visual_assets=[dict(id='badge', asset_kind='icon', bbox=final)],
+    )
+    cleaned = asset_cutout._clean_photo_overlays(
+        image,
+        [0, 0, 200, 100],
+        bp,
+        overlay_erase_ids=['pill', 'badge'],
+        source_bboxes={'pill': [10, 4, 150, 80], 'badge': [12, 8, 90, 84]},
+        extra_icon_boxes=[final],
+        lama_client=lambda source, mask: np.zeros_like(source),
+    )
+    allowed = np.zeros(image.shape[:2], bool)
+    allowed[58:82, 38:72] = True
+    allowed[60:82, 68:142] = True
+    assert np.array_equal(cleaned[~allowed], image[~allowed])
+    assert not cleaned[60:80, 40:70].any()
+
+
+def test_extracted_alpha_erases_intrinsic_badge_next_to_glass_without_touching_rim(tmp_path):
+    height, width = 120, 240
+    image = np.full((height, width, 3), (196, 215, 233), np.uint8)
+    image[18:20] = 250
+    expected = image.copy()
+    rgba = np.zeros((40, 56, 4), np.uint8)
+    rgba[5:34, 4:29] = [20, 120, 80, 255]
+    rgba[14:26, 29:53] = [230, 40, 70, 255]
+    x, y = 28, 40
+    crop = image[y : y + 40, x : x + 56]
+    visible = rgba[..., 3] > 0
+    crop[visible] = rgba[..., :3][visible]
+    Image.fromarray(rgba).save(tmp_path / 'symbol.png')
+    bp = NativeSlideBlueprint(
+        background=dict(mode='scenery_cleanplate', scenery_keep_bboxes=[[0, 0, width, height]]),
+        shapes=[dict(id='glass', role='card', bbox=[88, 30, 135, 65])],
+        visual_assets=[dict(id='symbol', asset_kind='icon', bbox=[32, 44, 33, 29])],
+        text_blocks=[dict(id='print', explicit_text='ABC', intrinsic=True, bbox=[58, 54, 22, 12])],
+    )
+    clean_canvas.build_clean_background(
+        image,
+        bp,
+        {},
+        [],
+        tmp_path,
+        preserved_shell_shape_ids={'glass'},
+        confirmed_asset_ids={'symbol'},
+        extracted_assets=[dict(id='symbol', path='symbol.png', bbox=[x, y, 56, 40])],
+    )
+    clean = np.asarray(Image.open(tmp_path / 'bg-clean.png'))
+    assert np.abs(clean.astype(int) - expected).max() <= 4
+    assert np.array_equal(clean[18:20], expected[18:20])

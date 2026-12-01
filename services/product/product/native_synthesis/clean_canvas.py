@@ -379,7 +379,8 @@ def _compute_scenic_text_halo_mask(
     h, w = src_rgb.shape[:2]
     r_halo = max(6, min(28, int(round(0.18 * max(8.0, float(h_line))))))
     reach = max(10, min(24, round(0.28 * max(8, h_line))))
-    pad_s = reach + r_halo + 8
+    reach_x = max(18, min(36, round(0.60 * max(8, h_line))))
+    pad_s = reach_x + r_halo + 8
     wx0 = max(0, int(math.floor(float(tbox[0]))) - pad_s)
     wy0 = max(0, int(math.floor(float(tbox[1]))) - pad_s)
     wx1 = min(w, int(math.ceil(float(tbox[0]) + float(tbox[2]))) + pad_s)
@@ -391,14 +392,15 @@ def _compute_scenic_text_halo_mask(
     local = np.s_[wy0:wy1, wx0:wx1]
     box_x, box_y, box_w, box_h = tbox
 
-    def bounds(pad):
+    def bounds(pad, horizontal=None):
+        horizontal = pad if horizontal is None else horizontal
         return np.s_[
             max(0, math.floor(box_y) - pad - wy0) : min(wy1, math.ceil(box_y + box_h) + pad) - wy0,
-            max(0, math.floor(box_x) - pad - wx0) : min(wx1, math.ceil(box_x + box_w) + pad) - wx0,
+            max(0, math.floor(box_x) - horizontal - wx0) : min(wx1, math.ceil(box_x + box_w) + horizontal) - wx0,
         ]
 
     allowed = np.zeros_like(out[local])
-    allowed[bounds(reach)] = True
+    allowed[bounds(reach, reach_x)] = True
     exclude = blocked.copy() if blocked is not None else np.zeros_like(out)
     exclude[local] |= allowed
     if blocked is not None:
@@ -1235,7 +1237,7 @@ def build_clean_background(
             continue
         ub = asset_u_boxes[a.id]
         if a.asset_kind in ('icon', 'hero_cutout') and any(
-            _inter_area(ub, [x - 24, y, width + 48, height]) > 0
+            _inter_area(ub, [x - 28, y - 28, width + 56, height + 56]) > 0
             for sid in shells
             if sid in shape_u_boxes
             for x, y, width, height in [shape_u_boxes[sid]]
@@ -1250,7 +1252,10 @@ def build_clean_background(
                 bx, by, ex, ey = max(0, ax), max(0, ay), min(w, ax + aw), min(h, ay + ah)
                 if bx < ex and by < ey:
                     support[by:ey, bx:ex] = alpha[by - ay : ey - ay, bx - ax : ex - ax]
-                support = cv2.dilate(support.astype('uint8'), np.ones((3, 3), np.uint8)).astype(bool)
+                radius = 5 if a.asset_kind == 'icon' else 1
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+                support = cv2.dilate(support.astype('uint8'), kernel).astype(bool)
+                untouched_scenery &= ~support
             else:
                 support = _expand_footprint_and_shadow(
                     src_rgb,
@@ -1326,7 +1331,7 @@ def build_clean_background(
     scenic_text_boxes = []
     scenic_records = []
     scenic_mask = np.zeros_like(erase_mask)
-    blocked_text = global_protect_mask | untouched_scenery
+    blocked_text = global_protect_mask.copy()
     for s in blueprint.shapes:
         if s.id in shells:
             continue
@@ -1396,6 +1401,8 @@ def build_clean_background(
                 max(0, math.floor(tx)) : min(w, math.ceil(tx + tw)),
             ].copy()
             scenic_records.append((t_ub, glyph_lab, glyph_mask))
+        # Only stroke-connected pixels supersede a declared scenery region.
+        untouched_scenery &= ~text_mask
         scenic_mask |= text_mask
         erase_mask |= text_mask
 
