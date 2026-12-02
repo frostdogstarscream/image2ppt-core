@@ -3231,8 +3231,13 @@ def _annular_cutout(source_rgb, bbox, text_boxes):
     x, y, w, h = map(round, bbox)
     if min(w, h) < 130 or not 0.70 <= w / h <= 1.42:
         return None
-    core = [x + .25*w, y + .25*h, .5*w, .5*h]
-    inside = [b for b in text_boxes if _inter_area_box(b, core) >= .95*b[2]*b[3]]
+    core = [x + .18*w, y + .18*h, .64*w, .64*h]
+    inside = [
+        b for b in text_boxes
+        if len(b) == 4 and b[2] <= .88*w and b[3] <= .55*h
+        and core[0] <= b[0] + .5*b[2] <= core[0] + core[2]
+        and core[1] <= b[1] + .5*b[3] <= core[1] + core[3]
+    ]
     if not inside:
         return None
     crop = source_rgb[y:y+h, x:x+w].copy()
@@ -3243,11 +3248,11 @@ def _annular_cutout(source_rgb, bbox, text_boxes):
     distance = delta_e_cie2000(rgb_to_lab(crop), rgb_to_lab(np.broadcast_to(background, crop.shape)))
     yy, xx = np.mgrid[:h, :w]
     radius = np.hypot((xx-w/2)/(w/2), (yy-h/2)/(h/2))
-    annulus = (radius >= .65) & (radius <= .94)
-    cavity = radius < .60
+    annulus = (radius >= .70) & (radius <= .98)
+    cavity = radius < .66
     # Reject solid badges and photographs: a ring needs both substantial colored rim
     # and an interior dominated by the same background seen outside it.
-    if np.mean(distance[annulus] >= 9.5) < .35 or np.mean(distance[cavity] < 9.5) < .55:
+    if np.mean(distance[annulus] >= 9.5) < .28 or np.mean(distance[cavity] < 9.5) < .55:
         return None
     rgba = np.dstack((crop, np.where(distance < 9.5, 0, 255).astype(np.uint8)))
     for tx, ty, tw, th in inside:
@@ -3532,12 +3537,12 @@ def extract_visual_assets(
         crop = source_rgb[y:y+h, x:x+w]
         residual = np.abs(crop.astype(float) - cv2.GaussianBlur(crop, (5, 5), 0).astype(float)).mean(axis=2)
         natural_texture = float(np.mean(residual > 12)) > .22
-        eligible = (visual.asset_kind == 'icon' and max(w, h) <= 520) or (visual.asset_kind == 'hero_cutout' and max(w, h) <= 640 and not natural_texture)
+        eligible = (visual.asset_kind == 'icon' and max(w, h) <= 360) or (visual.asset_kind == 'hero_cutout' and max(w, h) <= 320 and not natural_texture)
         if eligible:
             candidates.append(dict(id=visual.id, bbox=box, kind='icon' if visual.asset_kind == 'icon' else 'illustration',
                                    erase_text_bboxes=[b for b in editable_boxes if _inter_area_box(b, box) > 0]))
     for shape in work_bp.shapes:
-        if shape.id in shells and shape.role in ('header_pill', 'arrow_tag', 'section_tag', 'circle_badge') and max(shape.bbox[2:]) <= 560:
+        if (shape.id in shells or shape.id in shape_recon_suspect) and shape.role in ('header_pill', 'arrow_tag', 'section_tag', 'circle_badge') and max(shape.bbox[2:]) <= 520:
             box = [round(n) for n in _clip_box(shape.bbox, w_img, h_img)]
             candidates.append(dict(id='shell_' + shape.id, bbox=box, kind='badge',
                                    erase_text_bboxes=[b for b in editable_boxes if _inter_area_box(b, box) > 0]))
@@ -3547,7 +3552,7 @@ def extract_visual_assets(
         # Optional inference must never interrupt the established bitmap path.
         vec_results = {}
 
-    def emit_recovered(aid, kind, result, hollow=False):
+    def emit_recovered(aid, kind, result, hollow=False, parent_id=None):
         rgba, box = (result if hollow else (result['rgba'], result['bbox']))
         destination = save_dir / f'{aid}.png'
         Image.fromarray(rgba).save(destination)
@@ -3558,6 +3563,8 @@ def extract_visual_assets(
         asset = dict(id=aid, asset_kind=kind, bbox=list(box), raw_bbox=list(box),
                      path=f'{rel_prefix}{destination.name}', sha256=digest(destination),
                      purpose='module', raw_cut_edge_px=0)
+        if parent_id:
+            asset['parent_id'] = parent_id
         if hollow:
             asset['is_hollow_ring'] = True
         else:
@@ -4497,8 +4504,9 @@ def extract_visual_assets(
     for shape in work_bp.shapes:
         aid = 'shell_' + shape.id
         if aid in vec_results:
-            emit_recovered(aid, 'icon', vec_results[aid])
+            emit_recovered(aid, 'icon', vec_results[aid], parent_id=work_parent_of.get(shape.id))
             suppressed_shape_ids.append(shape.id)
+            shells.discard(shape.id)
     bundle = AssetBundle(
         assets=extracted_assets,
         preserved_shell_shape_ids=sorted(shells),

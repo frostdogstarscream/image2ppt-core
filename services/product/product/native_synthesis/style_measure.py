@@ -3693,6 +3693,9 @@ def _calibrate_text_block(
 
     if not raw_lines_txt:
         raw_lines_txt = [' ']
+    elif not tb.intrinsic and not text_locked:
+        from .blueprint import _correct_domain_ocr
+        raw_lines_txt = [_correct_domain_ocr(s) for s in raw_lines_txt]
         line_boxes = [[float(tb.bbox[0]), float(tb.bbox[1]), float(tb.bbox[2]), max(10.0, float(tb.bbox[3]))]]
 
     orig_source_text = '\n'.join(
@@ -4433,10 +4436,9 @@ def _detect_line_multicolor_runs(
         rgb = _parse_hex(color)
         if rgb is None:
             return False
-        return (
-            _contrast_ratio(rgb, surface_rgb) >= (3 if size_pt < 20 else 2.6)
-            and delta_e_cie2000(rgb_to_lab(rgb), surface_lab) >= 22
-        )
+        de_s = float(delta_e_cie2000(rgb_to_lab(rgb), surface_lab))
+        min_cr = 2.35 if (size_pt >= 18 or de_s >= 34.0) else 2.85
+        return _contrast_ratio(rgb, surface_rgb) >= min_cr and de_s >= 22.0
 
     cols_with_ink = np.nonzero(ink_m.sum(axis=0) >= 1)[0]
     if len(cols_with_ink) < 12:
@@ -4514,7 +4516,9 @@ def _detect_line_multicolor_runs(
             if r_bgs:
                 bg_f = np.median(np.vstack(r_bgs), axis=0)
                 bg_t = (int(round(bg_f[0])), int(round(bg_f[1])), int(round(bg_f[2])))
-                if _contrast_ratio(cand_rgb_t, bg_t) < 3.0 or float(delta_e_cie2000(rgb_to_lab(cand_rgb_f), rgb_to_lab(bg_f))) < 22.0:
+                de_local = float(delta_e_cie2000(rgb_to_lab(cand_rgb_f), rgb_to_lab(bg_f)))
+                min_cr_local = 2.35 if (size_pt >= 18 or de_local >= 34.0) else 2.85
+                if _contrast_ratio(cand_rgb_t, bg_t) < min_cr_local or de_local < 22.0:
                     run_col = non_hi_hex
                 else:
                     run_col = _rgb_to_hex(cand_rgb_f)
@@ -4585,8 +4589,19 @@ def _detect_multicolor_runs(
     bot_y1 = min(p_y1, y1 + 4)
     rim_top = lab_full[top_y0:y0, x0:x1] if y0 > top_y0 else crop_lab[:2, :, :]
     rim_bot = lab_full[y1:bot_y1, x0:x1] if bot_y1 > y1 else crop_lab[-2:, :, :]
-    rim = np.vstack([rim_top.reshape(-1, 3), rim_bot.reshape(-1, 3)])
-    rim_col_med = np.median(np.concatenate([rim_top, rim_bot], axis=0), axis=0)
+    top_flat = rim_top.reshape(-1, 3)
+    bot_flat = rim_bot.reshape(-1, 3)
+    top_span = float(delta_e_cie2000(np.percentile(top_flat, 90, axis=0), np.percentile(top_flat, 10, axis=0)))
+    bot_span = float(delta_e_cie2000(np.percentile(bot_flat, 90, axis=0), np.percentile(bot_flat, 10, axis=0)))
+    # If one rim grazes an underline/accent bar while the opposite rim is clean, trust the clean rim.
+    if top_span <= 14.0 and bot_span >= 24.0:
+        clean_rim_2d = rim_top
+    elif bot_span <= 14.0 and top_span >= 24.0:
+        clean_rim_2d = rim_bot
+    else:
+        clean_rim_2d = np.concatenate([rim_top, rim_bot], axis=0)
+    rim = clean_rim_2d.reshape(-1, 3)
+    rim_col_med = np.median(clean_rim_2d, axis=0)
     rim_span = float(delta_e_cie2000(np.percentile(rim, 90, axis=0), np.percentile(rim, 10, axis=0)))
     has_grad_bg = bool(enclosing_style and enclosing_style.get('fill_gradient')) or rim_span >= 10.0
     bg_lab_field: np.ndarray | None = None
@@ -5815,19 +5830,22 @@ def _lock_sibling_kpis(measured, slide_size):
             continue
         median = float(np.median([n['font']['size_pt'] for _, n in stats]))
         for host, node in stats:
-            if not re.fullmatch(r'[\d,.%+\s]+', node['text']) or node['font']['size_pt'] >= .75*median:
+            if not re.fullmatch(r'[\d,.%+\s]+', node['text']) or node['font']['size_pt'] >= .78*median:
                 continue
-            target = .92*median
-            required = sum(_estimate_em(c) for c in node['text'])*target*96/72*1.08
+            em_sum = max(0.5, sum(_estimate_em(c) for c in node['text']))
             available = min(slide_size[0], host.bbox[0]+host.bbox[2])-node['bbox'][0]
+            nx, ny, nw, nh = node['bbox']
             for asset in measured['blueprint'].visual_assets:
                 ax, ay, aw, ah = asset.bbox
-                nx, ny, nw, nh = node['bbox']
-                if ax >= nx+nw and min(ay+ah, ny+nh) > max(ay, ny):
+                ov_h = min(ay+ah, ny+nh) - max(ay, ny)
+                # Ignore thin baseline underlines (`ah < 0.35*nh`); only side-by-side modules clamp width.
+                if ax >= nx + min(nw, 32.0) and ah >= .35*nh and ov_h >= .35*nh:
                     available = min(available, ax-nx-4)
-            if required <= available:
-                node['font']['size_pt'] = target
-                node['bbox'][2] = max(node['bbox'][2], required)
+            target = min(.92*median, available / (em_sum * (96.0/72.0) * 1.06))
+            if target >= max(node['font']['size_pt']*1.2, .72*median):
+                required = em_sum*target*(96.0/72.0)*1.06
+                node['font']['size_pt'] = round(target, 1)
+                node['bbox'][2] = round(max(node['bbox'][2], required), 1)
                 node['wrap'] = False
 
 

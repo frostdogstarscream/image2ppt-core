@@ -860,10 +860,11 @@ def synthesize_slide_ir(
         if ring_idx is None:
             continue
         rx, ry, rw, rh = ir_nodes[ring_idx]['bbox']
-        cavity = [rx + 0.29 * rw, ry + 0.29 * rh, 0.42 * rw, 0.42 * rh]
+        cavity = [rx + 0.18 * rw, ry + 0.18 * rh, 0.64 * rw, 0.64 * rh]
         to_lift = [
             idx for idx in range(ring_idx)
-            if ir_nodes[idx]['type'] == 'text' and _center_in(ir_nodes[idx]['bbox'], cavity)
+            if ir_nodes[idx]['type'] == 'text'
+            and _center_in(ir_nodes[idx].get('source_text_bbox') or ir_nodes[idx]['bbox'], cavity)
         ]
         if to_lift:
             lifted = [ir_nodes[i] for i in to_lift]

@@ -38,7 +38,7 @@ class UnlimitedSvgClient:
         self.base_url = base_url.rstrip('/') if base_url else None
         self.cache_dir = Path(cache_dir)
 
-    def generate_svg(self, image_rgb_or_rgba: np.ndarray | Image.Image, *, temperature=0.0, max_new_tokens=6144, trim_padding=True) -> str | None:
+    def generate_svg(self, image_rgb_or_rgba: np.ndarray | Image.Image, *, temperature=0.0, max_new_tokens=12288, trim_padding=True) -> str | None:
         if not self.base_url:
             return None
         temporary = None

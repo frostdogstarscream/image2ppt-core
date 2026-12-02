@@ -146,11 +146,11 @@ def _strip_border_bg_rgba(rgba: np.ndarray, src_crop: np.ndarray) -> np.ndarray:
 
 def pack_sprite_sheet(src_rgb, candidates):
     sheets=[]; canvas=Image.new('RGB',(2048,2048),'white'); cells=[]; x=y=96; row=0
-    for candidate in candidates[:8]:
+    for candidate in candidates[:4]:
         bx,by,bw,bh=map(int,candidate['bbox']); scale=3 if max(bw,bh)<60 else 2 if max(bw,bh)<140 else 1
         width,height=bw*scale,bh*scale
         if x+width+96>2048: x=96; y+=row+96; row=0
-        if y+height+96>2048 or len(cells)==8:
+        if y+height+96>2048 or len(cells)==4:
             sheets.append((canvas,cells)); canvas=Image.new('RGB',(2048,2048),'white'); cells=[]; x=y=96; row=0
         canvas.paste(Image.fromarray(src_rgb[by:by+bh,bx:bx+bw]).resize((width,height),Image.Resampling.LANCZOS),(x,y))
         cells.append(dict(candidate=candidate,viewbox=[x,y,width,height])); x+=width+96; row=max(row,height)
@@ -194,8 +194,8 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
     if not url: return {}
     out_dir=Path(out_dir); client=UnlimitedSvgClient(url,cache_dir or out_dir/'svg-cache'); generated={}
     valid=[c for c in candidates if len(c['bbox'])==4 and min(c['bbox'][2:])>=14 and c['bbox'][0]>=0 and c['bbox'][1]>=0 and c['bbox'][0]+c['bbox'][2]<=src_rgb.shape[1] and c['bbox'][1]+c['bbox'][3]<=src_rgb.shape[0]]
-    # Prioritize stylized badges/headers first, then compact icons (max 1 sprite sheet per slide for fast 30s latency!)
-    ordered=sorted(valid,key=lambda c:(0 if c.get('kind')=='badge' else 1, c['bbox'][2]*c['bbox'][3]))[:8]
+    # Prioritize stylized badges/headers first, then compact icons (<=4 items per sheet prevents token truncation and finishes in ~45s)
+    ordered=sorted(valid,key=lambda c:(0 if c.get('kind')=='badge' else 1, c['bbox'][2]*c['bbox'][3]))[:4]
     for sheet,cells in pack_sprite_sheet(src_rgb,[c for c in ordered if max(c['bbox'][2:])<=520])[:1]:
         svg=client.generate_svg(sheet,trim_padding=False)
         if svg:
