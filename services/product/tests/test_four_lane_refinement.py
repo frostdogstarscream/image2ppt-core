@@ -55,6 +55,89 @@ def test_colored_banner_and_missing_backing():
     assert measured['parent_of']['label'] == measured['host_of']['label'] == 'sh_auto_banner_label'
 
 
+def test_shared_auto_banner_has_no_occluded_text(tmp_path):
+    from product.scorecard import inspect_pptx
+    source = np.full((240, 500, 3), 240, np.uint8)
+    source[60:130, 40:460] = [15, 75, 180]
+    texts = [node('first', 'First', [60, 80, 140, 30], 20),
+             node('second', 'Second', [250, 80, 140, 30], 20)]
+    for text in texts:
+        text['color'] = 'FFFFFF'
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'))
+    measured = dict(blueprint=plan, text_nodes=texts, parent_of={}, host_of={}, shape_styles={})
+    sm._guard_display_backings(measured, source)
+    sm._guard_display_backings(measured, source)
+    assert len(plan.shapes) == 1
+    assert measured['parent_of']['first'] == measured['parent_of']['second']
+    path = tmp_path/'source.png'
+    Image.fromarray(source).save(path)
+    _, ir_path = synthesize_slide_ir(path, hashlib.sha256(path.read_bytes()).hexdigest(),
+                                     (500, 240), (500, 240), measured, {'color': 'FFFFFF'}, out_dir=tmp_path)
+    result = compile_slide_irs([ir_path], tmp_path/'compiled')
+    assert inspect_pptx(result['pptx'], (500, 240))['exploded_view']['occluded_text_count'] == 0
+
+
+def test_auto_banner_respects_assets_and_existing_shells():
+    source = np.full((200, 400, 3), 240, np.uint8)
+    source[60:120, 40:360] = [15, 75, 180]
+    for kind in ('photo', 'embedded_ui', 'hero_cutout', 'logo'):
+        text = node('label', 'White', [70, 75, 250, 30], 20)
+        text['color'] = 'FFFFFF'
+        plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'),
+            visual_assets=[dict(id='asset', asset_kind=kind, bbox=[40, 60, 320, 60])])
+        measured = dict(blueprint=plan, text_nodes=[text], parent_of={}, host_of={'label': 'asset'})
+        sm._guard_display_backings(measured, source)
+        assert not plan.shapes
+        assert measured['host_of']['label'] == 'asset'
+    for fill_mode in ('solid', 'none'):
+        plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'),
+            shapes=[dict(id='shell', role='banner', fill_mode=fill_mode, bbox=[40, 60, 320, 60])])
+        measured = dict(blueprint=plan, text_nodes=[text], parent_of={}, host_of={},
+                        preserved_shell_shape_ids=['shell'] if fill_mode == 'none' else [])
+        sm._guard_display_backings(measured, source)
+        assert [s.id for s in plan.shapes] == ['shell']
+
+
+def test_circle_badge_size_and_ellipse_center_are_preserved():
+    plan = NativeSlideBlueprint(shapes=[dict(id='step', role='circle_badge', geometry='ellipse', bbox=[20, 20, 38, 38])])
+    text = node('number', '01', [24, 28, 30, 20], 16)
+    text['align'] = 'center'
+    measured = dict(blueprint=plan, text_nodes=[text], parent_of={'number': 'step'})
+    sm._enforce_ellipse_chord_bounds([text], plan, measured['parent_of'], (300, 300))
+    sm._fit_nonwrapping_single_line_texts(measured, (300, 300))
+    assert text['bbox'] == [24, 28, 30, 20] and text['font']['size_pt'] == 16
+    plan.shapes[0].bbox = [20, 20, 160, 160]
+    text.update(text='\u4e1a\u52a1\u00d7\u6280\u672f', bbox=[40, 75, 120, 30], bold=True)
+    text['font']['size_pt'] = 26
+    sm._enforce_ellipse_chord_bounds([text], plan, measured['parent_of'], (300, 300))
+    sm._fit_nonwrapping_single_line_texts(measured, (300, 300))
+    assert abs(text['bbox'][0] + text['bbox'][2]/2 - 100) < .01
+    left, right = sm._container_usable_chord_x(plan.shapes[0], 75, 105, pad_x=6)
+    assert text['bbox'][0] >= left and sum(text['bbox'][::2]) <= right + .01
+    assert sm.PX_PER_PT * text['font']['size_pt'] * sm._estimate_em(text['text']) * 1.10 <= text['bbox'][2]
+
+
+def test_auto_banner_rejects_sparse_scenery_and_asset_intersection():
+    for scenario in ('sparse', 'large', 'asset_edge'):
+        source = np.full((240, 500, 3), 240, np.uint8)
+        if scenario == 'sparse':
+            cv2.line(source, (20, 30), (210, 150), (15, 75, 180), 14)
+            box = [103, 82, 14, 12]
+        elif scenario == 'large':
+            source[20:220, 20:480] = [15, 75, 180]
+            box = [80, 80, 80, 20]
+        else:
+            source[60:120, 40:460] = [15, 75, 180]
+            box = [80, 80, 80, 20]
+        text = node('label', 'White', box, 16)
+        text['color'] = 'FFFFFF'
+        plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'), visual_assets=(
+            [dict(id='photo', asset_kind='photo', bbox=[400, 60, 70, 80])] if scenario == 'asset_edge' else []))
+        measured = dict(blueprint=plan, text_nodes=[text], parent_of={}, host_of={})
+        sm._guard_display_backings(measured, source)
+        assert not plan.shapes
+
+
 def test_narrow_bold_cjk_pill_and_ellipse():
     for geometry in ('roundRect', 'ellipse'):
         plan = NativeSlideBlueprint(shapes=[dict(id='pill', role='subcard', geometry=geometry, bbox=[0, 0, 150, 90])])

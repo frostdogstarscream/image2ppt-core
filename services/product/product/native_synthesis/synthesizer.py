@@ -390,6 +390,10 @@ def synthesize_slide_ir(
         for ph in photos_sorted_small_first:
             pbox = ph['bbox']
             p_area = max(1.0, float(pbox[2]) * float(pbox[3]))
+            current_shape = next((item for item in local_shapes if item.id == cur_h), None)
+            if (current_shape is not None and cur_area < p_area
+                    and _inter_area(current_shape.bbox, pbox) >= .80 * cur_area):
+                continue
             overlay = (s.role in ('header_pill', 'section_tag', 'subcard', 'banner', 'circle_badge', 'arrow_tag')
                        and s_area < 0.20 * p_area and _inter_area(s.bbox, pbox) >= 0.80 * s_area)
             ancestor = ph['id']

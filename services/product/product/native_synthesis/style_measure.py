@@ -4420,7 +4420,7 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
             continue
         area = roi(shape.bbox)
         extra = int((content[area] & (owners[area] == 1)).sum())
-        if shape.id in movable_shells or (plate + extra) / total <= .32:
+        if (plate + extra) / total <= .32:
             owners[area] -= 1
             plate += extra
             accepted.append(shape.id)
@@ -5643,6 +5643,10 @@ def _enforce_ellipse_chord_bounds(
         p_sh = shape_map.get(pid) if pid else None
         if p_sh is None or p_sh.geometry != 'ellipse':
             continue
+        text = str(tn.get('text') or '').strip()
+        if p_sh.role == 'circle_badge' and (min(p_sh.bbox[2:]) < 72 or
+                (len(text) <= 2 and not any('\u4e00' <= c <= '\u9fff' for c in text))):
+            continue
         sx, sy, sw, sh = p_sh.bbox
         min_ey = sy + max(4.0, 0.10 * sh)
         max_ey1 = sy + sh - max(5.0, 0.10 * sh)
@@ -5661,7 +5665,10 @@ def _enforce_ellipse_chord_bounds(
         if nx1 - nx < 36.0:
             nx = cx0
             nx1 = cx1
-        tn['bbox'] = _clip_box([nx, ty, max(24.0, nx1 - nx), th], w_img, h_img)
+        fitted_width = max(24.0, nx1 - nx)
+        if tn.get('align') == 'center' or nx1 - nx < 24.0:
+            nx = sx + sw / 2 - fitted_width / 2
+        tn['bbox'] = _clip_box([nx, ty, fitted_width, th], w_img, h_img)
 
 
 def _strip_glued_cjk_icon_prefixes(
@@ -5747,6 +5754,9 @@ def _fit_nonwrapping_single_line_texts(
         ):
             continue
         sz = float(tn.get('font', {}).get('size_pt') or 14.0)
+        if p_sh.role == 'circle_badge' and (min(p_sh.bbox[2:]) < 72 or
+                (len(txt) <= 2 and not any('\u4e00' <= c <= '\u9fff' for c in txt))):
+            continue
         est_w = PX_PER_PT * sz * _estimate_em(txt) + 8.0
         if (p_sh.bbox[2] <= 360 and tn.get('bold')
                 and any('\u4e00' <= char <= '\u9fff' for char in txt)
@@ -5767,12 +5777,12 @@ def _fit_nonwrapping_single_line_texts(
             if p_sh.role == 'dropdown_box' and est_w > (right_limit - tn['bbox'][0]) and tn['bbox'][0] > p_sh.bbox[0] + 16.0:
                 tn['bbox'][0] = round(max(p_sh.bbox[0] + 16.0, tn['bbox'][0] - 8.0, right_limit - est_w), 1)
             max_box_w = round(max(24.0, right_limit - tn['bbox'][0]), 1)
-            if tn.get('align') == 'center' and p_sh.role in ('header_pill', 'banner', 'section_tag'):
+            if tn.get('align') == 'center' and (p_sh.role in ('header_pill', 'banner', 'section_tag', 'circle_badge', 'subcard') or p_sh.geometry == 'ellipse'):
                 # Preserve exact horizontal center on centered pills/tags!
                 left_limit, _ = _container_usable_chord_x(
                     p_sh, tn['bbox'][1], tn['bbox'][1] + tn['bbox'][3], pad_x=6.0
                 )
-                center = tn['bbox'][0] + tn['bbox'][2] / 2
+                center = p_sh.bbox[0] + p_sh.bbox[2] / 2
                 available = max(1.0, 2 * min(center - left_limit, right_limit - center))
                 width = min(available, max(tn['bbox'][2], est_w))
                 tn['bbox'][0] = round(center - width / 2, 2)
@@ -5798,6 +5808,8 @@ def _guard_display_backings(measured, source):
     height, width = source.shape[:2]
     removed = set(measured.get('suppressed_shape_ids', []))
     for shape in bp.shapes:
+        if shape.id in measured.get('preserved_shell_shape_ids', ()):
+            continue
         if shape.role not in ('card', 'subcard', 'banner') or shape.fill_mode == 'none':
             continue
         x, y, w, h = shape.bbox
@@ -5828,9 +5840,6 @@ def _guard_display_backings(measured, source):
             continue
         if not any(_inter(shape.bbox, n['bbox']) >= 0.9*n['bbox'][2]*n['bbox'][3] for n in titles):
             continue
-        crop = lab[max(0, round(y)):min(height, round(y+h)), max(0, round(x)):min(width, round(x+w))]
-        if not crop.size:
-            continue
         edges = []
         for outer, inner in ((crop[:, :3], crop[:, 7:12]), (crop[:, -3:], crop[:, -12:-7]),
                              (crop[:3], crop[7:12]), (crop[-3:], crop[-12:-7])):
@@ -5848,7 +5857,24 @@ def _guard_display_backings(measured, source):
     outer_color = np.median(outer, axis=0)
     intrinsic = {t.id for t in bp.text_blocks if t.intrinsic}
     shapes = {s.id: s for s in bp.shapes}
+    asset_ids = {a.id for a in bp.visual_assets}
+    protected_assets = [a for a in bp.visual_assets if a.asset_kind in ('photo', 'embedded_ui', 'hero_cutout', 'logo')]
+    shell_ids = set(measured.get('preserved_shell_shape_ids', ()))
     for node in measured['text_nodes']:
+        if (measured['host_of'].get(node['id']) in asset_ids
+                or any(_inter(node['bbox'], a.bbox) > 0 or
+                       _inter(node.get('source_text_bbox', node['bbox']), a.bbox) > 0 for a in protected_assets)):
+            continue
+        enclosing = [s for s in shapes.values() if
+                     _inter(node['bbox'], s.bbox) >= .999 * node['bbox'][2] * node['bbox'][3]
+                     and (s.id in shell_ids or (s.fill_mode != 'none' and
+                          measured.get('shape_styles', {}).get(s.id, {}).get('fill') != 'none'))]
+        if enclosing:
+            existing = next((s for s in enclosing if s.id.startswith('sh_auto_banner_')), None)
+            if existing:
+                measured['parent_of'][node['id']] = existing.id
+                measured['host_of'][node['id']] = existing.id
+            continue
         color = _parse_hex(node.get('color', '000000'))
         parent = shapes.get(measured['parent_of'].get(node['id']))
         if (node['id'] in intrinsic or color is None or rgb_to_lab(color)[0] < 82
@@ -5869,7 +5895,16 @@ def _guard_display_backings(measured, source):
         if not len(ids):
             continue
         bx, by, bw, bh, area = stats[ids[np.argmax(counts)]]
-        if bw < w * .8 or bh < h * .8 or area > width * height * .35:
+        candidate_box = [int(bx), int(by), int(bw), int(bh)]
+        if (bw < w * .8 or bh < h * .8 or bw * bh > width * height * .35
+                or area < .55 * bw * bh
+                or any(_inter(candidate_box, a.bbox) > 0 for a in protected_assets)):
+            continue
+        existing = next((s for s in shapes.values() if s.id.startswith('sh_auto_banner_')
+                         and _inter(candidate_box, s.bbox) / max(1, bw * bh + s.bbox[2] * s.bbox[3] - _inter(candidate_box, s.bbox)) >= .70), None)
+        if existing:
+            measured['parent_of'][node['id']] = existing.id
+            measured['host_of'][node['id']] = existing.id
             continue
         sid = 'sh_auto_banner_' + node['id']
         shape = NativeShapeSpec(id=sid, role='banner', geometry='roundRect', bbox=[int(bx), int(by), int(bw), int(bh)])
@@ -5880,6 +5915,12 @@ def _guard_display_backings(measured, source):
         measured.setdefault('shape_styles', {})[sid] = style
         measured['parent_of'][node['id']] = sid
         measured['host_of'][node['id']] = sid
+        for other in measured['text_nodes']:
+            if (other['id'] not in intrinsic and not measured['parent_of'].get(other['id'])
+                    and measured['host_of'].get(other['id']) not in asset_ids
+                    and _inter(other['bbox'], shape.bbox) >= .999 * other['bbox'][2] * other['bbox'][3]):
+                measured['parent_of'][other['id']] = sid
+                measured['host_of'][other['id']] = sid
 
 
 def _lock_sibling_kpis(measured, slide_size):
