@@ -201,6 +201,10 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
         if svg:
             try: generated.update(split_sprite_svg(svg,cells))
             except (ValueError,ET.ParseError): pass
+        else:
+            for cell in cells[:2]:
+                cand=cell['candidate']; x,y,w,h=map(int,cand['bbox'])
+                generated[cand['id']]=client.generate_svg(src_rgb[y:y+h,x:x+w],trim_padding=True)
     for c in [c for c in ordered if max(c['bbox'][2:])>520][:1]:
         x,y,w,h=map(int,c['bbox']); generated[c['id']]=client.generate_svg(src_rgb[y:y+h,x:x+w],trim_padding=True)
     result={}
