@@ -389,6 +389,8 @@ def _run_stage4_extract_assets(
                     shutil.copy2(cand_wdir, cand_sub)
                     if cand_wdir.with_suffix('.svg').is_file():
                         shutil.copy2(cand_wdir.with_suffix('.svg'), cand_sub.with_suffix('.svg'))
+                    else:
+                        cand_sub.with_suffix('.svg').unlink(missing_ok=True)
                 rel_posix = f'{subdir_posix}/{Path(rel_posix).name}'
             a_copy['path'] = rel_posix
             if (wdir / rel_posix).is_file():
@@ -688,6 +690,28 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
     wdir = page['work_dir']
     ocr_lines = page['ocr_data'].get('lines', [])
     measured = state['measured']
+    # Only reuse vectors whose source specification and extracted placement are unchanged.
+    base_specs = {a.id: a.model_dump() for a in base['measured']['blueprint'].visual_assets}
+    current_specs = {a.id: a.model_dump() for a in measured['blueprint'].visual_assets}
+    base_assets = {a['id']: a for a in base['asset_bundle'].assets}
+    patched_ids = set(page.get('_review_modified_ids', ()))
+    candidate = page.get('_verified_candidate_state')
+    if candidate:
+        candidate_specs = {a.id: a.model_dump() for a in candidate['measured']['blueprint'].visual_assets}
+        for asset in candidate['asset_bundle'].assets:
+            if (asset.get('is_svg_vector') and asset['id'] not in patched_ids
+                    and candidate_specs.get(asset['id']) == current_specs.get(asset['id'])):
+                base_assets[asset['id']] = asset
+    for index, asset in enumerate(state['asset_bundle'].assets):
+        original = base_assets.get(asset['id'])
+        if (asset['id'] in patched_ids or not original or asset.get('is_svg_vector') or not original.get('is_svg_vector')
+                or base_specs.get(asset['id']) != current_specs.get(asset['id'])
+                or original.get('bbox') != asset.get('bbox')):
+            continue
+        path = wdir / original['path']
+        if path.is_file() and path.with_suffix('.svg').is_file() and digest(path) == original.get('sha256'):
+            state['asset_bundle'].assets[index] = copy.deepcopy(original)
+    state['extracted_assets'] = copy.deepcopy(state['asset_bundle'].assets)
     refresh = set(measured.pop('_refresh_decorations', ()))
     if refresh:
         source = page['source_rgb']
@@ -1733,6 +1757,12 @@ def reconstruct_deck_native(
                 for g in ver['patch_groups']
             ]
             cand_info['kept_groups'] = ver['accepted_groups']
+            review_patch = cand_info['patch']
+            res['_review_modified_ids'] = {
+                item.id for item in [*review_patch.asset_patches, *review_patch.added_assets,
+                                     *review_patch.shape_patches, *review_patch.text_patches]
+            } | set(review_patch.dropped_ids)
+            res['_verified_candidate_state'] = cand_info['pass2_state']
             cand_info['review_entry']['accepted_group_count'] = len(ver['accepted_groups'])
             cand_info['review_entry']['rejected_group_count'] = len(ver['rejected_groups'])
 

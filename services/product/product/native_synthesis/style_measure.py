@@ -4252,6 +4252,7 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
 
     candidates = []
     movable_shells = set()
+    sibling_residuals = {}
     for shape in bp.shapes:
         box = shape.bbox
         area = roi(box)
@@ -4299,6 +4300,7 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
                 if len(rim_values) >= 12:
                     span = np.linalg.norm(np.percentile(rim_values, 90, axis=0)-np.percentile(rim_values, 10, axis=0))
                     specular = residual >= 13.5 and span >= 18
+                    sibling_residuals[shape.id] = residual >= 6.0 or span >= 10.0
         if specular:
             movable_shells.add(shape.id)
             candidates.append((1000.0, shape.id, area))
@@ -4404,6 +4406,24 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
             owners[area] -= 1
             plate += extra
             accepted.append(sid)
+    initial = set(accepted)
+    cards = [s for s in bp.shapes if s.role == 'card']
+    for shape in cards:
+        if shape.id in initial or not sibling_residuals.get(shape.id):
+            continue
+        siblings = [s for s in cards if s.id in initial and
+                    ((shape.grid_group and shape.grid_group == s.grid_group) or
+                     (abs(shape.bbox[1] - s.bbox[1]) <= .25 * max(shape.bbox[3], s.bbox[3])
+                      and .55 <= shape.bbox[2] / max(1, s.bbox[2]) <= 1.85
+                      and .55 <= shape.bbox[3] / max(1, s.bbox[3]) <= 1.85))]
+        if len(siblings) < 2:
+            continue
+        area = roi(shape.bbox)
+        extra = int((content[area] & (owners[area] == 1)).sum())
+        if shape.id in movable_shells or (plate + extra) / total <= .32:
+            owners[area] -= 1
+            plate += extra
+            accepted.append(shape.id)
     return accepted
 
 
@@ -5621,7 +5641,7 @@ def _enforce_ellipse_chord_bounds(
             continue
         pid = parent_of.get(tn['id'])
         p_sh = shape_map.get(pid) if pid else None
-        if p_sh is None or p_sh.geometry != 'ellipse' or p_sh.role == 'circle_badge':
+        if p_sh is None or p_sh.geometry != 'ellipse':
             continue
         sx, sy, sw, sh = p_sh.bbox
         min_ey = sy + max(4.0, 0.10 * sh)
@@ -5722,12 +5742,16 @@ def _fit_nonwrapping_single_line_texts(
         p_sh = shape_by_id.get(pid) if pid else None
         if (
             p_sh is None
-            or p_sh.role not in ('dropdown_box', 'subcard', 'header_pill', 'banner', 'section_tag', 'card')
+            or (p_sh.role not in ('dropdown_box', 'subcard', 'header_pill', 'banner', 'section_tag', 'card', 'circle_badge') and p_sh.geometry != 'ellipse')
             or pid in measured.get('preserved_shell_shape_ids', ())
         ):
             continue
         sz = float(tn.get('font', {}).get('size_pt') or 14.0)
         est_w = PX_PER_PT * sz * _estimate_em(txt) + 8.0
+        if (p_sh.bbox[2] <= 360 and tn.get('bold')
+                and any('\u4e00' <= char <= '\u9fff' for char in txt)
+                and (p_sh.role in ('subcard', 'header_pill', 'circle_badge', 'section_tag') or p_sh.geometry == 'ellipse')):
+            est_w = PX_PER_PT * sz * _estimate_em(txt) * 1.10 + 8.0
         _, right_limit = _container_usable_chord_x(p_sh, tn['bbox'][1], tn['bbox'][1] + tn['bbox'][3], pad_x=6.0)
         right_icons = [
             ic for ic in extracted
@@ -5777,6 +5801,19 @@ def _guard_display_backings(measured, source):
         if shape.role not in ('card', 'subcard', 'banner') or shape.fill_mode == 'none':
             continue
         x, y, w, h = shape.bbox
+        crop = lab[max(0, round(y)):min(height, round(y+h)), max(0, round(x)):min(width, round(x+w))]
+        if not crop.size:
+            continue
+        interior = np.median(crop.reshape(-1, 3), axis=0)
+        ring = np.zeros((height, width), bool)
+        ring[max(0, round(y)-5):min(height, round(y+h)+5), max(0, round(x)-5):min(width, round(x+w)+5)] = True
+        ring[max(0, round(y)):min(height, round(y+h)), max(0, round(x)):min(width, round(x+w))] = False
+        contrast = float(delta_e_cie2000(interior, np.median(lab[ring], axis=0))) if ring.any() else 0.0
+        light_text = any(_center_in(n['bbox'], shape.bbox)
+                         and _parse_hex(n.get('color', '000000')) is not None
+                         and rgb_to_lab(_parse_hex(n.get('color', '000000')))[0] >= 75
+                         for n in measured['text_nodes'])
+        light_on_dark = light_text and (interior[0] <= 72 or np.linalg.norm(interior[1:]) >= 22)
         titles = [n for n in measured['text_nodes'] if n['bbox'][3] >= 68 or n['font']['size_pt'] >= 36]
         partial_hero = any(a.asset_kind == 'hero_cutout' and a.bbox[2]*a.bbox[3] >= 45000
                            and 0.18 <= _inter(shape.bbox, a.bbox)/(a.bbox[2]*a.bbox[3]) <= 0.88
@@ -5784,8 +5821,10 @@ def _guard_display_backings(measured, source):
         sliced_stat = any(n['bbox'][3] >= 52 and re.fullmatch(r'[\d,.%+\s]+', n['text'])
                           and 0 < _inter(shape.bbox, n['bbox']) < 0.95*n['bbox'][2]*n['bbox'][3]
                           for n in measured['text_nodes'])
-        if partial_hero or sliced_stat:
+        if (partial_hero or sliced_stat) and not (shape.role == 'banner' and light_on_dark):
             removed.add(shape.id)
+            continue
+        if contrast >= 16 or light_on_dark:
             continue
         if not any(_inter(shape.bbox, n['bbox']) >= 0.9*n['bbox'][2]*n['bbox'][3] for n in titles):
             continue
@@ -5805,6 +5844,42 @@ def _guard_display_backings(measured, source):
     bp.shapes = [s for s in bp.shapes if s.id not in removed]
     for mapping in ('parent_of', 'host_of'):
         measured[mapping] = {k: v for k, v in measured.get(mapping, {}).items() if k not in removed and v not in removed}
+    outer = np.concatenate((lab[0], lab[-1], lab[:, 0], lab[:, -1]))
+    outer_color = np.median(outer, axis=0)
+    intrinsic = {t.id for t in bp.text_blocks if t.intrinsic}
+    shapes = {s.id: s for s in bp.shapes}
+    for node in measured['text_nodes']:
+        color = _parse_hex(node.get('color', '000000'))
+        parent = shapes.get(measured['parent_of'].get(node['id']))
+        if (node['id'] in intrinsic or color is None or rgb_to_lab(color)[0] < 82
+                or (parent is not None and parent.fill_mode != 'none'
+                    and measured.get('shape_styles', {}).get(parent.id, {}).get('fill') != 'none')):
+            continue
+        x, y, w, h = node.get('source_text_bbox', node['bbox'])
+        crop = lab[max(0, round(y)):min(height, round(y+h)), max(0, round(x)):min(width, round(x+w))]
+        if not crop.size:
+            continue
+        backdrop = np.median(crop.reshape(-1, 3), axis=0)
+        if not (backdrop[0] <= 68 or np.linalg.norm(backdrop[1:]) >= 26) or delta_e_cie2000(backdrop, outer_color) < 22:
+            continue
+        mask = (delta_e_cie2000(lab, backdrop) < 16).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+        region = labels[max(0, round(y)):min(height, round(y+h)), max(0, round(x)):min(width, round(x+w))]
+        ids, counts = np.unique(region[region > 0], return_counts=True)
+        if not len(ids):
+            continue
+        bx, by, bw, bh, area = stats[ids[np.argmax(counts)]]
+        if bw < w * .8 or bh < h * .8 or area > width * height * .35:
+            continue
+        sid = 'sh_auto_banner_' + node['id']
+        shape = NativeShapeSpec(id=sid, role='banner', geometry='roundRect', bbox=[int(bx), int(by), int(bw), int(bh)])
+        exclusion = lab[..., 0] >= 82
+        style, _ = _sample_shape_style(source, shape, exclusion, src_lab=lab)
+        bp.shapes.append(shape)
+        shapes[sid] = shape
+        measured.setdefault('shape_styles', {})[sid] = style
+        measured['parent_of'][node['id']] = sid
+        measured['host_of'][node['id']] = sid
 
 
 def _lock_sibling_kpis(measured, slide_size):
@@ -5903,8 +5978,8 @@ def _finalize_layout(
             _deoverlap_sibling_texts(text_nodes, slide_size, bp=bp, parent_of=parent_of, locked_fields=lf)
 
     _enforce_ellipse_chord_bounds(text_nodes, bp, parent_of, slide_size, locked_fields=lf)
-    _fit_nonwrapping_single_line_texts(measured, slide_size, locked_fields=lf)
     _lock_measured_font_sizes(measured, bp, parent_of, lf)
+    _fit_nonwrapping_single_line_texts(measured, slide_size, locked_fields=lf)
 
     for node in text_nodes:
         if node['id'] in shell_slots:

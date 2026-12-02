@@ -390,6 +390,16 @@ def synthesize_slide_ir(
         for ph in photos_sorted_small_first:
             pbox = ph['bbox']
             p_area = max(1.0, float(pbox[2]) * float(pbox[3]))
+            overlay = (s.role in ('header_pill', 'section_tag', 'subcard', 'banner', 'circle_badge', 'arrow_tag')
+                       and s_area < 0.20 * p_area and _inter_area(s.bbox, pbox) >= 0.80 * s_area)
+            ancestor = ph['id']
+            seen = set()
+            while ancestor is not None and ancestor not in seen and ancestor != s.id:
+                seen.add(ancestor)
+                ancestor = host_of.get(ancestor)
+            if overlay and ancestor != s.id:
+                host_of[s.id] = ph['id']
+                break
             if p_area <= s_area * 1.12 or p_area >= cur_area:
                 continue
             if _center_in(s.bbox, pbox) and _inter_area(s.bbox, pbox) >= 0.50 * s_area:

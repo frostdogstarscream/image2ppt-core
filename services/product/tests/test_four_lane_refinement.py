@@ -37,6 +37,116 @@ def test_partial_hero_card_removed():
     assert measured['suppressed_shape_ids'] == ['card']
 
 
+def test_colored_banner_and_missing_backing():
+    source = np.full((200, 400, 3), 240, np.uint8)
+    source[60:120, 40:360] = [15, 75, 180]
+    text = node('label', 'White label', [70, 75, 250, 30], 20)
+    text['color'] = 'FFFFFF'
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'),
+                                shapes=[dict(id='band', role='banner', bbox=[40, 60, 320, 60])])
+    measured = dict(blueprint=plan, text_nodes=[text], parent_of={'label': 'band'})
+    sm._guard_display_backings(measured, source)
+    assert [s.id for s in plan.shapes] == ['band']
+    plan.shapes = []
+    measured['parent_of'] = {}
+    sm._guard_display_backings(measured, source)
+    assert plan.shapes[0].geometry == 'roundRect'
+    assert plan.shapes[0].bbox == [40, 60, 320, 60]
+    assert measured['parent_of']['label'] == measured['host_of']['label'] == 'sh_auto_banner_label'
+
+
+def test_narrow_bold_cjk_pill_and_ellipse():
+    for geometry in ('roundRect', 'ellipse'):
+        plan = NativeSlideBlueprint(shapes=[dict(id='pill', role='subcard', geometry=geometry, bbox=[0, 0, 150, 90])])
+        text = node('label', '\u9879\u76ee\u65b0\u589e\u6295\u5165', [10, 30, 130, 30], 24)
+        text['bold'] = True
+        measured = dict(blueprint=plan, text_nodes=[text], parent_of={'label': 'pill'})
+        sm._enforce_ellipse_chord_bounds([text], plan, measured['parent_of'], (200, 100))
+        sm._fit_nonwrapping_single_line_texts(measured, (200, 100))
+        required = sm.PX_PER_PT * text['font']['size_pt'] * sm._estimate_em(text['text']) * 1.10
+        assert required <= text['bbox'][2]
+
+
+def test_photo_overlay_pill_above_photo(tmp_path):
+    source = tmp_path / 'source.png'
+    Image.new('RGB', (400, 300), 'white').save(source)
+    plan = NativeSlideBlueprint(shapes=[
+        dict(id='frame', role='card', bbox=[20, 20, 360, 260]),
+        dict(id='pill', role='header_pill', bbox=[50, 60, 120, 40], parent_id='frame')],
+        visual_assets=[dict(id='photo', asset_kind='photo', bbox=[20, 20, 360, 260])])
+    measured = dict(blueprint=plan, text_nodes=[node('label', 'Photo', [60, 65, 100, 30], 16)],
+                    parent_of={'pill': 'frame', 'label': 'pill'}, host_of={'pill': 'frame', 'label': 'pill'}, shape_styles={})
+    asset = dict(id='photo', asset_kind='photo', bbox=[20, 20, 360, 260], path='source.png', sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+    ir, ir_path = synthesize_slide_ir(source, asset['sha256'], (400, 300), (400, 300), measured,
+                                {'color': 'FFFFFF'}, extracted_assets=[asset], out_dir=tmp_path)
+    nodes = {n['id']: n for n in ir['nodes']}
+    assert nodes['label']['z'] > nodes['pill']['z'] > nodes['photo']['z']
+    from product.scorecard import inspect_pptx
+    result = compile_slide_irs([ir_path], tmp_path/'compiled')
+    assert inspect_pptx(result['pptx'], (400, 300))['exploded_view']['occluded_text_count'] == 0
+
+
+def test_glass_sibling_propagation():
+    source = np.full((180, 600, 3), 230, np.uint8)
+    shapes, texts, parents = [], [], {}
+    for i, amplitude in enumerate((80, 80, 40)):
+        x = 20 + i * 190
+        source[30:130, x:x+160, 0] = (170 + amplitude * np.sin(np.arange(160) / 6)).astype(np.uint8)
+        shapes.append(dict(id=f'card{i}', role='card', bbox=[x, 30, 160, 100]))
+        texts.append(dict(id=f't{i}', explicit_text='Label', bbox=[x+30, 60, 80, 20], parent_id=f'card{i}'))
+        parents[f't{i}'] = f'card{i}'
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate', scenery_keep_bboxes=[[0, 0, 600, 180]]), shapes=shapes, text_blocks=texts)
+    shells = sm._preserved_scenery_shells(source, rgb_to_lab(source), plan, parents,
+                                         {s.id: {'fill': 'EEEEEE'} for s in plan.shapes}, {}, None)
+    assert set(shells) == {'card0', 'card1', 'card2'}
+
+
+def test_staging_svg_pair_and_stale_cleanup(tmp_path, monkeypatch):
+    from product.native_synthesis import pipeline
+    source = tmp_path / 'icon.png'
+    Image.new('RGB', (20, 20), 'red').save(source)
+    sidecar = source.with_suffix('.svg')
+    sidecar.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+    def extract(*args, **kwargs):
+        return [dict(id='icon', path='icon.png', bbox=[0, 0, 20, 20], asset_kind='icon')], {}
+    monkeypatch.setattr(pipeline._asset_cutout_mod, 'extract_visual_assets', extract)
+    measured = dict(blueprint=NativeSlideBlueprint(), parent_of={}, shape_styles={}, text_nodes=[])
+    pipeline._run_stage4_extract_assets(np.zeros((30, 30, 3), np.uint8), measured, [], tmp_path, assets_subdir='pass2')
+    assert (tmp_path/'pass2/icon.svg').read_bytes() == sidecar.read_bytes()
+    sidecar.unlink()
+    pipeline._run_stage4_extract_assets(np.zeros((30, 30, 3), np.uint8), measured, [], tmp_path, assets_subdir='pass2')
+    assert not (tmp_path/'pass2/icon.svg').exists()
+
+
+def test_hybrid_prefers_unchanged_verified_vector(tmp_path, monkeypatch):
+    import copy
+    import pytest
+    from product.native_synthesis import pipeline
+    from product.native_synthesis.contracts import AssetBundle
+    path = tmp_path/'vector.png'
+    Image.new('RGB', (20, 20), 'blue').save(path)
+    path.with_suffix('.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+    asset = dict(id='icon', path='vector.png', bbox=[0, 0, 20, 20], is_svg_vector=True,
+                 sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    plan = NativeSlideBlueprint(visual_assets=[dict(id='icon', asset_kind='icon', bbox=[0, 0, 20, 20])])
+    measured = dict(blueprint=plan)
+    base = dict(measured=measured, asset_bundle=AssetBundle(assets=[asset]), bg_result={})
+    class StopBeforeRendering(Exception):
+        pass
+    def stop(*args, **kwargs):
+        raise StopBeforeRendering()
+    monkeypatch.setattr(pipeline, 'refresh_clean_background_incremental', stop)
+    page = dict(pass1_state=base, work_dir=tmp_path, ocr_data={}, source_rgb=np.zeros((30, 30, 3)),
+                donor_paths=[], layer_dir=None, lama_client=None, anchor_pack=None, masks=None)
+    for modified in (False, True):
+        raster = dict(asset, path='raster.png', is_svg_vector=False)
+        state = dict(measured=copy.deepcopy(measured), asset_bundle=AssetBundle(assets=[raster]))
+        page['_review_modified_ids'] = {'icon'} if modified else set()
+        with pytest.raises(StopBeforeRendering):
+            pipeline._stage_verified_subset(page, state, 1)
+        assert state['asset_bundle'].assets[0]['is_svg_vector'] is (not modified)
+
+
 def test_kpi_lock():
     plan = NativeSlideBlueprint(shapes=[dict(id='a', role='card', bbox=[0, 0, 300, 200]), dict(id='b', role='card', bbox=[320, 0, 300, 200])])
     measured = dict(blueprint=plan, text_nodes=[node('a1', '3000+', [20, 20, 70, 60], 15), node('b1', '82%', [340, 20, 160, 60], 48)])
