@@ -94,37 +94,66 @@ def clean_and_deletter_svg(svg: str, erase_text_bboxes=()) -> str:
     root = ET.fromstring(svg); vx,vy,vw,vh = _view(root)
     ids = {e.get('id'):e for e in root.iter() if e.get('id')}
     boxes = [(x-6,y-6,x+w+6,y+h+6) for x,y,w,h in erase_text_bboxes]
+    seen_fg = False
     def visit(parent):
-        foreground = False
+        nonlocal seen_fg
         for child in list(parent):
             tag = _tag(child)
             if tag == 'defs': continue
             box = _bounds(child,ids)
             area = max(0,(box[2]-box[0])*(box[3]-box[1])) if box else 0
             named_bg = tag == 'g' and re.fullmatch(r'bg|background|canvas|backdrop|page[-_]?bg',child.get('id',''),re.I)
-            edges = sum([box[0]<=vx+1,box[1]<=vy+1,box[2]>=vx+vw-1,box[3]>=vy+vh-1]) if box else 0
-            background = parent is root and not foreground and tag in ('path','rect') and area>=.85*vw*vh and edges>=3
+            edges = sum([box[0]<=vx+2,box[1]<=vy+2,box[2]>=vx+vw-2,box[3]>=vy+vh-2]) if box else 0
+            background = not seen_fg and tag in ('path','rect') and area>=.82*vw*vh and edges>=3
             lettering = box and any(_overlap(box,b)>0 for b in boxes) and tag=='g' and re.search(r'letter|text|label|caption|title|glyph|char|word',child.get('id',''),re.I)
             glyph = box and area>0 and area<.45*vw*vh and tag in ('path','use','text') and any(_overlap(box,b)/area>=.6 for b in boxes)
             if named_bg or background or lettering or glyph:
                 parent.remove(child)
             else:
                 visit(child)
-                if box: foreground = True
+                if box and tag in ('path','rect','circle','ellipse','polygon','polyline','use'):
+                    seen_fg = True
     visit(root)
     return ET.tostring(root,encoding='unicode')
 
 
+def _strip_border_bg_rgba(rgba: np.ndarray, src_crop: np.ndarray) -> np.ndarray:
+    """If a sprite-sheet cell kept an opaque rectangular tile matching src_crop's border, make border-connected bg transparent."""
+    import cv2
+    h, w = rgba.shape[:2]
+    if h < 8 or w < 8:
+        return rgba
+    alpha = rgba[:, :, 3]
+    border_a = np.concatenate([alpha[0, :], alpha[-1, :], alpha[:, 0], alpha[:, -1]])
+    if float(np.mean(border_a >= 200)) < 0.45:
+        return rgba
+    src_border = np.concatenate([src_crop[0, :], src_crop[-1, :], src_crop[:, 0], src_crop[:, -1]]).astype(np.float32)
+    bg_med = np.median(src_border, axis=0)
+    diff = np.max(np.abs(rgba[:, :, :3].astype(np.float32) - bg_med[None, None, :]), axis=2)
+    bg_like = ((diff <= 20.0) & (alpha >= 128)).astype(np.uint8)
+    nlab, labels = cv2.connectedComponents(bg_like, connectivity=8)
+    if nlab <= 1:
+        return rgba
+    border_lbls = set(np.unique(np.concatenate([labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]]))) - {0}
+    if not border_lbls:
+        return rgba
+    out = rgba.copy()
+    kill = np.isin(labels, list(border_lbls))
+    if float(np.mean(~kill & (out[:, :, 3] >= 180))) >= 0.04:
+        out[:, :, 3][kill] = 0
+    return out
+
+
 def pack_sprite_sheet(src_rgb, candidates):
-    sheets=[]; canvas=Image.new('RGB',(2048,2048),'white'); cells=[]; x=y=64; row=0
-    for candidate in candidates:
-        bx,by,bw,bh=map(int,candidate['bbox']); scale=3 if max(bw,bh)<60 else 2 if max(bw,bh)<120 else 1
+    sheets=[]; canvas=Image.new('RGB',(2048,2048),'white'); cells=[]; x=y=96; row=0
+    for candidate in candidates[:8]:
+        bx,by,bw,bh=map(int,candidate['bbox']); scale=3 if max(bw,bh)<60 else 2 if max(bw,bh)<140 else 1
         width,height=bw*scale,bh*scale
-        if x+width+64>2048: x=64; y+=row+64; row=0
-        if y+height+64>2048 or len(cells)==16:
-            sheets.append((canvas,cells)); canvas=Image.new('RGB',(2048,2048),'white'); cells=[]; x=y=64; row=0
+        if x+width+96>2048: x=96; y+=row+96; row=0
+        if y+height+96>2048 or len(cells)==8:
+            sheets.append((canvas,cells)); canvas=Image.new('RGB',(2048,2048),'white'); cells=[]; x=y=96; row=0
         canvas.paste(Image.fromarray(src_rgb[by:by+bh,bx:bx+bw]).resize((width,height),Image.Resampling.LANCZOS),(x,y))
-        cells.append(dict(candidate=candidate,viewbox=[x,y,width,height])); x+=width+64; row=max(row,height)
+        cells.append(dict(candidate=candidate,viewbox=[x,y,width,height])); x+=width+96; row=max(row,height)
     if cells: sheets.append((canvas,cells))
     return sheets
 
@@ -165,15 +194,17 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
     if not url: return {}
     out_dir=Path(out_dir); client=UnlimitedSvgClient(url,cache_dir or out_dir/'svg-cache'); generated={}
     valid=[c for c in candidates if len(c['bbox'])==4 and min(c['bbox'][2:])>=14 and c['bbox'][0]>=0 and c['bbox'][1]>=0 and c['bbox'][0]+c['bbox'][2]<=src_rgb.shape[1] and c['bbox'][1]+c['bbox'][3]<=src_rgb.shape[0]]
-    for sheet,cells in pack_sprite_sheet(src_rgb,[c for c in valid if max(c['bbox'][2:])<=520]):
+    # Prioritize stylized badges/headers first, then compact icons (max 1 sprite sheet per slide for fast 30s latency!)
+    ordered=sorted(valid,key=lambda c:(0 if c.get('kind')=='badge' else 1, c['bbox'][2]*c['bbox'][3]))[:8]
+    for sheet,cells in pack_sprite_sheet(src_rgb,[c for c in ordered if max(c['bbox'][2:])<=520])[:1]:
         svg=client.generate_svg(sheet,trim_padding=False)
         if svg:
             try: generated.update(split_sprite_svg(svg,cells))
             except (ValueError,ET.ParseError): pass
-    for c in [c for c in valid if max(c['bbox'][2:])>520][:2]:
+    for c in [c for c in ordered if max(c['bbox'][2:])>520][:1]:
         x,y,w,h=map(int,c['bbox']); generated[c['id']]=client.generate_svg(src_rgb[y:y+h,x:x+w],trim_padding=True)
     result={}
-    for c in valid:
+    for c in ordered:
         try:
             svg=generated.get(c['id'])
             if not svg: continue
@@ -182,7 +213,7 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
                 boxes.extend(line['bbox'] for line in ocr_lines if 'bbox' in line and _overlap((x,y,x+w,y+h),(line['bbox'][0],line['bbox'][1],line['bbox'][0]+line['bbox'][2],line['bbox'][1]+line['bbox'][3]))>0)
             vx,vy,vw,vh=_view(ET.fromstring(svg))
             svg=clean_and_deletter_svg(svg,[(vx+(a-x)*vw/w,vy+(b-y)*vh/h,cw*vw/w,ch*vh/h) for a,b,cw,ch in boxes])
-            rgba=rasterize_svg(svg,w,h); alpha=rgba[:,:,3]
+            rgba=_strip_border_bg_rgba(rasterize_svg(svg,w,h), src_rgb[y:y+h,x:x+w]); alpha=rgba[:,:,3]
             if np.mean(alpha==0)>=.94 or np.mean(alpha>=200)<.03: continue
             mask=alpha>=180
             for a,b,cw,ch in boxes:

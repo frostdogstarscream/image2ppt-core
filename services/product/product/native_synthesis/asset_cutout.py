@@ -728,8 +728,11 @@ def _clean_photo_overlays(
     if not dil.any():
         return crop_rgb
     if lama_client is not None:
-        filled = lama_client(crop_rgb.copy(), dil)
-        return np.where(dil[..., None], filled, crop_rgb)
+        try:
+            filled = lama_client(crop_rgb.copy(), dil)
+            return np.where(dil[..., None], filled, crop_rgb)
+        except Exception:
+            pass
     return cv2.inpaint(crop_rgb, dil.astype(np.uint8) * 255, 4, cv2.INPAINT_TELEA)
 
 

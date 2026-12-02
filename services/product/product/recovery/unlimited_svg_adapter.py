@@ -38,7 +38,7 @@ class UnlimitedSvgClient:
         self.base_url = base_url.rstrip('/') if base_url else None
         self.cache_dir = Path(cache_dir)
 
-    def generate_svg(self, image_rgb_or_rgba: np.ndarray | Image.Image, *, temperature=0.0, max_new_tokens=24000, trim_padding=True) -> str | None:
+    def generate_svg(self, image_rgb_or_rgba: np.ndarray | Image.Image, *, temperature=0.0, max_new_tokens=6144, trim_padding=True) -> str | None:
         if not self.base_url:
             return None
         temporary = None
@@ -51,7 +51,7 @@ class UnlimitedSvgClient:
             if target.exists():
                 svg = target.read_text('utf-8')
             else:
-                with httpx.Client(trust_env=False, timeout=240.0) as client:
+                with httpx.Client(trust_env=False, timeout=300.0) as client:
                     response = client.post(self.base_url + '/v1/svg', json={'image_base64': base64.b64encode(data).decode(), 'temperature': temperature, 'max_new_tokens': max_new_tokens, 'trim_padding': trim_padding})
                     response.raise_for_status()
                     svg = response.json().get('svg') if 'json' in response.headers.get('content-type', '') else response.text
