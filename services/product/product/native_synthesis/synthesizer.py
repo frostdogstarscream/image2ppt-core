@@ -104,6 +104,9 @@ def _shape_to_ir_node(shape: NativeShapeSpec, style: dict, z: int, ev_id: str, c
     if style.get('fill_opacity') is not None and fill_val != 'none':
         node['fill_opacity'] = round(max(0.0, min(1.0, float(style['fill_opacity']))), 3)
 
+    if shape.geometry == 'custom' and style.get('custom_paths'):
+        node['custom_paths'] = copy.deepcopy(style['custom_paths'])
+
     raw_line = style.get('line')
     if isinstance(raw_line, dict) and raw_line.get('color'):
         ln_clean: dict = {k: v for k, v in raw_line.items() if k in _VALID_LINE_KEYS and v is not None}
@@ -272,6 +275,13 @@ def synthesize_slide_ir(
     assets_list, suppressed_shape_ids, suppressed_text_ids, discovered_dividers = _unpack_asset_bundle(
         eff_bundle, extracted_assets
     )
+    for asset in assets_list:
+        if asset.get('is_hollow_ring'):
+            x, y, w, h = asset['bbox']
+            cavity = [x+.29*w, y+.29*h, .42*w, .42*h]
+            for text in measured.get('text_nodes', []):
+                if _center_in(text['bbox'], cavity):
+                    suppressed_text_ids.discard(text['id'])
 
     shells = set(
         eff_bundle.preserved_shell_shape_ids
@@ -768,6 +778,10 @@ def synthesize_slide_ir(
 
         is_multiline = '\n' in t_text
         raw_paras = tn.get('paragraphs')
+        paragraph_runs = tn.get('paragraph_runs') or (measured.get('text_styles', {}).get(tn['id'], {}).get('paragraph_runs'))
+        if paragraph_runs and not is_multiline:
+            raw_paras = [{'text': t_text, 'font': font_spec, 'bold': t_bold,
+                          'color': t_color, 'align': t_align, 'runs': paragraph_runs}]
 
         if raw_paras or is_multiline:
             # Multi-line contract (`ir.mjs:61-91`): NEVER emit top-level `runs` alongside `paragraphs`;
@@ -838,6 +852,28 @@ def synthesize_slide_ir(
     for tk, tid in children.get(None, []):
         _emit_subtree(tk, tid)
 
+    # Ensure text nodes inside hollow annular rings sit cleanly above the ring before group contiguity verification
+    for asset in assets_list:
+        if not asset.get('is_hollow_ring'):
+            continue
+        ring_idx = next((idx for idx, n in enumerate(ir_nodes) if n['id'] == asset['id']), None)
+        if ring_idx is None:
+            continue
+        rx, ry, rw, rh = ir_nodes[ring_idx]['bbox']
+        cavity = [rx + 0.29 * rw, ry + 0.29 * rh, 0.42 * rw, 0.42 * rh]
+        to_lift = [
+            idx for idx in range(ring_idx)
+            if ir_nodes[idx]['type'] == 'text' and _center_in(ir_nodes[idx]['bbox'], cavity)
+        ]
+        if to_lift:
+            lifted = [ir_nodes[i] for i in to_lift]
+            lift_set = set(to_lift)
+            rem = [n for i, n in enumerate(ir_nodes) if i not in lift_set]
+            new_ring_idx = next(idx for idx, n in enumerate(rem) if n['id'] == asset['id'])
+            ir_nodes = rem[:new_ring_idx + 1] + lifted + rem[new_ring_idx + 1:]
+    for new_z, node_item in enumerate(ir_nodes, 1):
+        node_item['z'] = new_z
+
     # Defensive contiguity & single-membership check matching `scripts/ir.mjs:332-346`
     node_idx_map = {n['id']: idx for idx, n in enumerate(ir_nodes)}
     verified_groups: list[dict] = []
@@ -858,7 +894,6 @@ def synthesize_slide_ir(
             claimed_members.update(mids)
             group_leaves_map[grp['id']] = leaves_sorted
             verified_groups.append({'id': grp['id'], 'member_ids': mids})
-
     bg_color = str(bg_result.get('color') or 'FFFFFF').lstrip('#').upper()
     ir = {
         'schema_version': '0.1',

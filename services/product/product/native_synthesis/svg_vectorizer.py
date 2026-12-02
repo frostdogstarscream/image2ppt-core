@@ -1,0 +1,198 @@
+﻿"""Batched optional SVG recovery; rejected vectors never replace raster assets."""
+from pathlib import Path
+from copy import deepcopy
+import re
+import xml.etree.ElementTree as ET
+import numpy as np
+from PIL import Image
+import fitz
+from ..recovery.unlimited_svg_adapter import UnlimitedSvgClient, default_unlimited_svg_url
+
+NUM = r'[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?'
+SVG = 'http://www.w3.org/2000/svg'
+ET.register_namespace('', SVG)
+
+
+def _tag(element):
+    return element.tag.split('}')[-1]
+
+
+def _bounds(element, ids, seen=()):
+    tag = _tag(element)
+    number = lambda key, default=0: float(element.get(key, default))
+    points = []
+    if tag == 'use':
+        ref = element.get('href', element.get('{http://www.w3.org/1999/xlink}href', '')).lstrip('#')
+        if ref in ids and ref not in seen:
+            box = _bounds(ids[ref], ids, seen + (ref,))
+            if box:
+                points = [(box[0]+number('x'), box[1]+number('y')), (box[2]+number('x'), box[3]+number('y'))]
+    elif tag == 'rect':
+        points = [(number('x'), number('y')), (number('x')+number('width'), number('y')+number('height'))]
+    elif tag in ('circle', 'ellipse'):
+        rx, ry = (number('r'), number('r')) if tag == 'circle' else (number('rx'), number('ry'))
+        points = [(number('cx')-rx, number('cy')-ry), (number('cx')+rx, number('cy')+ry)]
+    elif tag in ('polygon', 'polyline'):
+        values = list(map(float, re.findall(NUM, element.get('points', ''))))
+        points = list(zip(values[::2], values[1::2]))
+    elif tag == 'path':
+        tokens = re.findall(r'[MmLlHhVvCcSsQqTtAaZz]|'+NUM, element.get('d', ''))
+        current = np.zeros(2); start = current.copy(); index = 0; command = 'M'
+        counts = dict(M=2,L=2,H=1,V=1,C=6,S=4,Q=4,T=2,A=7)
+        while index < len(tokens):
+            if tokens[index].isalpha():
+                command = tokens[index]; index += 1
+                if command.upper() == 'Z':
+                    current = start.copy(); points.append(tuple(current)); continue
+            count = counts.get(command.upper())
+            if not count or index+count > len(tokens):
+                break
+            values = list(map(float, tokens[index:index+count])); index += count
+            relative = command.islower(); kind = command.upper()
+            if kind in ('H','V'):
+                axis = 0 if kind == 'H' else 1
+                current[axis] = values[0] + (current[axis] if relative else 0)
+                points.append(tuple(current))
+            else:
+                pairs = [np.array(values[-2:])] if kind == 'A' else [np.array(values[i:i+2]) for i in range(0,count,2)]
+                pairs = [pair + current if relative else pair for pair in pairs]
+                if kind == 'A':
+                    # Conservative arc envelope protects continuous underlying shapes.
+                    radius = max(abs(values[0]), abs(values[1]))
+                    points.extend([tuple(current-radius), tuple(current+radius), tuple(pairs[-1]-radius), tuple(pairs[-1]+radius)])
+                points.extend(map(tuple,pairs)); current = pairs[-1]
+                if kind == 'M':
+                    start = current.copy(); command = 'l' if relative else 'L'
+    elif tag not in ('defs','linearGradient','radialGradient'):
+        for child in element:
+            box = _bounds(child, ids, seen)
+            if box:
+                points.extend([(box[0],box[1]),(box[2],box[3])])
+    if not points:
+        return None
+    points = np.array(points)
+    for name, args in reversed(re.findall(r'(\w+)\(([^)]*)\)', element.get('transform',''))):
+        values = list(map(float,re.findall(NUM,args)))
+        if name == 'translate': points += [values[0],values[1] if len(values)>1 else 0]
+        elif name == 'scale': points *= [values[0],values[1] if len(values)>1 else values[0]]
+        elif name == 'matrix':
+            a,b,c,d,e,f = values; points = points @ np.array([[a,b],[c,d]]) + [e,f]
+        else:
+            raise ValueError('Unsupported transform; retain raster')
+    return (*points.min(axis=0), *points.max(axis=0))
+
+
+def _view(root):
+    return list(map(float,root.get('viewBox',f"0 0 {root.get('width')} {root.get('height')}").replace(',',' ').split()))
+
+
+def _overlap(a,b):
+    return max(0,min(a[2],b[2])-max(a[0],b[0]))*max(0,min(a[3],b[3])-max(a[1],b[1]))
+
+
+def clean_and_deletter_svg(svg: str, erase_text_bboxes=()) -> str:
+    root = ET.fromstring(svg); vx,vy,vw,vh = _view(root)
+    ids = {e.get('id'):e for e in root.iter() if e.get('id')}
+    boxes = [(x-6,y-6,x+w+6,y+h+6) for x,y,w,h in erase_text_bboxes]
+    def visit(parent):
+        foreground = False
+        for child in list(parent):
+            tag = _tag(child)
+            if tag == 'defs': continue
+            box = _bounds(child,ids)
+            area = max(0,(box[2]-box[0])*(box[3]-box[1])) if box else 0
+            named_bg = tag == 'g' and re.fullmatch(r'bg|background|canvas|backdrop|page[-_]?bg',child.get('id',''),re.I)
+            edges = sum([box[0]<=vx+1,box[1]<=vy+1,box[2]>=vx+vw-1,box[3]>=vy+vh-1]) if box else 0
+            background = parent is root and not foreground and tag in ('path','rect') and area>=.85*vw*vh and edges>=3
+            lettering = box and any(_overlap(box,b)>0 for b in boxes) and tag=='g' and re.search(r'letter|text|label|caption|title|glyph|char|word',child.get('id',''),re.I)
+            glyph = box and area>0 and area<.45*vw*vh and tag in ('path','use','text') and any(_overlap(box,b)/area>=.6 for b in boxes)
+            if named_bg or background or lettering or glyph:
+                parent.remove(child)
+            else:
+                visit(child)
+                if box: foreground = True
+    visit(root)
+    return ET.tostring(root,encoding='unicode')
+
+
+def pack_sprite_sheet(src_rgb, candidates):
+    sheets=[]; canvas=Image.new('RGB',(2048,2048),'white'); cells=[]; x=y=64; row=0
+    for candidate in candidates:
+        bx,by,bw,bh=map(int,candidate['bbox']); scale=3 if max(bw,bh)<60 else 2 if max(bw,bh)<120 else 1
+        width,height=bw*scale,bh*scale
+        if x+width+64>2048: x=64; y+=row+64; row=0
+        if y+height+64>2048 or len(cells)==16:
+            sheets.append((canvas,cells)); canvas=Image.new('RGB',(2048,2048),'white'); cells=[]; x=y=64; row=0
+        canvas.paste(Image.fromarray(src_rgb[by:by+bh,bx:bx+bw]).resize((width,height),Image.Resampling.LANCZOS),(x,y))
+        cells.append(dict(candidate=candidate,viewbox=[x,y,width,height])); x+=width+64; row=max(row,height)
+    if cells: sheets.append((canvas,cells))
+    return sheets
+
+
+def split_sprite_svg(svg, cells):
+    source=ET.fromstring(clean_and_deletter_svg(svg)); svx,svy,svw,svh=_view(source)
+    sx,sy=svw/2048.0,svh/2048.0
+    ids={e.get('id'):e for e in source.iter() if e.get('id')}; result={}
+    for cell in cells:
+        cx,cy,cw,ch=cell['viewbox']
+        x,y,w,h=svx+cx*sx,svy+cy*sy,cw*sx,ch*sy
+        mx,my=32.0*sx,32.0*sy
+        candidate=cell['candidate']; root=deepcopy(source)
+        root.set('width',str(candidate['bbox'][2])); root.set('height',str(candidate['bbox'][3])); root.set('viewBox',f'{x} {y} {w} {h}')
+        def prune(parent):
+            for child in list(parent):
+                if _tag(child)=='defs': continue
+                if _tag(child)=='g': prune(child); continue
+                box=_bounds(child,ids)
+                if box and not (x-mx<=(box[0]+box[2])/2<=x+w+mx and y-my<=(box[1]+box[3])/2<=y+h+my): parent.remove(child)
+        prune(root); result[candidate['id']]=ET.tostring(root,encoding='unicode')
+    return result
+
+
+def rasterize_svg(svg, width, height):
+    with fitz.open(stream=svg.encode(),filetype='svg') as document:
+        page=document[0]; pix=page.get_pixmap(matrix=fitz.Matrix(width*4/page.rect.width,height*4/page.rect.height),alpha=True)
+        rgba=np.frombuffer(pix.samples,np.uint8).reshape(pix.height,pix.width,4).copy()
+        # MuPDF produces premultiplied samples; Pillow expects straight alpha.
+        alpha=rgba[:,:,3].astype(float); rgb=rgba[:,:,:3].astype(float)
+        rgba[:,:,:3]=np.minimum(255,np.divide(rgb*255,alpha[:,:,None],out=np.zeros_like(rgb),where=alpha[:,:,None]>0)).astype(np.uint8)
+        return np.array(Image.fromarray(rgba).resize((width,height),Image.Resampling.LANCZOS))
+
+
+def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache_dir=None, service_url=None):
+    if not candidates: return {}
+    url=service_url or default_unlimited_svg_url(Path(__file__).resolve().parents[4])
+    if not url: return {}
+    out_dir=Path(out_dir); client=UnlimitedSvgClient(url,cache_dir or out_dir/'svg-cache'); generated={}
+    valid=[c for c in candidates if len(c['bbox'])==4 and min(c['bbox'][2:])>=14 and c['bbox'][0]>=0 and c['bbox'][1]>=0 and c['bbox'][0]+c['bbox'][2]<=src_rgb.shape[1] and c['bbox'][1]+c['bbox'][3]<=src_rgb.shape[0]]
+    for sheet,cells in pack_sprite_sheet(src_rgb,[c for c in valid if max(c['bbox'][2:])<=520]):
+        svg=client.generate_svg(sheet,trim_padding=False)
+        if svg:
+            try: generated.update(split_sprite_svg(svg,cells))
+            except (ValueError,ET.ParseError): pass
+    for c in [c for c in valid if max(c['bbox'][2:])>520][:2]:
+        x,y,w,h=map(int,c['bbox']); generated[c['id']]=client.generate_svg(src_rgb[y:y+h,x:x+w],trim_padding=True)
+    result={}
+    for c in valid:
+        try:
+            svg=generated.get(c['id'])
+            if not svg: continue
+            x,y,w,h=map(int,c['bbox']); boxes=list(c.get('erase_text_bboxes',[]))
+            if c['kind'] in ('badge','connector'):
+                boxes.extend(line['bbox'] for line in ocr_lines if 'bbox' in line and _overlap((x,y,x+w,y+h),(line['bbox'][0],line['bbox'][1],line['bbox'][0]+line['bbox'][2],line['bbox'][1]+line['bbox'][3]))>0)
+            vx,vy,vw,vh=_view(ET.fromstring(svg))
+            svg=clean_and_deletter_svg(svg,[(vx+(a-x)*vw/w,vy+(b-y)*vh/h,cw*vw/w,ch*vh/h) for a,b,cw,ch in boxes])
+            rgba=rasterize_svg(svg,w,h); alpha=rgba[:,:,3]
+            if np.mean(alpha==0)>=.94 or np.mean(alpha>=200)<.03: continue
+            mask=alpha>=180
+            for a,b,cw,ch in boxes:
+                mask[max(0,int(b-y)):min(h,int(b+ch-y)),max(0,int(a-x)):min(w,int(a+cw-x))]=False
+            if not mask.any(): continue
+            mae=float(np.abs(rgba[:,:,:3].astype(float)-src_rgb[y:y+h,x:x+w])[mask].mean())
+            if mae>24: continue
+            if Path(c['id']).name!=c['id']: continue
+            out_dir.mkdir(parents=True,exist_ok=True); png=out_dir/f"{c['id']}.png"; vector=png.with_suffix('.svg')
+            Image.fromarray(rgba).save(png); vector.write_text(svg,encoding='utf-8')
+            result[c['id']]=dict(id=c['id'],png_path=png,svg_path=vector,bbox=[x,y,w,h],rgba=rgba,mae=mae,custom_paths=None)
+        except (ValueError,ET.ParseError,RuntimeError,OSError): continue
+    return result

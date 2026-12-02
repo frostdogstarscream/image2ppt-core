@@ -4248,6 +4248,7 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
         lineage[sid] = ancestors
 
     candidates = []
+    movable_shells = set()
     for shape in bp.shapes:
         box = shape.bbox
         area = roi(box)
@@ -4280,6 +4281,25 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
         if any(s.role == 'accent_bar' and parents.get(s.id) == shape.id for s in bp.shapes) and len(children) >= 4:
             continue  # leave candidates for chart/table promotion
         x, y, w, h = box
+        patch = source[area].astype(float)
+        ph, pw = patch.shape[:2]
+        specular = False
+        if shape.role == 'card' and min(ph, pw) >= 12:
+            yy, xx = np.mgrid[:ph, :pw]
+            valid = ~excluded[area]
+            design = np.stack([np.ones_like(xx), xx/max(1, pw), yy/max(1, ph)], axis=-1)
+            if valid.sum() >= 24:
+                coef = np.linalg.lstsq(design[valid], patch[valid], rcond=None)[0]
+                residual = np.abs(patch[valid] - design[valid] @ coef).mean()
+                rim_mask = (xx < 5) | (yy < 5) | (xx >= pw-5) | (yy >= ph-5)
+                rim_values = lab[area][rim_mask & valid, 1:]
+                if len(rim_values) >= 12:
+                    span = np.linalg.norm(np.percentile(rim_values, 90, axis=0)-np.percentile(rim_values, 10, axis=0))
+                    specular = residual >= 13.5 and span >= 18
+        if specular:
+            movable_shells.add(shape.id)
+            candidates.append((1000.0, shape.id, area))
+            continue
         frosted = shape.fill_mode == 'semi_transparent'
         on_hero = shape.role != 'card' and any(
             a.asset_kind == 'hero_cutout' and _inter(box, a.bbox) >= 0.10 * w * h for a in bp.visual_assets
@@ -4377,7 +4397,7 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
     accepted = []
     for _, sid, area in sorted(candidates, key=lambda item: -item[0]):
         extra = int((content[area] & (owners[area] == 1)).sum())
-        if (plate + extra) / total <= 0.32:
+        if sid in movable_shells or (plate + extra) / total <= 0.32:
             owners[area] -= 1
             plate += extra
             accepted.append(sid)
@@ -4398,7 +4418,7 @@ def _detect_line_multicolor_runs(
     size_pt=16.0,
 ) -> list[dict] | None:
     """Detect highlight color spans inside a single-line image band in CIELAB."""
-    if '\n' in txt or len(txt.strip()) < 6 or txt.lstrip().startswith(('•', '·')):
+    if '\n' in txt or not 2 <= len(txt.strip()) <= 38 or txt.lstrip().startswith(('•', '·')):
         return None
     eff_bg_lab = bg_lab_field if bg_lab_field is not None else bg_lab
     de = delta_e_cie2000(crop_lab, eff_bg_lab)
@@ -4460,11 +4480,14 @@ def _detect_line_multicolor_runs(
         char_bg_rgb.append(col_bg)
 
     valid_labs = [c for c in char_lab if c is not None]
-    if len(valid_labs) < 4:
+    if len(valid_labs) < 2:
         return None
     base_lab = np.median(np.vstack(valid_labs), axis=0)
-    is_hi = [bool(c is not None and float(delta_e_cie2000(c, base_lab)) >= 24.0) for c in char_lab]
-    if sum(is_hi) < 2 or sum(is_hi) >= int(0.75 * len(txt)):
+    distant = max(valid_labs, key=lambda c: float(delta_e_cie2000(c, base_lab)))
+    if float(delta_e_cie2000(base_lab, distant)) < 20:
+        return None
+    is_hi = [bool(c is not None and float(delta_e_cie2000(c, distant)) < float(delta_e_cie2000(c, base_lab))) for c in char_lab]
+    if sum(is_hi) < 1 or sum(is_hi) == len(valid_labs):
         return None
 
     non_hi_rgbs = [char_rgb[i] for i in range(len(txt)) if not is_hi[i] and char_rgb[i] is not None]
@@ -5727,6 +5750,87 @@ def _fit_nonwrapping_single_line_texts(
                 p['font']['size_pt'] = new_pt
 
 
+def _guard_display_backings(measured, source):
+    """Remove unsupported title plates and panels cutting across owned hero pixels."""
+    bp = measured['blueprint']
+    if bp.background.mode not in ('scenery_cleanplate', 'linear_gradient'):
+        return
+    lab = rgb_to_lab(source)
+    height, width = source.shape[:2]
+    removed = set(measured.get('suppressed_shape_ids', []))
+    for shape in bp.shapes:
+        if shape.role not in ('card', 'subcard', 'banner') or shape.fill_mode == 'none':
+            continue
+        x, y, w, h = shape.bbox
+        titles = [n for n in measured['text_nodes'] if n['bbox'][3] >= 68 or n['font']['size_pt'] >= 36]
+        partial_hero = any(a.asset_kind == 'hero_cutout' and a.bbox[2]*a.bbox[3] >= 45000
+                           and 0.18 <= _inter(shape.bbox, a.bbox)/(a.bbox[2]*a.bbox[3]) <= 0.88
+                           for a in bp.visual_assets)
+        sliced_stat = any(n['bbox'][3] >= 52 and re.fullmatch(r'[\d,.%+\s]+', n['text'])
+                          and 0 < _inter(shape.bbox, n['bbox']) < 0.95*n['bbox'][2]*n['bbox'][3]
+                          for n in measured['text_nodes'])
+        if partial_hero or sliced_stat:
+            removed.add(shape.id)
+            continue
+        if not any(_inter(shape.bbox, n['bbox']) >= 0.9*n['bbox'][2]*n['bbox'][3] for n in titles):
+            continue
+        crop = lab[max(0, round(y)):min(height, round(y+h)), max(0, round(x)):min(width, round(x+w))]
+        if not crop.size:
+            continue
+        edges = []
+        for outer, inner in ((crop[:, :3], crop[:, 7:12]), (crop[:, -3:], crop[:, -12:-7]),
+                             (crop[:3], crop[7:12]), (crop[-3:], crop[-12:-7])):
+            if outer.size and inner.size:
+                edges.append(float(delta_e_cie2000(np.median(outer.reshape(-1, 3), axis=0),
+                                                  np.median(inner.reshape(-1, 3), axis=0))))
+        chroma_span = np.linalg.norm(np.percentile(crop[..., 1:], 90, axis=(0, 1)) - np.percentile(crop[..., 1:], 10, axis=(0, 1)))
+        if sum(v < 6 for v in edges) >= 2 and (crop.std(axis=(0, 1)).max() > 11 or chroma_span > 14):
+            removed.add(shape.id)
+    measured['suppressed_shape_ids'] = sorted(removed)
+    bp.shapes = [s for s in bp.shapes if s.id not in removed]
+    for mapping in ('parent_of', 'host_of'):
+        measured[mapping] = {k: v for k, v in measured.get(mapping, {}).items() if k not in removed and v not in removed}
+
+
+def _lock_sibling_kpis(measured, slide_size):
+    cards = [s for s in measured['blueprint'].shapes if s.role == 'card']
+    nodes = measured['text_nodes']
+    visited = set()
+    for card in cards:
+        if card.id in visited:
+            continue
+        group = [s for s in cards if (card.grid_group and s.grid_group == card.grid_group) or
+                 (abs(s.bbox[1]-card.bbox[1]) <= .2*card.bbox[3]
+                  and .75 <= s.bbox[3]/card.bbox[3] <= 1.33 and .65 <= s.bbox[2]/card.bbox[2] <= 1.54)]
+        if not 2 <= len(group) <= 5:
+            continue
+        visited.update(s.id for s in group)
+        stats = []
+        for host in group:
+            candidates = [n for n in nodes if len(n['text'].strip()) <= 8 and _center_in(n['bbox'], host.bbox)
+                          and n['bbox'][1] < host.bbox[1]+.6*host.bbox[3]]
+            if candidates:
+                stats.append((host, max(candidates, key=lambda n: n.get('source_text_bbox', n['bbox'])[3])))
+        if len(stats) < 2:
+            continue
+        median = float(np.median([n['font']['size_pt'] for _, n in stats]))
+        for host, node in stats:
+            if not re.fullmatch(r'[\d,.%+\s]+', node['text']) or node['font']['size_pt'] >= .75*median:
+                continue
+            target = .92*median
+            required = sum(_estimate_em(c) for c in node['text'])*target*96/72*1.08
+            available = min(slide_size[0], host.bbox[0]+host.bbox[2])-node['bbox'][0]
+            for asset in measured['blueprint'].visual_assets:
+                ax, ay, aw, ah = asset.bbox
+                nx, ny, nw, nh = node['bbox']
+                if ax >= nx+nw and min(ay+ah, ny+nh) > max(ay, ny):
+                    available = min(available, ax-nx-4)
+            if required <= available:
+                node['font']['size_pt'] = target
+                node['bbox'][2] = max(node['bbox'][2], required)
+                node['wrap'] = False
+
+
 def _sync_text_styles_dict(text_nodes: list[dict]) -> dict[str, dict]:
     text_styles: dict[str, dict] = {}
     for tn in text_nodes:
@@ -5807,9 +5911,14 @@ def _finalize_layout(
             )
             if runs and 'paragraphs' not in tn and '\n' not in tn['text']:
                 tn['runs'] = runs
-            elif 'runs' in tn:
-                del tn['runs']
+                tn['paragraph_runs'] = runs
+            else:
+                tn.pop('runs', None)
+                tn.pop('paragraph_runs', None)
 
+    _lock_sibling_kpis(measured, slide_size)
+    if source_rgb is not None:
+        _guard_display_backings(measured, source_rgb)
     measured['text_styles'] = _sync_text_styles_dict(text_nodes)
     return measured
 

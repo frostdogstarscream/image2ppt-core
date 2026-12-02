@@ -47,6 +47,7 @@ def compile_slide_irs(ir_paths: list[str | Path], output_dir: str | Path) -> dic
 
         pptx_dst = out_root / 'result.pptx'
         shutil.copy2(pptx_src, pptx_dst)
+        attach_svg_blips_to_pptx(pptx_dst, resolved_irs)
         previews_dst: list[Path] = []
         for idx, pp in enumerate(previews_src, 1):
             if pp.is_file():
@@ -94,3 +95,66 @@ def render_pptx_slides_once(
         shutil.copy2(fp, dst)
         out.append(dst)
     return out
+
+
+def attach_svg_blips_to_pptx(pptx_path: Path, ir_paths: list[str | Path]) -> int:
+    """Attach Office SVG extensions without replacing the PNG fallback."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+    namespaces = {'p': 'http://schemas.openxmlformats.org/presentationml/2006/main', 'a': 'http://schemas.openxmlformats.org/drawingml/2006/main', 'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'asvg': 'http://schemas.microsoft.com/office/drawing/2016/SVG/main'}
+    for prefix, uri in namespaces.items():
+        ET.register_namespace(prefix, uri)
+    q = lambda prefix, name: '{' + namespaces[prefix] + '}' + name
+    with zipfile.ZipFile(pptx_path) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    count = 0
+    for index, ir_path in enumerate(ir_paths, 1):
+        ir_path = Path(ir_path)
+        ir = json.loads(ir_path.read_text('utf-8-sig'))
+        assets = {asset['id']: ir_path.parent / asset['path'] for asset in ir.get('assets', [])}
+        slide_name = f'ppt/slides/slide{index}.xml'
+        rel_name = f'ppt/slides/_rels/slide{index}.xml.rels'
+        slide = ET.fromstring(entries[slide_name]); rels = ET.fromstring(entries[rel_name])
+        def nodes(items):
+            for item in items:
+                yield item
+                yield from nodes(item.get('children', []))
+        for node in nodes(ir.get('nodes', [])):
+            if node.get('type') != 'image': continue
+            asset_id = node.get('asset_id', node.get('asset'))
+            png = assets.get(asset_id)
+            if png is None or not png.with_suffix('.svg').exists(): continue
+            vector = png.with_suffix('.svg').read_bytes()
+            try:
+                if ET.fromstring(vector).tag.split('}')[-1] != 'svg': continue
+            except ET.ParseError: continue
+            for pic in slide.findall('.//p:pic', namespaces):
+                properties = pic.find('p:nvPicPr/p:cNvPr', namespaces)
+                if properties is None or properties.get('name') != node['id']: continue
+                blip = pic.find('p:blipFill/a:blip', namespaces)
+                if blip is None or blip.find('.//asvg:svgBlip', namespaces) is not None: continue
+                import re
+                safe_id = re.sub(r'[^a-zA-Z0-9_-]', '_', str(asset_id))
+                media_name = f'svg_s{index}_{safe_id}.svg'
+                rid = 'rIdSvg' + uuid4().hex
+                ET.SubElement(rels, '{http://schemas.openxmlformats.org/package/2006/relationships}Relationship', {'Id': rid, 'Type': 'http://schemas.microsoft.com/office/2006/relationships/image', 'Target': '../media/' + media_name})
+                ext_list = blip.find('a:extLst', namespaces)
+                if ext_list is None: ext_list = ET.SubElement(blip, q('a','extLst'))
+                ext = ET.SubElement(ext_list,q('a','ext'), {'uri':'{96DAC541-7B7A-43D3-8B79-37D633B846F1}'})
+                ET.SubElement(ext,q('asvg','svgBlip'),{q('r','embed'):rid})
+                entries['ppt/media/' + media_name] = vector; count += 1
+        entries[slide_name] = ET.tostring(slide,encoding='utf-8',xml_declaration=True)
+        entries[rel_name] = ET.tostring(rels,encoding='utf-8',xml_declaration=True)
+    if not count: return 0
+    content = ET.fromstring(entries['[Content_Types].xml'])
+    if not any(e.get('Extension') == 'svg' for e in content):
+        ET.SubElement(content,'{http://schemas.openxmlformats.org/package/2006/content-types}Default',{'Extension':'svg','ContentType':'image/svg+xml'})
+    entries['[Content_Types].xml'] = ET.tostring(content,encoding='utf-8',xml_declaration=True)
+    temporary = pptx_path.with_suffix('.' + uuid4().hex + '.tmp')
+    try:
+        with zipfile.ZipFile(temporary,'w',zipfile.ZIP_DEFLATED) as archive:
+            for name,data in entries.items(): archive.writestr(name,data)
+        os.replace(temporary,pptx_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return count

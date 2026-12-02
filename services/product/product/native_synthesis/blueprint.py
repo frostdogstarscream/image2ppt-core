@@ -85,6 +85,11 @@ Strict anchor-indexed decomposition rules:
      * On any `circle_badge` or icon pad, emit EITHER `VisualAssetSpec(asset_kind="icon")` (for graphic icons or stylized emblems) OR `TextBlockSpec(role="badge_symbol")` (for plain alphanumeric sequence labels), NEVER both on the same badge!"""
 
 
+def _correct_domain_ocr(text: str) -> str:
+    text = re.sub(r'(?<![A-Za-z0-9])A1(?=(?:质检|核验|核查|识别|智能|引擎|模型|算法|助手|赋能|平台|系统|视觉|审核|巡检))', 'AI', text)
+    return re.sub(r'(全量|智能|四维|灵犀·)A1(?![A-Za-z0-9])', r'\1AI', text)
+
+
 def _clip_box(box: list[float], w: int, h: int) -> list[float]:
     if len(box) != 4:
         return [0.0, 0.0, 1.0, 1.0]
@@ -608,6 +613,9 @@ def sanitize_blueprint(
             target_ln.text = corr.corrected_text.strip()
             accepted_corrections.append(corr)
     bp.ocr_corrections = accepted_corrections
+    for line in local_ocr_list:
+        if line.id not in logo_ocr_ids and not line.intrinsic_hint:
+            line.text = _correct_domain_ocr(line.text)
 
     # 2. Deduplicate IDs (preserving parent_id/host_id references) and snap `anchor_id` / `merge_anchor_ids` bboxes
     seen_ids: set[str] = set()

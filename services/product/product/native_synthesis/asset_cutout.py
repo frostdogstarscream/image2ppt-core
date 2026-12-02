@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import math
+import shutil
 from pathlib import Path
 from statistics import median
 
@@ -11,6 +12,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
+from . import svg_vectorizer
 from ..contracts import Shape
 from ..materialize import digest
 from ..recovery.vector_icons import try_vectorize_monochrome_icon
@@ -3221,6 +3223,39 @@ def _build_decoupled_text_excl(
     return text_excl
 
 
+def _annular_cutout(source_rgb, bbox, text_boxes):
+    """Retain ring and interior emblems; remove only known text and cavity background."""
+    x, y, w, h = map(round, bbox)
+    if min(w, h) < 130 or not 0.70 <= w / h <= 1.42:
+        return None
+    core = [x + .25*w, y + .25*h, .5*w, .5*h]
+    inside = [b for b in text_boxes if _inter_area_box(b, core) >= .95*b[2]*b[3]]
+    if not inside:
+        return None
+    crop = source_rgb[y:y+h, x:x+w].copy()
+    if crop.shape[:2] != (h, w):
+        return None
+    border = np.concatenate((crop[0], crop[-1], crop[:, 0], crop[:, -1]))
+    background = np.median(border, axis=0)
+    distance = delta_e_cie2000(rgb_to_lab(crop), rgb_to_lab(np.broadcast_to(background, crop.shape)))
+    yy, xx = np.mgrid[:h, :w]
+    radius = np.hypot((xx-w/2)/(w/2), (yy-h/2)/(h/2))
+    annulus = (radius >= .65) & (radius <= .94)
+    cavity = radius < .60
+    # Reject solid badges and photographs: a ring needs both substantial colored rim
+    # and an interior dominated by the same background seen outside it.
+    if np.mean(distance[annulus] >= 9.5) < .35 or np.mean(distance[cavity] < 9.5) < .55:
+        return None
+    rgba = np.dstack((crop, np.where(distance < 9.5, 0, 255).astype(np.uint8)))
+    for tx, ty, tw, th in inside:
+        left, top = max(0, int(tx-x)), max(0, int(ty-y))
+        right, bottom = min(w, int(np.ceil(tx+tw-x))), min(h, int(np.ceil(ty+th-y)))
+        # Only non-background ink within known editable text bounds is erased.
+        ink = distance[top:bottom, left:right] >= 9.5
+        rgba[top:bottom, left:right][ink] = 0
+    return rgba
+
+
 def extract_visual_assets(
     source_rgb: np.ndarray,
     blueprint: NativeSlideBlueprint,
@@ -3473,6 +3508,61 @@ def extract_visual_assets(
         + [v for v in work_bp.visual_assets if v.asset_kind == 'photo']
     )
 
+    logo_boxes = [v.bbox for v in work_bp.visual_assets if v.asset_kind in ('logo', 'embedded_ui')]
+    editable_boxes = [list(t.bbox) for t in work_bp.text_blocks if not t.intrinsic and t.role != 'badge_symbol']
+    editable_boxes += [list(line['bbox']) for line in ocr_lines
+                       if line.get('bbox') and not line.get('intrinsic_hint')
+                       and not any(_inter_area_box(line['bbox'], box) > 0 for box in logo_boxes)]
+    candidates = []
+    ring_results = {}
+    for visual in work_bp.visual_assets:
+        if visual.id in patch_by_id:
+            continue
+        box = [round(n) for n in _clip_box(visual.bbox, w_img, h_img)]
+        x, y, w, h = box
+        if visual.asset_kind not in ('icon', 'hero_cutout') or min(w, h) < 14:
+            continue
+        ring = _annular_cutout(source_rgb, box, editable_boxes)
+        if ring is not None:
+            ring_results[visual.id] = (ring, box)
+            continue
+        crop = source_rgb[y:y+h, x:x+w]
+        residual = np.abs(crop.astype(float) - cv2.GaussianBlur(crop, (5, 5), 0).astype(float)).mean(axis=2)
+        natural_texture = float(np.mean(residual > 12)) > .22
+        eligible = (visual.asset_kind == 'icon' and max(w, h) <= 520) or (visual.asset_kind == 'hero_cutout' and max(w, h) <= 640 and not natural_texture)
+        if eligible:
+            candidates.append(dict(id=visual.id, bbox=box, kind='icon' if visual.asset_kind == 'icon' else 'illustration',
+                                   erase_text_bboxes=[b for b in editable_boxes if _inter_area_box(b, box) > 0]))
+    for shape in work_bp.shapes:
+        if shape.id in shells and shape.role in ('header_pill', 'arrow_tag', 'section_tag', 'circle_badge') and max(shape.bbox[2:]) <= 560:
+            box = [round(n) for n in _clip_box(shape.bbox, w_img, h_img)]
+            candidates.append(dict(id='shell_' + shape.id, bbox=box, kind='badge',
+                                   erase_text_bboxes=[b for b in editable_boxes if _inter_area_box(b, box) > 0]))
+    try:
+        vec_results = svg_vectorizer.try_vectorize_assets(source_rgb, candidates, ocr_lines, save_dir / 'vectorized', cache_dir=out_root / 'cache')
+    except Exception:
+        # Optional inference must never interrupt the established bitmap path.
+        vec_results = {}
+
+    def emit_recovered(aid, kind, result, hollow=False):
+        rgba, box = (result if hollow else (result['rgba'], result['bbox']))
+        destination = save_dir / f'{aid}.png'
+        Image.fromarray(rgba).save(destination)
+        if not hollow:
+            shutil.copy2(result['svg_path'], destination.with_suffix('.svg'))
+        else:
+            destination.with_suffix('.svg').unlink(missing_ok=True)
+        asset = dict(id=aid, asset_kind=kind, bbox=list(box), raw_bbox=list(box),
+                     path=f'{rel_prefix}{destination.name}', sha256=digest(destination),
+                     purpose='module', raw_cut_edge_px=0)
+        if hollow:
+            asset['is_hollow_ring'] = True
+        else:
+            asset['is_svg_vector'] = True
+        extracted_assets.append(asset)
+        quality_by_id[aid] = {'mode': 'hollow_ring' if hollow else 'unlimited_svg'}
+        return box, rgba
+
     def finalize_icon_boxes():
         duplicates = duplicate_badge_icons(extracted_assets, work_bp)
         extracted_assets[:] = [a for a in extracted_assets if a['id'] not in duplicates]
@@ -3485,6 +3575,8 @@ def extract_visual_assets(
             if (
                 not asset
                 or asset.get('is_composite_widget')
+                or asset.get('is_svg_vector')
+                or asset.get('is_hollow_ring')
                 or max(asset['bbox'][k] / slot[k] for k in (2, 3)) <= 1.45
             ):
                 continue
@@ -3521,6 +3613,16 @@ def extract_visual_assets(
         ap = _resolve_asset_patch(va)
         re_mode = (ap.re_extract_mode or 'auto') if ap is not None else 'auto'
         if re_mode == 'drop':
+            continue
+
+        if va.id in ring_results or va.id in vec_results:
+            hollow = va.id in ring_results
+            box, rgba = emit_recovered(va.id, va.asset_kind, ring_results[va.id] if hollow else vec_results[va.id], hollow)
+            if va.asset_kind == 'icon':
+                extracted_icon_boxes.append(list(box))
+            else:
+                rx, ry, rw, rh = map(int, box)
+                hero_fg_mask[ry:ry+rh, rx:rx+rw] |= rgba[..., 3] >= 96
             continue
 
         base_box = list(ap.bbox) if (ap is not None and ap.bbox is not None) else _resolve_seed_bbox(
@@ -3639,6 +3741,8 @@ def extract_visual_assets(
         crop = source_rgb[y0:y1, x0:x1].copy()
         png_path = save_dir / f'{va.id}.png'
         rel_asset_path = f'{rel_prefix}{png_path.name}'
+        # A previous accepted SVG must not accompany a newly rejected bitmap.
+        png_path.with_suffix('.svg').unlink(missing_ok=True)
 
         if va.asset_kind == 'embedded_ui':
             rgba = _extract_embedded_ui(crop)
@@ -4387,6 +4491,11 @@ def extract_visual_assets(
     # Compare the actual alpha extents against the other instances before publishing.
     if not icons_finalized:
         finalize_icon_boxes()
+    for shape in work_bp.shapes:
+        aid = 'shell_' + shape.id
+        if aid in vec_results:
+            emit_recovered(aid, 'icon', vec_results[aid])
+            suppressed_shape_ids.append(shape.id)
     bundle = AssetBundle(
         assets=extracted_assets,
         preserved_shell_shape_ids=sorted(shells),

@@ -451,7 +451,11 @@ def _blend_donor_component(
     h, w = out.shape[:2]
     x0, y0, bw, bh = bbox
     ring_diff = out[ring].astype(np.float32) - donor[ring].astype(np.float32)
-    med_off = np.clip(np.median(ring_diff, axis=0), -10.0, 10.0) if len(ring_diff) else np.zeros(3, dtype=np.float32)
+    if len(ring_diff):
+        center = np.median(ring_diff, axis=0)
+        distance = np.max(np.abs(ring_diff - center), axis=1)
+        ring_diff = ring_diff[distance <= np.percentile(distance, 85)]
+    med_off = np.clip(np.median(ring_diff, axis=0), -18.0, 18.0) if len(ring_diff) else np.zeros(3, dtype=np.float32)
 
     px0, py0 = max(0, x0 - 8), max(0, y0 - 8)
     px1, py1 = min(w, x0 + bw + 8), min(h, y0 + bh + 8)

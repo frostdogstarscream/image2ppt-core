@@ -387,6 +387,8 @@ def _run_stage4_extract_assets(
                 cand_sub.parent.mkdir(parents=True, exist_ok=True)
                 if cand_wdir.resolve() != cand_sub.resolve():
                     shutil.copy2(cand_wdir, cand_sub)
+                    if cand_wdir.with_suffix('.svg').is_file():
+                        shutil.copy2(cand_wdir.with_suffix('.svg'), cand_sub.with_suffix('.svg'))
                 rel_posix = f'{subdir_posix}/{Path(rel_posix).name}'
             a_copy['path'] = rel_posix
             if (wdir / rel_posix).is_file():
