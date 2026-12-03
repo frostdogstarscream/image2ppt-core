@@ -539,6 +539,16 @@ def synthesize_slide_ir(
             if (not (hx - 6 <= cx <= hx + hw + 6 and hy - 6 <= cy <= hy + hh + 6)
                     and _inter_area(tbox, [hx, hy, hw, hh]) < .5 * tbox[2] * tbox[3]):
                 host_of[tn['id']] = None
+                visited = {hid}
+                ancestor = host_of.get(hid)
+                while ancestor is not None and ancestor not in visited:
+                    visited.add(ancestor)
+                    if ancestor in shape_by_id:
+                        abox = shape_by_id[ancestor].bbox
+                        if _center_in(tbox, abox) and _inter_area(tbox, abox) >= .5 * tbox[2] * tbox[3]:
+                            host_of[tn['id']] = ancestor
+                            break
+                    ancestor = host_of.get(ancestor)
 
     children: dict[str | None, list[tuple[str, str]]] = {}
     for s in local_shapes:

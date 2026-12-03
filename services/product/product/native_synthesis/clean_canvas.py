@@ -1305,13 +1305,15 @@ def build_clean_background(
 
     blueprint_asset_ids = {asset.id for asset in blueprint.visual_assets}
     for asset in extracted_assets:
+        if asset['id'].removeprefix('shell_').removeprefix('va_solid_') in shells:
+            continue
         if asset['id'] in blueprint_asset_ids or (confirmed_asset_ids is not None and asset['id'] not in confirmed_asset_ids):
             continue
         ax, ay, aw, ah = map(round, asset['bbox'])
         if aw <= 0 or ah <= 0:
             continue
         alpha = np.ones((ah, aw), dtype=bool)
-        path = out_root / asset.get('path', '')
+        path = out_root / (asset.get('path') or '')
         if path.is_file():
             with Image.open(path) as png:
                 alpha = np.asarray(png.convert('RGBA').getchannel('A').resize((aw, ah))) >= 12

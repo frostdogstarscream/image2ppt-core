@@ -1263,7 +1263,8 @@ def _collect_object_inventory(measured: dict, bundle: AssetBundle) -> dict[str, 
                 (measured.get('decorations', {}).get(s.id) or {}).get('digest'),
                 st.get('corner_radius_px'),
                 st.get('adj_px'),
-                s.id in sup_s,
+                s.id in bundle.suppressed_shape_ids,
+                s.id in bundle.preserved_shell_shape_ids,
             ),
             'node_hint': {'line': st.get('line'), 'shadow': st.get('shadow')},
         }
@@ -1586,13 +1587,24 @@ def _merge_accepted_groups_into_state(
     ] + [
         sid for sid in b2_orig.suppressed_shape_ids if sid in accepted_ids
     ]
-    replacement_ids = {a['id'] for a in b1_orig.assets + b2_orig.assets
-                       if a['id'].startswith(('shell_', 'va_solid_'))}
+    # Only undo suppression attributable to a replacement lost in this merge.
+    # An accepted removal without a Pass-2 replacement is intentional (drop).
+    rejected_replacements = {
+        aid for aid in a2_by_id if aid not in accepted_ids
+        and aid.removeprefix('shell_').removeprefix('va_solid_') in accepted_ids
+    }
+    replacement_ids = {aid for aid in duplicates | rejected_replacements
+                       if aid.startswith(('shell_', 'va_solid_'))}
     surviving_ids = {a['id'] for a in merged_assets}
     restored_ids = {aid.removeprefix('shell_').removeprefix('va_solid_')
                     for aid in replacement_ids - surviving_ids}
     restored_ids -= {aid.removeprefix('shell_').removeprefix('va_solid_')
-                     for aid in replacement_ids & surviving_ids}
+                     for aid in surviving_ids if aid.startswith(('shell_', 'va_solid_'))}
+    restored_ids &= set(sup_s_merged)
+    merged_shapes = {shape.id: shape for shape in bp1.shapes}
+    restored_ids = {sid for sid in restored_ids if sid in merged_shapes and not any(
+        asset.get('is_composite_widget') and _inter_area(merged_shapes[sid].bbox, asset['bbox']) > 0
+        for asset in merged_assets)}
     sup_s_merged = [sid for sid in sup_s_merged if sid not in restored_ids]
     sup_t_merged = [
         tid for tid in b1_orig.suppressed_text_ids if tid not in accepted_ids
@@ -1624,7 +1636,9 @@ def _merge_accepted_groups_into_state(
     merged_bundle = AssetBundle(
         assets=merged_assets,
         preserved_shell_shape_ids=[s for s in b1_orig.preserved_shell_shape_ids if s not in accepted_ids]
-        + [s for s in b2_orig.preserved_shell_shape_ids if s in accepted_ids],
+        + [s for s in b2_orig.preserved_shell_shape_ids if s in accepted_ids]
+        + [s for s in b1_orig.preserved_shell_shape_ids if s in restored_ids and s in accepted_ids
+           and s not in b2_orig.preserved_shell_shape_ids],
         suppressed_shape_ids=list(dict.fromkeys(sup_s_merged)),
         suppressed_text_ids=list(dict.fromkeys(sup_t_merged)),
         discovered_dividers=divs_merged,

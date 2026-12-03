@@ -25,6 +25,62 @@ def test_body_paragraph_keeps_pale_card():
     assert 'card' not in measured.get('suppressed_shape_ids', [])
 
 
+def test_wrapped_body_keeps_card():
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'), shapes=[dict(id='card', role='card', bbox=[30, 30, 360, 180])])
+    body = node('body', 'A single paragraph wraps across several lines', [70, 65, 220, 70], 15)
+    body['wrap'] = True
+    source = np.full((240, 420, 3), 230, np.uint8)
+    source[..., 0] = (150 + 70*np.sin(np.arange(420)/45)).astype(np.uint8)
+    sm._guard_display_backings(dict(blueprint=plan, text_nodes=[body]), source)
+    assert [s.id for s in plan.shapes] == ['card']
+
+
+def test_wide_header_own_icon_is_not_obstacle():
+    for explicit_parent in (True, False):
+        plan = NativeSlideBlueprint(shapes=[dict(id=f'row{i}', role='header_pill', bbox=[20, 20+i*80, 354 if i == 1 else 177, 45]) for i in range(4)], visual_assets=[dict(id='icon', asset_kind='icon', bbox=[300, 105, 30, 30], parent_id='row1' if explicit_parent else None)])
+        measured = dict(parent_of={} if explicit_parent else {'icon': 'row1'})
+        sm._guard_section_columns(plan, None, {}, measured=measured)
+        assert plan.shapes[1].bbox[2] == 354
+
+
+def test_shell_transition_coupling_and_restoration(monkeypatch):
+    from product.native_synthesis.regional_gate import _merge_accepted_groups_into_state, build_disjoint_patch_groups
+    from product.native_synthesis import asset_cutout
+    plan = NativeSlideBlueprint(shapes=[dict(id='badge', role='circle_badge', bbox=[20, 20, 40, 40])])
+    measured = dict(blueprint=plan, text_nodes=[], parent_of={}, host_of={}, shape_styles={})
+    before = dict(measured=measured, asset_bundle=dict(assets=[], preserved_shell_shape_ids=['badge']))
+    shell = dict(id='shell_badge', bbox=[20, 20, 40, 40], path='badge.png')
+    after = dict(measured=measured, asset_bundle=dict(assets=[shell], suppressed_shape_ids=['badge']))
+    groups = build_disjoint_patch_groups(before, after, (100, 100))
+    assert any({'badge', 'shell_badge'} <= set(g['object_ids']) for g in groups)
+    restored = _merge_accepted_groups_into_state(before, after, {'badge'}, [])['asset_bundle']
+    assert restored.preserved_shell_shape_ids == ['badge']
+    assert restored.suppressed_shape_ids == []
+    monkeypatch.setattr(asset_cutout, 'duplicate_badge_icons', lambda *args, **kwargs: {'shell_badge'})
+    restored = _merge_accepted_groups_into_state(before, after, {'badge', 'shell_badge'}, [])['asset_bundle']
+    assert restored.preserved_shell_shape_ids == ['badge']
+    assert restored.suppressed_shape_ids == []
+
+
+def test_intentional_drop_and_composite_keep_shape_suppressed(monkeypatch):
+    from product.native_synthesis.regional_gate import _merge_accepted_groups_into_state
+    from product.native_synthesis import asset_cutout
+    plan = NativeSlideBlueprint(shapes=[dict(id='badge', role='circle_badge', bbox=[20, 20, 40, 40])])
+    measured = dict(blueprint=plan, text_nodes=[], parent_of={}, host_of={}, shape_styles={})
+    shell = dict(id='shell_badge', bbox=[20, 20, 40, 40], path='badge.png')
+    before = dict(measured=measured, asset_bundle=dict(assets=[shell], suppressed_shape_ids=['badge']))
+    # re_extract_mode='drop' emits suppression with no replacement asset.
+    dropped = dict(measured=measured, asset_bundle=dict(assets=[], suppressed_shape_ids=['badge']))
+    result = _merge_accepted_groups_into_state(before, dropped, {'badge', 'shell_badge'}, [])
+    assert result['asset_bundle'].suppressed_shape_ids == ['badge']
+    composite = dict(id='widget', bbox=[10, 10, 80, 80], path='widget.png', is_composite_widget=True)
+    after = dict(measured=measured, asset_bundle=dict(assets=[shell, composite], suppressed_shape_ids=['badge']))
+    monkeypatch.setattr(asset_cutout, 'duplicate_badge_icons', lambda *args, **kwargs: {'shell_badge'})
+    result = _merge_accepted_groups_into_state(before, after, {'badge', 'shell_badge', 'widget'}, [])
+    assert result['asset_bundle'].suppressed_shape_ids == ['badge']
+    assert [a['id'] for a in result['asset_bundle'].assets] == ['widget']
+
+
 def test_source_substring_dedup_keeps_separate_labels():
     texts = [node('full', '资料查询丨数据分析丨督查督办', [20, 20, 300, 30], 15),
              node('part', '数据分析', [110, 20, 80, 30], 15),

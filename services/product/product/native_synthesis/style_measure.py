@@ -5829,7 +5829,7 @@ def _guard_display_backings(measured, source):
         titles = [n for n in measured['text_nodes']
                   if n['font']['size_pt'] >= 34.0 or
                   ('\n' not in str(n.get('text', ''))
-                   and len(n.get('paragraphs') or []) <= 1 and n['bbox'][3] >= 56.0)]
+                   and not n.get('wrap') and len(n.get('paragraphs') or []) <= 1 and n['bbox'][3] >= 56.0)]
         partial_hero = any(a.asset_kind == 'hero_cutout' and a.bbox[2]*a.bbox[3] >= 45000
                            and 0.18 <= _inter(shape.bbox, a.bbox)/(a.bbox[2]*a.bbox[3]) <= 0.88
                            for a in bp.visual_assets)
@@ -5999,7 +5999,7 @@ def _deduplicate_source_substrings(measured, locked_fields=None):
             outer = large.get('source_text_bbox') or large['bbox']
             band = max(0, min(box[1]+box[3], outer[1]+outer[3])-max(box[1], outer[1])) / max(1, min(box[3], outer[3]))
             shared = bool(block and other and set(block.ocr_ids) & set(other.ocr_ids))
-            if band >= .60 and (_inter(box, outer) >= .85 * box[2] * box[3] or shared):
+            if band >= .60 and _inter(box, outer) > 0 and (_inter(box, outer) >= .85 * box[2] * box[3] or shared):
                 removed.add(sid)
                 break
     nodes[:] = [node for node in nodes if node['id'] not in removed]
@@ -6009,7 +6009,9 @@ def _deduplicate_source_substrings(measured, locked_fields=None):
             measured.get(key, {}).pop(sid, None)
 
 
-def _guard_section_columns(bp, source_rgb, shape_styles, locked_fields=None):
+def _guard_section_columns(bp, source_rgb, shape_styles, locked_fields=None, *, measured=None):
+    measured = measured or {}
+    parent_of = measured.get('parent_of') or {}
     tags = [shape for shape in bp.shapes if shape.role in ('section_tag', 'header_pill')]
     widths = {shape.id: shape.bbox[2] for shape in tags}
     for shape in tags:
@@ -6022,11 +6024,21 @@ def _guard_section_columns(bp, source_rgb, shape_styles, locked_fields=None):
         median = float(np.median([widths[s.id] for s in peers]))
         obstacles = [s.bbox for s in [*bp.shapes, *bp.visual_assets]
                      if s.id != shape.id and s.bbox[0] >= x + median
+                     and s.parent_id != shape.id and parent_of.get(s.id) != shape.id
                      and _inter(shape.bbox, s.bbox) > 0]
         if width > 1.45 * median and obstacles:
             shape.bbox[2] = min(median, min(b[0]-x for b in obstacles))
+            for node in measured.get('text_nodes', []):
+                if not _center_in(node.get('source_text_bbox') or node['bbox'], shape.bbox):
+                    for key in ('parent_of', 'host_of'):
+                        mapping = measured.get(key, {})
+                        if mapping.get(node['id']) == shape.id:
+                            mapping.pop(node['id'])
             if source_rgb is not None:
-                style, _ = _sample_shape_style(source_rgb, shape, np.zeros(source_rgb.shape[:2], dtype=bool))
+                exclusion = (measured.get('masks') or {}).get('fg_ink_mask')
+                if exclusion is None:
+                    exclusion = np.zeros(source_rgb.shape[:2], dtype=bool)
+                style, _ = _sample_shape_style(source_rgb, shape, exclusion)
                 shape_styles[shape.id] = style
 
 
@@ -6049,7 +6061,7 @@ def _finalize_layout(
     text_nodes: list[dict] = measured['text_nodes']
     shape_styles: dict[str, dict] = measured.get('shape_styles', {})
     lf = locked_fields if locked_fields is not None else measured.get('_locked_fields')
-    _guard_section_columns(bp, source_rgb, shape_styles, lf)
+    _guard_section_columns(bp, source_rgb, shape_styles, lf, measured=measured)
     _deduplicate_source_substrings(measured, lf)
 
     shell_ids = set(measured.get('preserved_shell_shape_ids', ()))
