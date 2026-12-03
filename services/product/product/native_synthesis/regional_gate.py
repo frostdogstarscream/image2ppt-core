@@ -1413,7 +1413,7 @@ def build_disjoint_patch_groups(
         return oid
 
     for oid in owners:
-        native_id = oid.removeprefix('va_solid_').removeprefix('svec-')
+        native_id = oid.removeprefix('va_solid_').removeprefix('svec-').removeprefix('shell_')
         if native_id in owners:
             owners[root(oid)] = root(native_id)
         for measured in (m1, m2):
@@ -1586,6 +1586,14 @@ def _merge_accepted_groups_into_state(
     ] + [
         sid for sid in b2_orig.suppressed_shape_ids if sid in accepted_ids
     ]
+    replacement_ids = {a['id'] for a in b1_orig.assets + b2_orig.assets
+                       if a['id'].startswith(('shell_', 'va_solid_'))}
+    surviving_ids = {a['id'] for a in merged_assets}
+    restored_ids = {aid.removeprefix('shell_').removeprefix('va_solid_')
+                    for aid in replacement_ids - surviving_ids}
+    restored_ids -= {aid.removeprefix('shell_').removeprefix('va_solid_')
+                     for aid in replacement_ids & surviving_ids}
+    sup_s_merged = [sid for sid in sup_s_merged if sid not in restored_ids]
     sup_t_merged = [
         tid for tid in b1_orig.suppressed_text_ids if tid not in accepted_ids
     ] + [

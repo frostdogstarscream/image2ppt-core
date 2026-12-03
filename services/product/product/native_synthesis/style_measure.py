@@ -5826,7 +5826,10 @@ def _guard_display_backings(measured, source):
                          and rgb_to_lab(_parse_hex(n.get('color', '000000')))[0] >= 75
                          for n in measured['text_nodes'])
         light_on_dark = light_text and (interior[0] <= 72 or np.linalg.norm(interior[1:]) >= 22)
-        titles = [n for n in measured['text_nodes'] if n['bbox'][3] >= 68 or n['font']['size_pt'] >= 36]
+        titles = [n for n in measured['text_nodes']
+                  if n['font']['size_pt'] >= 34.0 or
+                  ('\n' not in str(n.get('text', ''))
+                   and len(n.get('paragraphs') or []) <= 1 and n['bbox'][3] >= 56.0)]
         partial_hero = any(a.asset_kind == 'hero_cutout' and a.bbox[2]*a.bbox[3] >= 45000
                            and 0.18 <= _inter(shape.bbox, a.bbox)/(a.bbox[2]*a.bbox[3]) <= 0.88
                            for a in bp.visual_assets)
@@ -5974,6 +5977,59 @@ def _sync_text_styles_dict(text_nodes: list[dict]) -> dict[str, dict]:
     return text_styles
 
 
+def _deduplicate_source_substrings(measured, locked_fields=None):
+    bp = measured['blueprint']
+    blocks = {block.id: block for block in bp.text_blocks}
+    removed = set()
+    nodes = measured['text_nodes']
+    for small in nodes:
+        sid = small['id']
+        block = blocks.get(sid)
+        if (locked_fields or {}).get(sid) or (block is not None and block.intrinsic):
+            continue
+        text = re.sub(r'[\s丨|·•:：]', '', str(small.get('text', '')))
+        box = small.get('source_text_bbox') or small['bbox']
+        for large in nodes:
+            other = blocks.get(large['id'])
+            if other is not None and other.intrinsic:
+                continue
+            full = re.sub(r'[\s丨|·•:：]', '', str(large.get('text', '')))
+            if not text or text == full or text not in full:
+                continue
+            outer = large.get('source_text_bbox') or large['bbox']
+            band = max(0, min(box[1]+box[3], outer[1]+outer[3])-max(box[1], outer[1])) / max(1, min(box[3], outer[3]))
+            shared = bool(block and other and set(block.ocr_ids) & set(other.ocr_ids))
+            if band >= .60 and (_inter(box, outer) >= .85 * box[2] * box[3] or shared):
+                removed.add(sid)
+                break
+    nodes[:] = [node for node in nodes if node['id'] not in removed]
+    bp.text_blocks = [block for block in bp.text_blocks if block.id not in removed]
+    for key in ('parent_of', 'host_of'):
+        for sid in removed:
+            measured.get(key, {}).pop(sid, None)
+
+
+def _guard_section_columns(bp, source_rgb, shape_styles, locked_fields=None):
+    tags = [shape for shape in bp.shapes if shape.role in ('section_tag', 'header_pill')]
+    widths = {shape.id: shape.bbox[2] for shape in tags}
+    for shape in tags:
+        if (locked_fields or {}).get(shape.id):
+            continue
+        x, y, width, height = shape.bbox
+        peers = [s for s in tags if abs(s.bbox[0]-x) <= 12 and .65 <= s.bbox[3]/max(1, height) <= 1.55]
+        if len(peers) < 3 or len({round(s.bbox[1] / max(1, height)) for s in peers}) < 3:
+            continue
+        median = float(np.median([widths[s.id] for s in peers]))
+        obstacles = [s.bbox for s in [*bp.shapes, *bp.visual_assets]
+                     if s.id != shape.id and s.bbox[0] >= x + median
+                     and _inter(shape.bbox, s.bbox) > 0]
+        if width > 1.45 * median and obstacles:
+            shape.bbox[2] = min(median, min(b[0]-x for b in obstacles))
+            if source_rgb is not None:
+                style, _ = _sample_shape_style(source_rgb, shape, np.zeros(source_rgb.shape[:2], dtype=bool))
+                shape_styles[shape.id] = style
+
+
 def _finalize_layout(
     measured: dict,
     slide_size: tuple[int, int],
@@ -5993,6 +6049,8 @@ def _finalize_layout(
     text_nodes: list[dict] = measured['text_nodes']
     shape_styles: dict[str, dict] = measured.get('shape_styles', {})
     lf = locked_fields if locked_fields is not None else measured.get('_locked_fields')
+    _guard_section_columns(bp, source_rgb, shape_styles, lf)
+    _deduplicate_source_substrings(measured, lf)
 
     shell_ids = set(measured.get('preserved_shell_shape_ids', ()))
     shell_slots = {

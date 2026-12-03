@@ -364,6 +364,8 @@ def synthesize_slide_ir(
     for a in assets_list:
         bp_va = bp_va_by_id.get(a['id'])
         fb_p = bp_va.parent_id if bp_va is not None and not has_measured_hosts else None
+        if a['id'] not in raw_host_map and bp_va is None:
+            fb_p = a.get('parent_id')
         host_of[a['id']] = _resolve_valid_host(a['id'], fb_p)
     for tn in local_texts:
         host_of[tn['id']] = _resolve_valid_host(tn['id'])
@@ -527,6 +529,16 @@ def synthesize_slide_ir(
         style['fill_opacity'] = 1.0
         for stop in (style.get('fill_gradient') or {}).get('stops', []):
             stop['opacity'] = 1.0
+
+    for tn in local_texts:
+        hid = host_of.get(tn['id'])
+        if hid in shape_by_id:
+            tbox = tn.get('source_text_bbox') or tn['bbox']
+            hx, hy, hw, hh = shape_by_id[hid].bbox
+            cx, cy = tbox[0] + tbox[2] / 2, tbox[1] + tbox[3] / 2
+            if (not (hx - 6 <= cx <= hx + hw + 6 and hy - 6 <= cy <= hy + hh + 6)
+                    and _inter_area(tbox, [hx, hy, hw, hh]) < .5 * tbox[2] * tbox[3]):
+                host_of[tn['id']] = None
 
     children: dict[str | None, list[tuple[str, str]]] = {}
     for s in local_shapes:

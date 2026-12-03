@@ -1303,6 +1303,27 @@ def build_clean_background(
                 static_guard=static_master, master_plate=resolved_master,
             )
 
+    blueprint_asset_ids = {asset.id for asset in blueprint.visual_assets}
+    for asset in extracted_assets:
+        if asset['id'] in blueprint_asset_ids or (confirmed_asset_ids is not None and asset['id'] not in confirmed_asset_ids):
+            continue
+        ax, ay, aw, ah = map(round, asset['bbox'])
+        if aw <= 0 or ah <= 0:
+            continue
+        alpha = np.ones((ah, aw), dtype=bool)
+        path = out_root / asset.get('path', '')
+        if path.is_file():
+            with Image.open(path) as png:
+                alpha = np.asarray(png.convert('RGBA').getchannel('A').resize((aw, ah))) >= 12
+        support = np.zeros_like(erase_mask)
+        bx, by, ex, ey = max(0, ax), max(0, ay), min(w, ax + aw), min(h, ay + ah)
+        if bx < ex and by < ey:
+            support[by:ey, bx:ex] = alpha[by-ay:ey-ay, bx-ax:ex-ax]
+        support = cv2.dilate(support.astype('uint8'), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))).astype(bool)
+        support &= ~global_protect_mask
+        erase_mask |= support
+        untouched_scenery &= ~support
+
     # 2. Erase emitted native/suppressed shapes (including semi_transparent cards/pills at y >= 0.84*h) with CC + 28px shadow sweep
     for s in blueprint.shapes:
         if s.id in shells:

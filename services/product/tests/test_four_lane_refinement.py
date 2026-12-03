@@ -15,6 +15,83 @@ def node(ident, text, box, size):
     return dict(id=ident, text=text, bbox=box, font=dict(latin='Arial', ea='Arial', size_pt=size), color='003580', bold=False, align='left')
 
 
+def test_body_paragraph_keeps_pale_card():
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'), shapes=[dict(id='card', role='card', bbox=[30, 30, 360, 180])])
+    measured = dict(blueprint=plan, text_nodes=[node('body', 'First\nSecond\nThird', [70, 65, 220, 75], 15)])
+    source = np.full((240, 420, 3), 230, np.uint8)
+    source[..., 0] = (150 + 70*np.sin(np.arange(420)/45)).astype(np.uint8)
+    sm._guard_display_backings(measured, source)
+    assert [s.id for s in plan.shapes] == ['card']
+    assert 'card' not in measured.get('suppressed_shape_ids', [])
+
+
+def test_source_substring_dedup_keeps_separate_labels():
+    texts = [node('full', '资料查询丨数据分析丨督查督办', [20, 20, 300, 30], 15),
+             node('part', '数据分析', [110, 20, 80, 30], 15),
+             node('separate', '数据分析', [110, 80, 80, 30], 15),
+             node('train', '培训内容：系统功能 操作流程', [20, 130, 300, 30], 15),
+             node('label', '培训内容：', [20, 130, 90, 30], 15)]
+    plan = NativeSlideBlueprint(text_blocks=[dict(id=n['id'], bbox=n['bbox'], explicit_text=n['text']) for n in texts])
+    measured = dict(blueprint=plan, text_nodes=texts, parent_of={'part': 'card'}, host_of={'label': 'card'})
+    sm._deduplicate_source_substrings(measured)
+    assert [n['id'] for n in texts] == ['full', 'separate', 'train']
+    assert {t.id for t in plan.text_blocks} == {'full', 'separate', 'train'}
+    assert not measured['parent_of'] and not measured['host_of']
+
+
+def test_section_column_width_and_fill():
+    plan = NativeSlideBlueprint(shapes=[dict(id=f'row{i}', role='section_tag', bbox=[20, 20+i*80, 354 if i == 1 else 177, 45]) for i in range(4)] + [dict(id='neighbor', role='subcard', bbox=[220, 100, 180, 45])])
+    source = np.full((400, 450, 3), 255, np.uint8)
+    source[100:145, 20:197] = [20, 80, 160]
+    styles = {}
+    sm._guard_section_columns(plan, source, styles)
+    assert plan.shapes[1].bbox[2] == 177
+    assert 'row1' in styles
+    assert plan.shapes[-1].bbox == [220, 100, 180, 45]
+
+
+def test_generated_asset_group_and_corner_page(tmp_path):
+    source = tmp_path / 'source.png'
+    Image.new('RGB', (400, 300), 'white').save(source)
+    sha = hashlib.sha256(source.read_bytes()).hexdigest()
+    plan = NativeSlideBlueprint(shapes=[dict(id='card', role='card', bbox=[20, 20, 240, 160])])
+    measured = dict(blueprint=plan, text_nodes=[node('inside', 'Body', [40, 50, 80, 30], 15), node('page', '15', [350, 260, 30, 30], 15)], parent_of={'inside': 'card', 'page': 'card'}, host_of={'inside': 'card', 'page': 'card'}, shape_styles={})
+    asset = dict(id='va_solid_arrows', asset_kind='icon', bbox=[200, 120, 30, 30], parent_id='card', path='source.png', sha256=sha)
+    ir, _ = synthesize_slide_ir(source, sha, (400, 300), (400, 300), measured, {'color': 'FFFFFF'}, extracted_assets=[asset], out_dir=tmp_path)
+    group = next(g for g in ir['groups'] if g['id'] == 'grp-card')
+    assert 'page' not in group['member_ids']
+    assert 'inside' in group['member_ids'] and 'va_solid_arrows' in group['member_ids']
+
+
+def test_generated_asset_erased_from_cleanplate(tmp_path):
+    from product.native_synthesis.clean_canvas import build_clean_background
+    source = np.full((140, 260, 3), 240, np.uint8)
+    source[55:75, 110:140] = 20
+    Image.new('RGBA', (30, 20), (20, 20, 20, 255)).save(tmp_path / 'arrows.png')
+    asset = dict(id='va_solid_arrows', bbox=[110, 55, 30, 20], path='arrows.png')
+    build_clean_background(source, NativeSlideBlueprint(background=dict(mode='scenery_cleanplate')), {}, [], tmp_path, extracted_assets=[asset], confirmed_asset_ids={'va_solid_arrows'})
+    clean = np.asarray(Image.open(tmp_path / 'bg-clean.png'))
+    assert clean[55:75, 110:140].min() > 220
+    assert np.array_equal(clean[:20], source[:20])
+
+
+def test_dropped_shell_restores_native_badge(monkeypatch):
+    from product.native_synthesis.regional_gate import _merge_accepted_groups_into_state, build_disjoint_patch_groups
+    from product.native_synthesis import asset_cutout
+    plan = NativeSlideBlueprint(shapes=[dict(id='badge', role='circle_badge', geometry='ellipse', bbox=[20, 20, 40, 40])])
+    measured = dict(blueprint=plan, text_nodes=[], parent_of={}, host_of={}, shape_styles={})
+    before = dict(measured=measured, asset_bundle=dict(assets=[]))
+    after = dict(measured=measured, asset_bundle=dict(assets=[dict(id='shell_badge', bbox=[20, 20, 40, 40], path='badge.png')], suppressed_shape_ids=['badge']))
+    groups = build_disjoint_patch_groups(before, after, (100, 100))
+    assert any({'badge', 'shell_badge'} <= set(g['object_ids']) for g in groups)
+    rejected = _merge_accepted_groups_into_state(before, after, set(), [])
+    assert rejected['asset_bundle'].suppressed_shape_ids == []
+    monkeypatch.setattr(asset_cutout, 'duplicate_badge_icons', lambda *args, **kwargs: {'shell_badge'})
+    result = _merge_accepted_groups_into_state(before, after, {'badge', 'shell_badge'}, [])
+    assert result['asset_bundle'].suppressed_shape_ids == []
+    assert result['asset_bundle'].assets == []
+
+
 def test_phantom_and_real_card():
     source = np.full((240, 420, 3), 230, np.uint8)
     source[..., 0] = (150 + 70*np.sin(np.arange(420)/45)).astype(np.uint8)
