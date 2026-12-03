@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import os
 import hashlib
 import numpy as np
@@ -535,6 +536,17 @@ def synthesize_slide_ir(
         if hid in shape_by_id:
             tbox = tn.get('source_text_bbox') or tn['bbox']
             hx, hy, hw, hh = shape_by_id[hid].bbox
+            host = shape_by_id[hid]
+            corner_page = (
+                re.fullmatch(r'P?\d{1,3}(?:/\d{1,3})?', tn.get('text', '').strip())
+                and tbox[1] >= .91 * ch and tbox[2] <= 120 and tbox[3] <= 56
+                and (tbox[0] + tbox[2] <= .14 * cw or tbox[0] >= .86 * cw)
+            )
+            if (corner_page and not (host.role == 'circle_badge' and hw <= 120 and hh <= 120)
+                    and ((hw >= .25 * cw and hh >= .18 * ch)
+                         or (hid in shells and hy + hh >= .96 * ch))):
+                host_of[tn['id']] = None
+                continue
             cx, cy = tbox[0] + tbox[2] / 2, tbox[1] + tbox[3] / 2
             if (not (hx - 6 <= cx <= hx + hw + 6 and hy - 6 <= cy <= hy + hh + 6)
                     and _inter_area(tbox, [hx, hy, hw, hh]) < .5 * tbox[2] * tbox[3]):

@@ -868,10 +868,20 @@ def _card_decoration(rgb, shape, excluded, style):
         if best is not None:
             err, blur, dx, dy, alignment, delta = best
             opacity = float(
-                max(np.max(-delta / np.maximum(baseline, 1)), np.max(delta / np.maximum(255 - baseline, 1)), 0.02)
+                max(np.max(-delta / np.maximum(baseline, 1)), 0.02)
             )
             color = np.clip(baseline + delta / opacity, 0, 255)
             neutral = np.ptp(delta) <= max(4.0, abs(delta).max() * 0.3)
+            # Alpha/color are underdetermined: a mildly tinted darkening can be
+            # represented by a pale, higher-alpha shadow with identical RGB delta.
+            # Do not use this ambiguity to explain any brightening channel.
+            if not neutral and float(delta.max()) <= 0:
+                for candidate_opacity in (0.15, 0.25, 0.4, 0.65):
+                    if float(lab_chroma(rgb_to_lab(color))) <= 35.0:
+                        break
+                    if candidate_opacity > opacity:
+                        opacity = candidate_opacity
+                        color = np.clip(baseline + delta / opacity, 0, 255)
             shifts = {'top': -dy, 'bottom': dy, 'left': -dx, 'right': dx}
             half = np.pad(_OFFICE_SHADOW_KERNEL[blur], (0, 64 - len(_OFFICE_SHADOW_KERNEL[blur])))
             kernel = np.r_[1 - half[::-1], half]
@@ -885,7 +895,10 @@ def _card_decoration(rgb, shape, excluded, style):
             de95 = np.percentile(delta_e_rgb(prediction.clip(0, 255), actual)[use[:, :, 0]], 95)
             fitted_samples = observed[use[:, :, 0]]
             mild_tint = fitted_samples.max() <= 4 and np.ptp(fitted_samples, axis=1).max() <= 24
-            if dark_evidence and (neutral or mild_tint) and delta.mean() < 0 and err <= 0.75 * energy and de95 <= 3.5:
+            if (dark_evidence and (neutral or mild_tint) and delta.mean() < 0
+                    and float(delta.max()) <= 3.0 and opacity <= 0.65
+                    and (neutral or float(lab_chroma(rgb_to_lab(color))) <= 35.0)
+                    and err <= 0.75 * energy and de95 <= 3.5):
                 record['fitted_shadow'] = True
                 style['shadow'] = {
                     'color': _hex(color),
@@ -1600,6 +1613,12 @@ def _unify_grid_styles(
             scored.append((_rel_lum(rgb), m.id, st))
         scored.sort(key=lambda x: x[0])
         rep = copy.deepcopy(scored[len(scored) // 2][2])
+
+        shadow_count = sum(style_by_id[m.id].get('shadow') is not None for m in inliers)
+        if len(inliers) >= 3 and shadow_count <= len(inliers) / 3:
+            for m in inliers:
+                if not m.has_shadow and not _is_locked(locked_fields, m.id, 'shadow'):
+                    style_by_id[m.id].pop('shadow', None)
 
         for m in inliers:
             if _is_locked(locked_fields, m.id, 'fill_color') or _is_locked(locked_fields, m.id, 'stroke_color'):
@@ -3693,10 +3712,10 @@ def _calibrate_text_block(
 
     if not raw_lines_txt:
         raw_lines_txt = [' ']
+        line_boxes = [[float(tb.bbox[0]), float(tb.bbox[1]), float(tb.bbox[2]), max(10.0, float(tb.bbox[3]))]]
     elif not tb.intrinsic and not text_locked:
         from .blueprint import _correct_domain_ocr
         raw_lines_txt = [_correct_domain_ocr(s) for s in raw_lines_txt]
-        line_boxes = [[float(tb.bbox[0]), float(tb.bbox[1]), float(tb.bbox[2]), max(10.0, float(tb.bbox[3]))]]
 
     orig_source_text = '\n'.join(
         str(ocr_by_id[oid].get('text', '')).strip()
@@ -5581,6 +5600,29 @@ def _deoverlap_sibling_texts(
         for j in range(i + 1, len(ordered)):
             b = ordered[j]
             bx, by, bw, bh = [float(v) for v in b['bbox']]
+            same_row = abs(ay + ah / 2 - by - bh / 2) <= .45 * min(ah, bh)
+            if same_row and ax < bx and not a.get('wrap', True) and bx - ax - aw < 16:
+                original_pt = float(a['font']['size_pt'])
+                estimated = _estimate_em(a['text']) * original_pt * 4 / 3 * (1.06 if a.get('bold') else 1.0)
+                if estimated > bx - ax - 6:
+                    right_limit = float(w_img) - 4
+                    parent = shape_map.get((parent_of or {}).get(b['id']))
+                    if parent is not None:
+                        right_limit = min(right_limit, parent.bbox[0] + parent.bbox[2] - 4)
+                    for other in ordered:
+                        ox, oy, ow, oh = other['bbox']
+                        if other is not b and other is not a and ox > bx and abs(oy + oh / 2 - by - bh / 2) <= .45 * min(oh, bh):
+                            right_limit = min(right_limit, ox - 4)
+                    if not _is_locked(locked_fields, b['id'], 'bbox'):
+                        shift = max(0.0, min(24.0, estimated - (bx - ax - 6), right_limit - bx - bw))
+                        bx += shift
+                        b['bbox'][0] = bx
+                    available = bx - ax - 6
+                    if estimated > available and not _is_locked(locked_fields, a['id'], 'size_pt'):
+                        a['font']['size_pt'] = max(8.0, .78 * original_pt, original_pt * available / estimated)
+                    if not _is_locked(locked_fields, a['id'], 'bbox'):
+                        aw = max(20.0, bx - ax - 4)
+                        a['bbox'][2] = aw
             x_ov = min(ax + aw, bx + bw) - max(ax, bx)
             if x_ov <= 2.0:
                 continue
@@ -6259,7 +6301,26 @@ def solve_style_and_layout(
                 it for it in [*bp.shapes, *bp.visual_assets, *bp.text_blocks]
                 if it.id != s.id and getattr(it, 'parent_id', None) == s.id and _center_in(it.bbox, orig_bb)
             ]
-            orphans_child = any(not _center_in(it.bbox, exp_cand) for it in explicit_kids_in_orig)
+            orphans_child = any(
+                not _center_in(it.bbox, exp_cand)
+                or (_inter(it.bbox, orig_bb) >= 0.85 * it.bbox[2] * it.bbox[3]
+                    and (_inter(it.bbox, exp_cand) < 0.80 * it.bbox[2] * it.bbox[3]
+                         or any(old <= 12 and new > 20 for old, new in zip(
+                             [orig_bb[0] - it.bbox[0], orig_bb[1] - it.bbox[1],
+                              it.bbox[0] + it.bbox[2] - orig_bb[0] - orig_bb[2],
+                              it.bbox[1] + it.bbox[3] - orig_bb[1] - orig_bb[3]],
+                             [exp_cand[0] - it.bbox[0], exp_cand[1] - it.bbox[1],
+                              it.bbox[0] + it.bbox[2] - exp_cand[0] - exp_cand[2],
+                              it.bbox[1] + it.bbox[3] - exp_cand[1] - exp_cand[3]]))))
+                for it in explicit_kids_in_orig
+            )
+            merged_badges = s.role == 'circle_badge' and s.geometry == 'ellipse' and (
+                min(cand_bb[2:]) / max(1.0, max(cand_bb[2:])) < 0.75
+                or cand_area > 1.65 * orig_area
+                or any(other.id != s.id and other.role == 'circle_badge'
+                       and _center_in(other.bbox, cand_bb) and not _center_in(other.bbox, orig_bb)
+                       for other in bp.shapes)
+            )
             shrinks_onto_inner_icon = bool(
                 s.role == 'circle_badge'
                 and cand_area < 0.78 * orig_area
@@ -6270,7 +6331,7 @@ def solve_style_and_layout(
                     for va_k in bp.visual_assets
                 )
             )
-            if cand_area < 0.42 * orig_area or iou_c < 0.38 or orphans_child or shrinks_onto_inner_icon:
+            if cand_area < 0.42 * orig_area or iou_c < 0.38 or orphans_child or shrinks_onto_inner_icon or merged_badges:
                 s.bbox = orig_bb
                 s.anchor_id = None
                 s.merge_anchor_ids = []
@@ -6535,15 +6596,28 @@ def solve_style_and_layout(
                 s.bbox = _clip_box([s.bbox[0], new_sy, s.bbox[2], max(60.0, new_ey - new_sy)], w_img, h_img)
 
     for o in outer_frames:
+        peers = [p for p in outer_frames if p.bbox[2] >= .50 * w_img
+                 and o.bbox[2] >= .50 * w_img and abs(p.bbox[0] - o.bbox[0]) <= 24
+                 and (p is o or min(p.bbox[1] + p.bbox[3], o.bbox[1] + o.bbox[3])
+                      <= max(p.bbox[1], o.bbox[1]))]
+        if len(peers) >= 2 and not _is_locked(lf, o.id, 'bbox'):
+            left = float(np.median([p.bbox[0] for p in peers]))
+            right = float(np.median([p.bbox[0] + p.bbox[2] for p in peers]))
+            agree = sum(abs(p.bbox[0] + p.bbox[2] - right) <= 24 for p in peers)
+            if agree >= .60 * len(peers) and abs(right - (o.bbox[0] + o.bbox[2])) <= .25 * o.bbox[2]:
+                o.bbox = _clip_box([left, o.bbox[1], right - left, o.bbox[3]], w_img, h_img)
         if _is_locked(lf, o.id, 'bbox'):
             continue
         o_kids = [
             c for c in bp.shapes
-            if c.id != o.id and c.role in ('card', 'subcard')
+            if c.id != o.id and c.role in ('card', 'subcard', 'banner', 'header_pill', 'section_tag')
             and (min(c.bbox[0] + c.bbox[2], o.bbox[0] + o.bbox[2]) - max(c.bbox[0], o.bbox[0])) >= 40.0
             and o.bbox[1] - 6.0 <= c.bbox[1] <= o.bbox[1] + o.bbox[3]
         ]
         if o_kids:
+            need_x1 = max(c.bbox[0] + c.bbox[2] for c in o_kids) + 12.0
+            if o.bbox[0] + o.bbox[2] < need_x1 <= min(w_img, o.bbox[0] + 1.25 * o.bbox[2]):
+                o.bbox[2] = need_x1 - o.bbox[0]
             need_y1 = max(c.bbox[1] + c.bbox[3] for c in o_kids) + 12.0
             if need_y1 > o.bbox[1] + o.bbox[3]:
                 o.bbox = _clip_box([o.bbox[0], o.bbox[1], o.bbox[2], need_y1 - o.bbox[1]], w_img, h_img)
@@ -6726,8 +6800,13 @@ def solve_style_and_layout(
     for shape in bp.shapes:
         style = shape_styles[shape.id]
         record = decorations[shape.id]
+        removed_shadow = bool(record.get('shadow')) and not style.get('shadow')
         if record['fill'] != style.get('fill') or record.get('fill_gradient') != style.get('fill_gradient'):
             decorations[shape.id] = measure_decoration(src_rgb, shape, bp, fg_ink_mask, style, locks=lf)
+        if removed_shadow:
+            style.pop('shadow', None)
+            decorations[shape.id].pop('shadow', None)
+            decorations[shape.id].pop('fitted_shadow', None)
 
     # 5. Unified containment DAG (`parent_of` + `host_of`) & joint obstacle typography calibration
     shape_by_id = {s.id: s for s in bp.shapes}

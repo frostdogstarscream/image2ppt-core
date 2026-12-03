@@ -689,6 +689,13 @@ def _try_layerd_base_fill(
         peeled = (change >= 12) | (upper[comp] & (change > 5))
         if np.any(contrast & ~peeled):
             continue
+        boundary_lab = rgb_to_lab(work[ring])
+        median_lab = np.median(boundary_lab, axis=0)
+        if np.percentile(delta_e_cie2000(boundary_lab, median_lab), 90) <= 6.0:
+            residual = delta_e_cie2000(rgb_to_lab(base_rgb[comp]), median_lab) >= 8.0
+            if 0 < float(residual.mean()) < 0.28:
+                # Preserve the hole for smooth interpolation instead of copying icon remnants.
+                continue
         if _consistent_donor_interior(base_rgb, comp, ring, (x0, y0, bw, bh)):
             out = _blend_donor_component(out, base_rgb, comp, ring, (x0, y0, bw, bh))
             rem[comp] = False

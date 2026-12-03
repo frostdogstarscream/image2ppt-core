@@ -9,6 +9,175 @@ from product.native_synthesis.contracts import NativeSlideBlueprint
 from product.native_synthesis.cv_anchors import rgb_to_lab
 from product.native_synthesis.synthesizer import synthesize_slide_ir
 from product.native_synthesis.compiler_bridge import compile_slide_irs
+import pytest
+from product.native_synthesis.contracts import CVAnchorPack, CVAnchor, FailingRegion, CropRefinementPatch, ShapePatch
+
+
+@pytest.mark.parametrize('locked', [False, True])
+def test_nonwrapping_near_neighbor_respects_font_lock(locked):
+    a = node('left', 'ABCDEFGH', [10, 20, 108, 28], 20)
+    a['wrap'] = False
+    b = node('right', 'End', [122, 20, 65, 28], 20)
+    sm._deoverlap_sibling_texts([a, b], (200, 100), locked_fields={'left': {'size_pt'}} if locked else {})
+    assert b['bbox'][0] <= 131
+    assert a['font']['size_pt'] == 20 if locked else a['font']['size_pt'] < 20
+
+
+@pytest.mark.parametrize('locked', [False, True])
+def test_isolated_measured_shadow_is_removed_unless_locked(locked):
+    bp = NativeSlideBlueprint(shapes=[dict(id=f'c{i}', role='card', grid_group='row', bbox=[20+i*100, 20, 80, 60]) for i in range(3)])
+    styles = {s.id: {'fill': 'EEEEEE'} for s in bp.shapes}
+    styles['c1']['shadow'] = {'color': '002FDE', 'opacity': .98}
+    sm._unify_grid_styles(bp.shapes, styles, locked_fields={'c1': {'shadow'}} if locked else {})
+    assert ('shadow' in styles['c1']) == locked
+
+
+@pytest.mark.parametrize('role,geometry,box,protected', [
+    ('connector_arrow', 'rightArrow', [20, 20, 50, 25], True),
+    ('accent_bar', 'rect', [20, 20, 100, 8], True),
+    ('card', 'rect', [20, 20, 100, 60], False),
+])
+def test_plain_fill_resample_preserves_thin_foreground(role, geometry, box, protected):
+    from product.native_synthesis.crop_review import run_deterministic_auto_repairs
+    bp = NativeSlideBlueprint(shapes=[dict(id='shape', role=role, geometry=geometry, bbox=box, fill_color='7091DC')])
+    source = np.full((120, 180, 3), 245, np.uint8)
+    region = FailingRegion(region_id='r', bbox=box, triggers=['high_object_visual_error'], object_ids=['shape'])
+    patch, _ = run_deterministic_auto_repairs(source, dict(blueprint=bp, shape_styles={'shape': {'fill': '7091DC'}}), [region], None)
+    fills = [p.fill_color for p in patch.shape_patches if p.fill_color]
+    assert not fills if protected else fills
+
+
+@pytest.mark.parametrize('badge', [False, True])
+def test_enclosed_corner_number_detaches_only_from_body(tmp_path, badge):
+    source = tmp_path / 'source.png'
+    Image.new('RGB', (400, 300), 'white').save(source)
+    bp = NativeSlideBlueprint(shapes=[dict(id='host', role='circle_badge' if badge else 'card',
+        geometry='ellipse' if badge else 'rect', bbox=[350, 270, 40, 30] if badge else [20, 150, 380, 150])])
+    measured = dict(blueprint=bp, text_nodes=[node('page', '15', [360, 275, 20, 20], 12)],
+                    parent_of={'page': 'host'}, host_of={'page': 'host'}, shape_styles={})
+    ir, _ = synthesize_slide_ir(source, hashlib.sha256(source.read_bytes()).hexdigest(), (400, 300), (400, 300), measured, {'color': 'FFFFFF'}, out_dir=tmp_path)
+    grouped = any('page' in g['member_ids'] for g in ir.get('groups', []))
+    assert grouped == badge
+
+
+def test_layerd_flat_hole_does_not_copy_residual_icon(tmp_path):
+    import json
+    from product.native_synthesis.clean_canvas import _try_layerd_base_fill
+    source = np.full((100, 100, 3), 240, np.uint8)
+    source[30:70, 30:70] = 20
+    base = np.full((100, 100, 4), 240, np.uint8)
+    base[..., 3] = 255
+    base[45:55, 45:55, :3] = 160
+    Image.fromarray(base).save(tmp_path / 'base.png')
+    (tmp_path / 'manifest.json').write_text(json.dumps({'layers': [{'z': 0, 'file': 'base.png'}]}))
+    mask = np.zeros((100, 100), bool)
+    mask[30:70, 30:70] = True
+    _, remaining = _try_layerd_base_fill(source, mask, tmp_path)
+    assert remaining[45:55, 45:55].all()
+
+
+@pytest.mark.parametrize('truncated', [False, True])
+def test_anchor_preserves_child_edges_even_when_center_fits(truncated):
+    source = np.full((220, 600, 3), 245, np.uint8)
+    bp = NativeSlideBlueprint(shapes=[
+        dict(id='outer', role='card', bbox=[20, 20, 560, 180], anchor_id='anchor'),
+        dict(id='child', role='subcard', parent_id='outer', bbox=[380, 50, 180, 100]),
+    ])
+    anchor = CVAnchor(id='anchor', source_bbox=[20, 20, 470 if truncated else 560, 180])
+    result = sm.solve_style_and_layout(source, CVAnchorPack(image_size=(600, 220), anchors=[anchor]), bp, [], {})
+    outer = next(s for s in result['blueprint'].shapes if s.id == 'outer')
+    assert (outer.anchor_id is None) == truncated
+
+
+@pytest.mark.parametrize('merged', [False, True])
+def test_circle_anchor_rejects_vertical_double_circle(merged):
+    source = np.full((200, 200, 3), 245, np.uint8)
+    bp = NativeSlideBlueprint(shapes=[
+        dict(id='first', role='circle_badge', geometry='ellipse', bbox=[30, 30, 50, 50], anchor_id='anchor'),
+        dict(id='second', role='circle_badge', geometry='ellipse', bbox=[30, 85, 50, 50]),
+    ])
+    anchor = CVAnchor(id='anchor', source_bbox=[30, 30, 50, 105 if merged else 50])
+    result = sm.solve_style_and_layout(source, CVAnchorPack(image_size=(200, 200), anchors=[anchor]), bp, [], {})
+    first = next(s for s in result['blueprint'].shapes if s.id == 'first')
+    assert (first.anchor_id is None) == merged
+
+
+@pytest.mark.parametrize('locked', [False, True])
+def test_stacked_outer_frames_rescue_truncated_right_edge(locked):
+    source = np.full((600, 800, 3), 245, np.uint8)
+    bp = NativeSlideBlueprint(shapes=[dict(id=f'frame{i}', role='outer_group_frame',
+        bbox=[30, 20 + i*190, 610 if i == 1 else 720, 160]) for i in range(3)])
+    result = sm.solve_style_and_layout(source, CVAnchorPack(image_size=(800, 600)), bp, [], {},
+        locked_fields={'frame1': {'bbox'}} if locked else {})
+    frame = next(s for s in result['blueprint'].shapes if s.id == 'frame1')
+    assert frame.bbox[2] == (610 if locked else 720)
+
+
+def test_childless_divider_cannot_become_filled_card():
+    from product.native_synthesis.one_shot_review import apply_refinement_patch
+    bp = NativeSlideBlueprint(shapes=[dict(id='divider', role='divider_line', geometry='line', fill_mode='none', bbox=[20, 30, 200, 2])])
+    measured = dict(blueprint=bp, text_nodes=[], shape_styles={}, parent_of={})
+    patch = CropRefinementPatch(verdict='REVISE', shape_patches=[ShapePatch(id='divider', geometry='roundRect', fill_color='7091DC')])
+    result, changed = apply_refinement_patch(np.full((100, 260, 3), 245, np.uint8), measured, patch, [], {})
+    assert result['blueprint'].shapes[0].geometry == 'line'
+
+
+@pytest.mark.parametrize('tinted', [False, True])
+def test_shadow_fit_never_amplifies_bright_channel_noise(tinted):
+    rgb = np.full((210, 280, 3), (245, 248, 252), np.uint8)
+    rgb[76:132, 72:208] = (228, 231, 235)
+    rgb[77:131, 73:207] = 248
+    for offset, strength in enumerate((.5, .35, .2, .1, .04)):
+        delta = np.array((-24, -18, 3) if tinted else (-24, -24, -24)) * strength
+        rgb[132 + offset, 74:206] = np.array((245, 248, 252)) + delta
+    bp = NativeSlideBlueprint(shapes=[dict(id='card', role='card', bbox=[72, 76, 136, 56])])
+    style = {'fill': 'F8F8F8'}
+    sm.measure_decoration(rgb, bp.shapes[0], bp, np.zeros(rgb.shape[:2], bool), style)
+    shadow = style.get('shadow')
+    if shadow:
+        assert shadow['opacity'] <= .65
+        color = np.array(list(bytes.fromhex(shadow['color'])), dtype=np.uint8)
+        assert float(sm.lab_chroma(rgb_to_lab(color))) <= 35
+
+
+def test_layerd_textured_boundary_retains_clean_texture(tmp_path):
+    import json
+    from product.native_synthesis.clean_canvas import _try_layerd_base_fill
+    yy, xx = np.indices((100, 100))
+    texture = np.repeat((160 + xx)[..., None], 3, axis=2).clip(0, 255).astype(np.uint8)
+    source = texture.copy()
+    source[30:70, 30:70] = 0
+    Image.fromarray(texture).save(tmp_path / 'base.png')
+    (tmp_path / 'manifest.json').write_text(json.dumps({'layers': [{'z': 0, 'file': 'base.png'}]}))
+    mask = np.zeros((100, 100), bool)
+    mask[30:70, 30:70] = True
+    result, remaining = _try_layerd_base_fill(source, mask, tmp_path)
+    assert not remaining.any()
+    assert np.ptp(result[50, 35:65, 0]) >= 20
+
+
+@pytest.mark.parametrize('locked', [False, True])
+def test_outer_frame_encloses_declared_child_right_edge(locked):
+    bp = NativeSlideBlueprint(shapes=[
+        dict(id='outer', role='outer_group_frame', bbox=[20, 20, 500, 160]),
+        dict(id='child', role='subcard', parent_id='outer', bbox=[400, 60, 160, 80]),
+    ])
+    source = np.full((220, 640, 3), 245, np.uint8)
+    result = sm.solve_style_and_layout(source, CVAnchorPack(image_size=(640, 220)), bp, [], {},
+        locked_fields={'outer': {'bbox'}} if locked else {})
+    outer = next(s for s in result['blueprint'].shapes if s.id == 'outer')
+    assert outer.bbox[0] + outer.bbox[2] == (520 if locked else 572)
+
+
+@pytest.mark.parametrize('has_child', [False, True])
+def test_divider_accent_child_requires_real_content(has_child):
+    from product.native_synthesis.one_shot_review import apply_refinement_patch
+    bp = NativeSlideBlueprint(shapes=[dict(id='divider', role='divider_line', geometry='line', fill_mode='none', bbox=[20, 30, 200, 2])],
+        text_blocks=[dict(id='text', explicit_text='Label', bbox=[40, 40, 60, 20])] if has_child else [])
+    measured = dict(blueprint=bp, text_nodes=[], shape_styles={}, parent_of={})
+    patch = CropRefinementPatch(verdict='REVISE', added_shapes=[dict(id='accent', parent_id='divider', role='accent_bar', bbox=[30, 35, 100, 30])])
+    result, _ = apply_refinement_patch(np.full((120, 260, 3), 245, np.uint8), measured, patch, [], {})
+    assert any(s.id == 'accent' for s in result['blueprint'].shapes) == has_child
 
 
 def node(ident, text, box, size):

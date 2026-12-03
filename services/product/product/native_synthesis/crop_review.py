@@ -495,7 +495,11 @@ def run_deterministic_auto_repairs(
                 if anc_sh is not None and max(abs(a - b) for a, b in zip(sh.bbox, anc_sh.source_bbox)) >= 6.0:
                     sp_fields['anchor_id'] = anc_sh.id
                     sp_fields['bbox'] = list(anc_sh.source_bbox)
-                if cnt >= min_clean_px and float(delta_e_cie2000(med_lab, cur_lab)) >= 8.5 and sh.fill_mode != 'none':
+                thin_foreground = (
+                    sh.role in ('connector_arrow', 'accent_bar') or min(sh.bbox[2:]) <= 10
+                    or (max(sh.bbox[2:]) <= 80 and sh.geometry in ('rightArrow', 'upArrow', 'chevron', 'parallelogram'))
+                )
+                if not thin_foreground and cnt >= min_clean_px and float(delta_e_cie2000(med_lab, cur_lab)) >= 8.5 and sh.fill_mode != 'none':
                     if not _source_prefers_gradient(src_rgb, sh, styles.get(sh.id, {}), sh_excl, med_rgb):
                         sp_fields['fill_color'] = rgb_to_hex(med_rgb)
                 if sp_fields:
