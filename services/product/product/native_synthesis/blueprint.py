@@ -510,6 +510,41 @@ def _ground_compact_children(bp, anchor_by_id, w, h, locked_fields=None):
     return compact_hosts
 
 
+def rejects_anchor_geometry(shape, original, candidate, child_boxes, peers):
+    """Reject anchors that cut existing children or merge separate round badges.
+
+    Peers are immutable (id, role, bbox) observations from before anchor binding.
+    """
+    expanded = [candidate[0] - 4, candidate[1] - 4, candidate[2] + 8, candidate[3] + 8]
+    for child in child_boxes:
+        if not _center_in(child, original):
+            continue
+        if not _center_in(child, expanded):
+            return True
+        area = max(1.0, child[2] * child[3])
+        if _inter_area(child, original) < .85 * area:
+            continue
+        if _inter_area(child, expanded) < .80 * area:
+            return True
+        for axis in (0, 1):
+            size = axis + 2
+            old_start = original[axis] - child[axis]
+            new_start = expanded[axis] - child[axis]
+            old_end = child[axis] + child[size] - original[axis] - original[size]
+            new_end = child[axis] + child[size] - expanded[axis] - expanded[size]
+            if (old_start <= 12 and new_start > 20) or (old_end <= 12 and new_end > 20):
+                return True
+    if shape.role == 'circle_badge' and shape.geometry == 'ellipse':
+        if min(candidate[2:]) / max(1.0, max(candidate[2:])) < .75:
+            return True
+        if candidate[2] * candidate[3] > 1.65 * max(1.0, original[2] * original[3]):
+            return True
+        return any(ident != shape.id and role == 'circle_badge'
+                   and _center_in(box, candidate) and not _center_in(box, original)
+                   for ident, role, box in peers)
+    return False
+
+
 def sanitize_blueprint(
     blueprint: NativeSlideBlueprint,
     ocr_lines: list[dict],
@@ -660,6 +695,10 @@ def sanitize_blueprint(
             orig_area = max(1.0, orig_bb[2] * orig_bb[3])
             cand_area = max(1.0, cand_bb[2] * cand_bb[3])
             ch_bbs = raw_children_by_parent.get(orig_raw_sid, [])
+            unsafe_geometry = rejects_anchor_geometry(
+                s, orig_bb, cand_bb, ch_bbs,
+                [(ident, role, box) for ident, role, parent, group, box in planned_shapes],
+            )
             exp_cand = [cand_bb[0] - 6.0, cand_bb[1] - 6.0, cand_bb[2] + 12.0, cand_bb[3] + 12.0]
             slices_or_orphans_child = any(
                 (_center_in(cbb, orig_bb) and not _center_in(cbb, cand_bb))
@@ -694,12 +733,13 @@ def sanitize_blueprint(
                 or (_inter_area(cand_bb, orig_bb) <= 0.0 and orig_area >= 400.0)
                 or slices_or_orphans_child
                 or crosses_peer or shrinks_visible_header
+                or unsafe_geometry
             )
             if bad_fragment:
                 s.anchor_id = None
                 s.merge_anchor_ids = []
                 s.bbox_source = 'vlm_fallback'
-                if slices_or_orphans_child and ch_bbs and not (crosses_peer or shrinks_visible_header):
+                if slices_or_orphans_child and ch_bbs and not (crosses_peer or shrinks_visible_header or unsafe_geometry):
                     kid_u = _union_boxes(ch_bbs, w, h)
                     exp_u = [max(0.0, kid_u[0] - 8.0), max(0.0, kid_u[1] - 6.0), min(w, kid_u[0] + kid_u[2] + 8.0) - max(0.0, kid_u[0] - 8.0), min(h, kid_u[1] + kid_u[3] + 8.0) - max(0.0, kid_u[1] - 6.0)]
                     expanded = _union_boxes([orig_bb, cand_bb, exp_u], w, h)

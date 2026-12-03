@@ -369,6 +369,7 @@ def synthesize_slide_ir(
             fb_p = a.get('parent_id')
         host_of[a['id']] = _resolve_valid_host(a['id'], fb_p)
     for tn in local_texts:
+        tn.pop('_pre_deoverlap_pt', None)
         host_of[tn['id']] = _resolve_valid_host(tn['id'])
 
     def _host_area(hid: str | None) -> float:

@@ -5601,28 +5601,39 @@ def _deoverlap_sibling_texts(
             b = ordered[j]
             bx, by, bw, bh = [float(v) for v in b['bbox']]
             same_row = abs(ay + ah / 2 - by - bh / 2) <= .45 * min(ah, bh)
-            if same_row and ax < bx and not a.get('wrap', True) and bx - ax - aw < 16:
-                original_pt = float(a['font']['size_pt'])
-                estimated = _estimate_em(a['text']) * original_pt * 4 / 3 * (1.06 if a.get('bold') else 1.0)
-                if estimated > bx - ax - 6:
-                    right_limit = float(w_img) - 4
-                    parent = shape_map.get((parent_of or {}).get(b['id']))
-                    if parent is not None:
-                        right_limit = min(right_limit, parent.bbox[0] + parent.bbox[2] - 4)
-                    for other in ordered:
-                        ox, oy, ow, oh = other['bbox']
-                        if other is not b and other is not a and ox > bx and abs(oy + oh / 2 - by - bh / 2) <= .45 * min(oh, bh):
-                            right_limit = min(right_limit, ox - 4)
-                    if not _is_locked(locked_fields, b['id'], 'bbox'):
-                        shift = max(0.0, min(24.0, estimated - (bx - ax - 6), right_limit - bx - bw))
-                        bx += shift
-                        b['bbox'][0] = bx
-                    available = bx - ax - 6
-                    if estimated > available and not _is_locked(locked_fields, a['id'], 'size_pt'):
-                        a['font']['size_pt'] = max(8.0, .78 * original_pt, original_pt * available / estimated)
-                    if not _is_locked(locked_fields, a['id'], 'bbox'):
-                        aw = max(20.0, bx - ax - 4)
-                        a['bbox'][2] = aw
+            if same_row:
+                left, right = (a, b) if ax <= bx else (b, a)
+                lx, ly, lw, lh = map(float, left['bbox'])
+                rx, ry, rw, rh = map(float, right['bbox'])
+                if lx < rx and not left.get('wrap', True) and rx - lx - lw < 16:
+                    current_pt = float(left['font']['size_pt'])
+                    original_pt = left.setdefault('_pre_deoverlap_pt', current_pt)
+                    em = max((_estimate_em(line) for line in left['text'].splitlines()), default=0)
+                    estimated = em * current_pt * PX_PER_PT * (1.06 if left.get('bold') else 1.0)
+                    left_limit = float(w_img) - 4
+                    left_parent = shape_map.get((parent_of or {}).get(left['id']))
+                    if left_parent is not None:
+                        left_limit = min(left_limit, left_parent.bbox[0] + left_parent.bbox[2] - 4)
+                    if estimated > min(rx - 6, left_limit) - lx:
+                        right_limit = float(w_img) - 4
+                        parent = shape_map.get((parent_of or {}).get(right['id']))
+                        if parent is not None:
+                            right_limit = min(right_limit, parent.bbox[0] + parent.bbox[2] - 4)
+                        for other in ordered:
+                            ox, oy, ow, oh = other['bbox']
+                            if other is not right and other is not left and ox > rx and abs(oy + oh / 2 - ry - rh / 2) <= .45 * min(oh, rh):
+                                right_limit = min(right_limit, ox - 4)
+                        if not _is_locked(locked_fields, right['id'], 'bbox'):
+                            shift = max(0.0, min(24.0, estimated - (rx - lx - 6), right_limit - rx - rw))
+                            rx += shift
+                            right['bbox'][0] = rx
+                        available = min(rx - 6, left_limit) - lx
+                        if estimated > available and not _is_locked(locked_fields, left['id'], 'size_pt'):
+                            _set_text_size(left, min(current_pt, max(8.0, .78 * original_pt, current_pt * available / estimated)))
+                        if not _is_locked(locked_fields, left['id'], 'bbox'):
+                            left['bbox'][2] = max(0.0, min(rx - 4, left_limit) - lx)
+                ax, ay, aw, ah = map(float, a['bbox'])
+                bx, by, bw, bh = map(float, b['bbox'])
             x_ov = min(ax + aw, bx + bw) - max(ax, bx)
             if x_ov <= 2.0:
                 continue
@@ -6278,6 +6289,7 @@ def solve_style_and_layout(
     anchor_by_id: dict[str, CVAnchor] = {a.id: a for a in pack.anchors if a.id not in rejected_aids}
     _ground_compact_children(bp, anchor_by_id, w_img, h_img, lf)
     source_bboxes: dict[str, list[float]] = {}
+    anchor_peers = [(s.id, s.role, list(s.bbox)) for s in bp.shapes]
 
     for s in bp.shapes:
         orig_bb = _clip_box(s.bbox, w_img, h_img)
@@ -6301,25 +6313,9 @@ def solve_style_and_layout(
                 it for it in [*bp.shapes, *bp.visual_assets, *bp.text_blocks]
                 if it.id != s.id and getattr(it, 'parent_id', None) == s.id and _center_in(it.bbox, orig_bb)
             ]
-            orphans_child = any(
-                not _center_in(it.bbox, exp_cand)
-                or (_inter(it.bbox, orig_bb) >= 0.85 * it.bbox[2] * it.bbox[3]
-                    and (_inter(it.bbox, exp_cand) < 0.80 * it.bbox[2] * it.bbox[3]
-                         or any(old <= 12 and new > 20 for old, new in zip(
-                             [orig_bb[0] - it.bbox[0], orig_bb[1] - it.bbox[1],
-                              it.bbox[0] + it.bbox[2] - orig_bb[0] - orig_bb[2],
-                              it.bbox[1] + it.bbox[3] - orig_bb[1] - orig_bb[3]],
-                             [exp_cand[0] - it.bbox[0], exp_cand[1] - it.bbox[1],
-                              it.bbox[0] + it.bbox[2] - exp_cand[0] - exp_cand[2],
-                              it.bbox[1] + it.bbox[3] - exp_cand[1] - exp_cand[3]]))))
-                for it in explicit_kids_in_orig
-            )
-            merged_badges = s.role == 'circle_badge' and s.geometry == 'ellipse' and (
-                min(cand_bb[2:]) / max(1.0, max(cand_bb[2:])) < 0.75
-                or cand_area > 1.65 * orig_area
-                or any(other.id != s.id and other.role == 'circle_badge'
-                       and _center_in(other.bbox, cand_bb) and not _center_in(other.bbox, orig_bb)
-                       for other in bp.shapes)
+            from .blueprint import rejects_anchor_geometry
+            unsafe_geometry = rejects_anchor_geometry(
+                s, orig_bb, cand_bb, [it.bbox for it in explicit_kids_in_orig], anchor_peers,
             )
             shrinks_onto_inner_icon = bool(
                 s.role == 'circle_badge'
@@ -6331,7 +6327,7 @@ def solve_style_and_layout(
                     for va_k in bp.visual_assets
                 )
             )
-            if cand_area < 0.42 * orig_area or iou_c < 0.38 or orphans_child or shrinks_onto_inner_icon or merged_badges:
+            if cand_area < 0.42 * orig_area or iou_c < 0.38 or unsafe_geometry or shrinks_onto_inner_icon:
                 s.bbox = orig_bb
                 s.anchor_id = None
                 s.merge_anchor_ids = []
@@ -6595,30 +6591,49 @@ def solve_style_and_layout(
                 new_ey = max(s.bbox[1] + s.bbox[3], kid_bot)
                 s.bbox = _clip_box([s.bbox[0], new_sy, s.bbox[2], max(60.0, new_ey - new_sy)], w_img, h_img)
 
+    frame_boxes = {frame.id: list(frame.bbox) for frame in outer_frames}
     for o in outer_frames:
-        peers = [p for p in outer_frames if p.bbox[2] >= .50 * w_img
-                 and o.bbox[2] >= .50 * w_img and abs(p.bbox[0] - o.bbox[0]) <= 24
-                 and (p is o or min(p.bbox[1] + p.bbox[3], o.bbox[1] + o.bbox[3])
-                      <= max(p.bbox[1], o.bbox[1]))]
-        if len(peers) >= 2 and not _is_locked(lf, o.id, 'bbox'):
-            left = float(np.median([p.bbox[0] for p in peers]))
-            right = float(np.median([p.bbox[0] + p.bbox[2] for p in peers]))
-            agree = sum(abs(p.bbox[0] + p.bbox[2] - right) <= 24 for p in peers)
-            if agree >= .60 * len(peers) and abs(right - (o.bbox[0] + o.bbox[2])) <= .25 * o.bbox[2]:
-                o.bbox = _clip_box([left, o.bbox[1], right - left, o.bbox[3]], w_img, h_img)
+        original = frame_boxes[o.id]
+        peers = [box for ident, box in frame_boxes.items() if box[2] >= .50 * w_img
+                 and original[2] >= .50 * w_img and abs(box[0] - original[0]) <= 24
+                 and (ident == o.id or min(box[1] + box[3], original[1] + original[3])
+                      <= max(box[1], original[1]))]
         if _is_locked(lf, o.id, 'bbox'):
             continue
-        o_kids = [
-            c for c in bp.shapes
-            if c.id != o.id and c.role in ('card', 'subcard', 'banner', 'header_pill', 'section_tag')
-            and (min(c.bbox[0] + c.bbox[2], o.bbox[0] + o.bbox[2]) - max(c.bbox[0], o.bbox[0])) >= 40.0
-            and o.bbox[1] - 6.0 <= c.bbox[1] <= o.bbox[1] + o.bbox[3]
-        ]
+        if len(peers) >= 2:
+            left = float(np.median([box[0] for box in peers]))
+            right = float(np.median([box[0] + box[2] for box in peers]))
+            agree = sum(abs(box[0] + box[2] - right) <= 24 for box in peers)
+            if agree >= .60 * len(peers) and abs(right - (original[0] + original[2])) <= .25 * original[2]:
+                o.bbox = _clip_box([left, original[1], right - left, original[3]], w_img, h_img)
+        o_kids = []
+        for child in bp.shapes:
+            if child.id == o.id or child.role not in ('card', 'subcard', 'banner', 'header_pill', 'section_tag'):
+                continue
+            if child.parent_id not in (None, o.id):
+                continue
+            if child.parent_id is None:
+                center_y = child.bbox[1] + child.bbox[3] / 2
+                if not original[1] <= center_y <= original[1] + original[3]:
+                    continue
+                if any(ident != o.id and _center_in(child.bbox, box) for ident, box in frame_boxes.items()):
+                    continue
+            if min(child.bbox[1] + child.bbox[3], o.bbox[1] + o.bbox[3]) <= max(child.bbox[1], o.bbox[1]):
+                continue
+            if min(child.bbox[0] + child.bbox[2], o.bbox[0] + o.bbox[2]) - max(child.bbox[0], o.bbox[0]) >= 40:
+                o_kids.append(child)
         if o_kids:
             need_x1 = max(c.bbox[0] + c.bbox[2] for c in o_kids) + 12.0
+            need_y1 = max(c.bbox[1] + c.bbox[3] for c in o_kids) + 12.0
+            for ident, peer in frame_boxes.items():
+                if ident == o.id:
+                    continue
+                if peer[0] >= original[0] + original[2] and min(need_y1, peer[1] + peer[3]) > max(o.bbox[1], peer[1]):
+                    need_x1 = min(need_x1, peer[0])
+                if peer[1] >= original[1] + original[3] and min(need_x1, peer[0] + peer[2]) > max(o.bbox[0], peer[0]):
+                    need_y1 = min(need_y1, peer[1])
             if o.bbox[0] + o.bbox[2] < need_x1 <= min(w_img, o.bbox[0] + 1.25 * o.bbox[2]):
                 o.bbox[2] = need_x1 - o.bbox[0]
-            need_y1 = max(c.bbox[1] + c.bbox[3] for c in o_kids) + 12.0
             if need_y1 > o.bbox[1] + o.bbox[3]:
                 o.bbox = _clip_box([o.bbox[0], o.bbox[1], o.bbox[2], need_y1 - o.bbox[1]], w_img, h_img)
 
@@ -6807,6 +6822,10 @@ def solve_style_and_layout(
             style.pop('shadow', None)
             decorations[shape.id].pop('shadow', None)
             decorations[shape.id].pop('fitted_shadow', None)
+            if not style.get('line'):
+                decorations[shape.id]['local_bool_mask'] = np.empty((0, 0), dtype=bool)
+                decorations[shape.id]['roi_bbox'] = (0, 0, 0, 0)
+                decorations[shape.id]['digest'] = hashlib.sha256(b'').hexdigest()
 
     # 5. Unified containment DAG (`parent_of` + `host_of`) & joint obstacle typography calibration
     shape_by_id = {s.id: s for s in bp.shapes}

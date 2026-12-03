@@ -497,7 +497,7 @@ def run_deterministic_auto_repairs(
                     sp_fields['bbox'] = list(anc_sh.source_bbox)
                 thin_foreground = (
                     sh.role in ('connector_arrow', 'accent_bar') or min(sh.bbox[2:]) <= 10
-                    or (max(sh.bbox[2:]) <= 80 and sh.geometry in ('rightArrow', 'upArrow', 'chevron', 'parallelogram'))
+                    or (max(sh.bbox[2:]) <= 80 and sh.geometry in ('rightArrow', 'leftArrow', 'upArrow', 'downArrow', 'chevron', 'parallelogram', 'homePlate'))
                 )
                 if not thin_foreground and cnt >= min_clean_px and float(delta_e_cie2000(med_lab, cur_lab)) >= 8.5 and sh.fill_mode != 'none':
                     if not _source_prefers_gradient(src_rgb, sh, styles.get(sh.id, {}), sh_excl, med_rgb):

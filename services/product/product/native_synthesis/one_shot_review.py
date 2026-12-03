@@ -556,17 +556,17 @@ def apply_refinement_patch(
     for ash in (patch.added_shapes or []):
         if ash.id in existing_sids:
             continue
-        parent = next((s for s in bp.shapes if s.id == ash.parent_id), None)
-        if parent is not None and parent.role == 'divider_line' and ash.role == 'accent_bar':
-            x, y, w, h = ash.bbox
-            if not any(x <= cx <= x + w and y <= cy <= y + h
-                       for cx, cy in non_intrinsic_text_centers + icon_centers):
-                rejected_patch_items.append(f'added_shape:{ash.id}:empty_divider_child')
-                continue
         ash_copy = ash.model_copy(deep=True)
         if ash_copy.anchor_id and ash_copy.anchor_id in anchor_by_id:
             ash_copy.bbox = list(anchor_by_id[ash_copy.anchor_id].source_bbox)
             ash_copy.bbox_source = 'cv_anchor'
+        parent = next((s for s in bp.shapes if s.id == ash.parent_id), None)
+        if parent is not None and parent.role == 'divider_line' and ash.role == 'accent_bar':
+            x, y, w, h = ash_copy.bbox
+            if not any(x <= cx <= x + w and y <= cy <= y + h
+                       for cx, cy in non_intrinsic_text_centers + icon_centers):
+                rejected_patch_items.append(f'added_shape:{ash.id}:empty_divider_child')
+                continue
         scx = ash_copy.bbox[0] + ash_copy.bbox[2] * 0.5
         scy = ash_copy.bbox[1] + ash_copy.bbox[3] * 0.5
         in_media = any(
@@ -609,14 +609,6 @@ def apply_refinement_patch(
         target = sp_by_id.get(sp.id)
         if target is None:
             continue
-        if target.role == 'divider_line' and target.geometry == 'line' and target.fill_mode == 'none':
-            x, y, w, h = sp.bbox or target.bbox
-            if (sp.geometry in ('rect', 'roundRect') or sp.fill_color not in (None, 'none')) and not any(
-                x <= cx <= x + w and y <= cy <= y + h
-                for cx, cy in non_intrinsic_text_centers + icon_centers
-            ):
-                rejected_patch_items.append(f'shape_patch:{sp.id}:empty_divider_fill')
-                continue
         ef = enforced_shapes.setdefault(sp.id, {})
         cand_bbox = list(sp.bbox) if sp.bbox is not None else None
         matched_anc = None
@@ -624,6 +616,14 @@ def apply_refinement_patch(
             matched_anc = anchor_by_id[sp.anchor_id]
             cand_bbox = list(matched_anc.source_bbox)
 
+        if target.role == 'divider_line' and target.geometry == 'line' and target.fill_mode == 'none':
+            x, y, w, h = cand_bbox or target.bbox
+            if (sp.geometry in ('rect', 'roundRect') or (sp.fill_color is not None and str(sp.fill_color).lower() != 'none')) and not any(
+                x <= cx <= x + w and y <= cy <= y + h
+                for cx, cy in non_intrinsic_text_centers + icon_centers
+            ):
+                rejected_patch_items.append(f'shape_patch:{sp.id}:empty_divider_fill')
+                continue
         if cand_bbox is not None:
             max_delta = max(abs(float(a) - float(b)) for a, b in zip(cand_bbox, target.bbox))
             resolves_overlap = sp.id in overlapping_ids
