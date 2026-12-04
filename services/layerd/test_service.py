@@ -78,6 +78,35 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(r.status_code,202);ids.append(r.json()['id'])
             self.assertEqual(ids[0],ids[1]);self.assertEqual(service.JOBS.qsize(),1)
 
+    def test_refinement_budget_changes_cache_identity_preserving_legacy_jobs(self):
+        image = io.BytesIO()
+        Image.new('RGB', (20, 10), 'white').save(image, format='PNG')
+        data = image.getvalue()
+        with patch.dict(service.STATE, {'model_binding': 'synthetic-model-sha'}):
+            binding = {'source': service.digest(data), 'iterations': 3,
+                       'process_size': os.getenv('LAYERD_PROCESS_SIZE', '1024'),
+                       'upstream': os.getenv('LAYERD_REVISION'),
+                       'models': 'synthetic-model-sha', 'pixel_method': 'bounded_components_v2-r10/1'}
+            legacy_key = service.digest(json.dumps(binding, sort_keys=True).encode())
+            with patch.object(service, '_refinement_limits', return_value=(128, 1024**3)):
+                legacy = self.client.post('/v1/decompose', headers=self.auth, files={'file': ('x.png', data)})
+            self.assertEqual(legacy.status_code, 202)
+            self.assertEqual(legacy.json()['id'], legacy_key[:32])
+            legacy_path = self.root / 'jobs' / legacy.json()['id']
+            original_files = {path.name: path.read_bytes() for path in legacy_path.iterdir()}
+            limits = (256, int(2.5 * 1024**3))
+            with patch.object(service, '_refinement_limits', return_value=limits):
+                fresh = self.client.post('/v1/decompose', headers=self.auth, files={'file': ('x.png', data)})
+                retry = self.client.post('/v1/decompose', headers=self.auth, files={'file': ('x.png', data)})
+            binding['refine_limits'] = list(limits)
+            fresh_key = service.digest(json.dumps(binding, sort_keys=True).encode())
+            self.assertEqual(fresh.status_code, 202)
+            self.assertEqual(fresh.json()['id'], fresh_key[:32])
+            self.assertNotEqual(fresh.json()['id'], legacy.json()['id'])
+            self.assertEqual(retry.json()['id'], fresh.json()['id'])
+            self.assertEqual(service.JOBS.qsize(), 2)
+            self.assertEqual(original_files, {path.name: path.read_bytes() for path in legacy_path.iterdir()})
+
     def test_upload_contract_and_artifact_allowlist(self):
         result = self.client.post("/v1/decompose", headers=self.auth, files={"file": ("x.png", b"bad")})
         self.assertEqual(result.status_code, 400)

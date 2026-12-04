@@ -336,6 +336,9 @@ async def decompose(file: UploadFile = File(...), max_iterations: int = Form(def
         raise HTTPException(400, "Invalid image")
     binding={'source':digest(data),'iterations':max_iterations,'process_size':os.getenv('LAYERD_PROCESS_SIZE','1024'),
              'upstream':os.getenv('LAYERD_REVISION'),'models':STATE.get('model_binding'),'pixel_method':'bounded_components_v2-r10/1'}
+    refine_limits = _refinement_limits()
+    if refine_limits != (128, 1024**3):
+        binding['refine_limits'] = list(refine_limits)
     cache_key=digest(json.dumps(binding,sort_keys=True).encode())
     # A missing model binding is never assumed to be a reusable real result.
     job_id=cache_key[:32] if binding['models'] else uuid.uuid4().hex
