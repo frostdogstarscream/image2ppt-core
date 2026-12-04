@@ -717,9 +717,17 @@ def _quick_interior_fg_mask(src_rgb: np.ndarray, src_lab: np.ndarray, ocr_lines:
             continue
         touches_bottom_or_sides = (by + bh >= h - 3) or (bx <= 2 and bx + bw >= w - 3)
         interior = src_rgb[by+1:by+bh-1, bx+1:bx+bw-1]
-        flat_banner = bw / max(1, bh) >= 3 and interior.size and np.max(np.std(interior.astype(float), axis=(0, 1))) < 18
         has_text = fg[by:by+bh, bx:bx+bw].any()
-        if touches_bottom_or_sides and by >= int(0.75 * h) and not (flat_banner or has_text):
+        cc_sub = lbl[by:by+bh, bx:bx+bw] == cid
+        rect_bar = (bw / max(1, bh) >= 3.0 and area / max(1, bw*bh) >= .82
+                    and float(cc_sub[0, :].mean()) >= .85)
+        fg_in = fg[by+1:by+bh-1, bx+1:bx+bw-1]
+        unm_in = interior[~fg_in] if interior.size and fg_in.shape == interior.shape[:2] else interior.reshape(-1, 3)
+        flat_banner = bool(rect_bar and unm_in.size and np.max(np.std(unm_in.astype(float), axis=0)) < 18.0)
+        if touches_bottom_or_sides and by >= int(0.75 * h) and not (flat_banner or (rect_bar and has_text)):
+            continue
+        # Keep non-OCR margin emblems available for cross-slide graphic agreement.
+        if bx <= .12*w and bx+bw <= .28*w and by+bh <= .14*h and not has_text:
             continue
         border_count = sum((bx < 4, by < 4, bx + bw > w - 4, by + bh > h - 4))
         if bw * bh <= (0.88 if border_count < 3 else 0.72) * (w * h):
@@ -866,12 +874,15 @@ def extract_deck_master_and_theme(
             hdr_h = max(16, int(0.14 * h))
             master_logo_bbox = None
             master_logo_boxes = []
-            for hdr_x0, hdr_x1 in ((0, int(.38*w)), (int(.62*w), w)):
+            for hdr_x0, hdr_x1 in ((int(.62*w), w), (0, int(.28*w))):
                 if hdr_x1 - hdr_x0 >= 24:
+                    left_corner = hdr_x0 == 0
                     hdr_plate_lab = rgb_to_lab(np.clip(np.rint(raw_med[:hdr_h, hdr_x0:hdr_x1]), 0, 255).astype(np.uint8))
-                    bdr_h = np.concatenate([hdr_plate_lab[:2, :].reshape(-1, 3), hdr_plate_lab[:, -2:].reshape(-1, 3)], axis=0)
+                    outer_border = hdr_plate_lab[:, :2] if left_corner else hdr_plate_lab[:, -2:]
+                    bdr_h = np.concatenate([hdr_plate_lab[:2, :].reshape(-1, 3), outer_border.reshape(-1, 3)], axis=0)
                     hdr_bg_lab = np.median(bdr_h, axis=0)
-                    hdr_fg_agree = (foreground_agree_count[:hdr_h, hdr_x0:hdr_x1] >= min_static_agree) & (
+                    graphic_agreement = raw_agree_cnt if left_corner else foreground_agree_count
+                    hdr_fg_agree = (graphic_agreement[:hdr_h, hdr_x0:hdr_x1] >= min_static_agree) & (
                         delta_e_cie2000(hdr_plate_lab, hdr_bg_lab) >= 8.5
                     )
                     if int(hdr_fg_agree.sum()) >= 24:
@@ -881,9 +892,11 @@ def extract_deck_master_and_theme(
                             for k in range(1, n_lcc)
                             if int(st_lcc[k, 4]) >= 12
                         ]
-                        if lcc_boxes:
-                            # Seed from rightmost/largest compact header emblem and merge only CCs within <= 28px gap (max <= 0.28*w)
-                            seed_cc = max(lcc_boxes, key=lambda b: (b[0] + b[2] * 0.5, b[4]))
+                        seeds = [b for b in lcc_boxes if b[0] <= int(.12*w)] if left_corner else lcc_boxes
+                        if seeds:
+                            # Seed at the outer corner; left candidates contain only non-OCR agreement.
+                            # Merge nearby components within a bounded logo width.
+                            seed_cc = min(seeds, key=lambda b: (b[0] + b[2]*.5, -b[4])) if left_corner else max(seeds, key=lambda b: (b[0] + b[2]*.5, b[4]))
                             cluster = [seed_cc[:4]]
                             changed_c = True
                             while changed_c:
@@ -914,8 +927,10 @@ def extract_deck_master_and_theme(
                             ux1 = max(b[0] + b[2] for b in union_boxes)
                             uy1 = max(b[1] + b[3] for b in union_boxes)
                             if (ux1 - ux0) <= 0.30 * w:
-                                master_logo_bbox = _clip_box([ux0, uy0, ux1 - ux0, uy1 - uy0], w, h)
-                                master_logo_boxes.append(master_logo_bbox)
+                                logo_box = _clip_box([ux0, uy0, ux1 - ux0, uy1 - uy0], w, h)
+                                master_logo_boxes.append(logo_box)
+                                if master_logo_bbox is None:
+                                    master_logo_bbox = logo_box
 
             # Static master scenery mask: invariant non-OCR, non-logo pixels that carry master graphics/scenery
             master_lab = rgb_to_lab(master_plate)

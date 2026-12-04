@@ -846,6 +846,53 @@ def test_master_foregrounds_at_both_edges_are_not_valid(tmp_path):
     assert not valid[278:300, :].any()
 
 
+def test_top_left_section_title_not_classified_as_master_logo_while_left_emblem_scrubbed(tmp_path):
+    from product.native_synthesis.cv_anchors import extract_deck_master_and_theme
+    for emblem in (False, True):
+        paths, ocr = [], []
+        title_box = [70, 12, 140, 16] if emblem else [30, 12, 130, 16]
+        for index in range(3):
+            pixels = np.full((300, 500, 3), 245, np.uint8)
+            x, y, w, h = title_box
+            pixels[y:y+h, x:x+w] = 30
+            if emblem:
+                pixels[10:28, 12:30] = [20, 80, 180]
+            path = tmp_path/f'header-{emblem}-{index}.png'
+            Image.fromarray(pixels).save(path)
+            paths.append(path)
+            ocr.append([dict(id='title', text='Header Title' if emblem else '02 功能模块实现', bbox=title_box)])
+        page = extract_deck_master_and_theme(paths, ocr_per_page=ocr)['per_page'][0]
+        if not emblem:
+            assert page['master_logo_bbox'] is None
+        else:
+            assert not page['master_valid_mask'][15, 14]
+            assert not page['static_master_mask'][15, 14]
+            x, y, w, h = page['master_logo_bbox']
+            assert x+w < title_box[0]
+
+
+def test_curved_bottom_scenic_wave_with_corner_page_number_preserved_in_master(tmp_path):
+    from product.native_synthesis.cv_anchors import extract_deck_master_and_theme
+    yy, xx = np.mgrid[:300, :500]
+    for rectangular in (False, True):
+        paths, ocr = [], []
+        for index in range(3):
+            pixels = np.full((300, 500, 3), 245, np.uint8)
+            mask = yy >= 264 if rectangular else yy > 245 + 18*np.sin(xx/45)
+            pixels[mask] = [130, 110, 210]
+            pixels[275:289, 465:483] = 20 + index*30
+            path = tmp_path/f'wave-{rectangular}-{index}.png'
+            Image.fromarray(pixels).save(path)
+            paths.append(path)
+            ocr.append([dict(id='page', text=str(index+1), bbox=[465, 275, 18, 14])])
+        page = extract_deck_master_and_theme(paths, ocr_per_page=ocr)['per_page'][0]
+        if rectangular:
+            assert not page['master_valid_mask'][280, 100]
+        else:
+            assert page['master_valid_mask'][270, 100]
+            assert np.max(np.abs(page['master_plate'][270, 100].astype(float)-[130, 110, 210])) < 10
+
+
 def test_extracted_logo_erased_despite_master_and_sibling(tmp_path):
     from product.native_synthesis.clean_canvas import build_clean_background
     source = np.full((180, 300, 3), 245, np.uint8)
