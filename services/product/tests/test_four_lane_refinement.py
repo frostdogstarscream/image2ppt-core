@@ -893,6 +893,33 @@ def test_curved_bottom_scenic_wave_with_corner_page_number_preserved_in_master(t
             assert np.max(np.abs(page['master_plate'][270, 100].astype(float)-[130, 110, 210])) < 10
 
 
+def test_left_title_accent_bar_and_rejected_header_graphic_safe(tmp_path):
+    from product.native_synthesis.cv_anchors import extract_deck_master_and_theme
+    for wide_bar in (False, True):
+        paths, ocr = [], []
+        graphic = [15, 12, 120, 20] if wide_bar else [18, 12, 6, 24]
+        title = [150, 14, 50, 16] if wide_bar else [34, 14, 176, 20]
+        for index in range(3):
+            pixels = np.full((300, 500, 3), 245, np.uint8)
+            x, y, w, h = graphic
+            pixels[y:y+h, x:x+w] = [20, 80, 180]
+            x, y, w, h = title
+            pixels[y:y+h, x:x+w] = 30 + index*40
+            # A second tiny graphic is below the initial 120-pixel component gate.
+            pixels[35:39, 110:116] = [20, 80, 180]
+            path = tmp_path/f'accent-{wide_bar}-{index}.png'
+            Image.fromarray(pixels).save(path)
+            paths.append(path)
+            ocr.append([dict(id='title', text='Header Text' if wide_bar else f'{index+1}、章节标题', bbox=title)])
+        page = extract_deck_master_and_theme(paths, ocr_per_page=ocr)['per_page'][0]
+        assert page['master_logo_bbox'] is None
+        check_x = 60 if wide_bar else 20
+        assert not page['master_valid_mask'][20, check_x]
+        assert not page['static_master_mask'][20, check_x]
+        assert not page['master_valid_mask'][37, 112]
+        assert not page['static_master_mask'][37, 112]
+
+
 def test_extracted_logo_erased_despite_master_and_sibling(tmp_path):
     from product.native_synthesis.clean_canvas import build_clean_background
     source = np.full((180, 300, 3), 245, np.uint8)

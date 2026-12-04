@@ -726,9 +726,6 @@ def _quick_interior_fg_mask(src_rgb: np.ndarray, src_lab: np.ndarray, ocr_lines:
         flat_banner = bool(rect_bar and unm_in.size and np.max(np.std(unm_in.astype(float), axis=0)) < 18.0)
         if touches_bottom_or_sides and by >= int(0.75 * h) and not (flat_banner or (rect_bar and has_text)):
             continue
-        # Keep non-OCR margin emblems available for cross-slide graphic agreement.
-        if bx <= .12*w and bx+bw <= .28*w and by+bh <= .14*h and not has_text:
-            continue
         border_count = sum((bx < 4, by < 4, bx + bw > w - 4, by + bh > h - 4))
         if bw * bh <= (0.88 if border_count < 3 else 0.72) * (w * h):
             fg[lbl == cid] = True
@@ -874,6 +871,15 @@ def extract_deck_master_and_theme(
             hdr_h = max(16, int(0.14 * h))
             master_logo_bbox = None
             master_logo_boxes = []
+            ocr_mask = np.zeros((h, w), dtype=bool)
+            for member in members:
+                for line in ocr_lists[member]:
+                    box = line.get('bbox') if isinstance(line, dict) else getattr(line, 'raw_bbox', None)
+                    if box and len(box) == 4:
+                        ocr_mask |= _box_mask(box, h, w, pad=6)
+            non_ocr_agree = np.where(ocr_mask, 0, foreground_agree_count)
+            raw_med_u8 = np.clip(np.rint(raw_med), 0, 255).astype(np.uint8)
+            left_header_artifacts = np.zeros((h, w), dtype=bool)
             for hdr_x0, hdr_x1 in ((int(.62*w), w), (0, int(.28*w))):
                 if hdr_x1 - hdr_x0 >= 24:
                     left_corner = hdr_x0 == 0
@@ -881,10 +887,13 @@ def extract_deck_master_and_theme(
                     outer_border = hdr_plate_lab[:, :2] if left_corner else hdr_plate_lab[:, -2:]
                     bdr_h = np.concatenate([hdr_plate_lab[:2, :].reshape(-1, 3), outer_border.reshape(-1, 3)], axis=0)
                     hdr_bg_lab = np.median(bdr_h, axis=0)
-                    graphic_agreement = raw_agree_cnt if left_corner else foreground_agree_count
+                    graphic_agreement = non_ocr_agree if left_corner else foreground_agree_count
                     hdr_fg_agree = (graphic_agreement[:hdr_h, hdr_x0:hdr_x1] >= min_static_agree) & (
                         delta_e_cie2000(hdr_plate_lab, hdr_bg_lab) >= 8.5
                     )
+                    if left_corner:
+                        # Even tiny rejected graphics must not survive as master scenery.
+                        left_header_artifacts[:hdr_h, hdr_x0:hdr_x1] = hdr_fg_agree
                     if int(hdr_fg_agree.sum()) >= 24:
                         n_lcc, _, st_lcc, _ = cv2.connectedComponentsWithStats(hdr_fg_agree.astype(np.uint8), 8)
                         lcc_boxes = [
@@ -892,7 +901,8 @@ def extract_deck_master_and_theme(
                             for k in range(1, n_lcc)
                             if int(st_lcc[k, 4]) >= 12
                         ]
-                        seeds = [b for b in lcc_boxes if b[0] <= int(.12*w)] if left_corner else lcc_boxes
+                        seeds = [b for b in lcc_boxes if b[0] <= int(.12*w) and b[2] >= 10 and b[3] >= 10
+                                 and .35 <= b[2] / max(1.0, b[3]) <= 4.0] if left_corner else lcc_boxes
                         if seeds:
                             # Seed at the outer corner; left candidates contain only non-OCR agreement.
                             # Merge nearby components within a bounded logo width.
@@ -921,7 +931,8 @@ def extract_deck_master_and_theme(
                                 max(b[0] + b[2] for b in cluster) - min(b[0] for b in cluster),
                                 max(b[1] + b[3] for b in cluster) - min(b[1] for b in cluster),
                             ]
-                            union_boxes = [expand_logo_bbox_cc(aligned_list[idx_m], seed_logo) for idx_m in range(k_cnt)]
+                            union_boxes = ([expand_logo_bbox_cc(raw_med_u8, seed_logo)] if left_corner else
+                                           [expand_logo_bbox_cc(aligned_list[idx_m], seed_logo) for idx_m in range(k_cnt)])
                             ux0 = min(b[0] for b in union_boxes)
                             uy0 = min(b[1] for b in union_boxes)
                             ux1 = max(b[0] + b[2] for b in union_boxes)
@@ -940,6 +951,11 @@ def extract_deck_master_and_theme(
             std5_m = np.sqrt(np.maximum(cv2.blur(L_m * L_m, (5, 5)) - mean5_m * mean5_m, 0.0))
             scenic_or_textured = (delta_e_cie2000(master_lab, smooth_f_lab) >= 5.0) | (std5_m >= 2.8)
             static_master_mask = (raw_agree_cnt >= min_static_agree) & scenic_or_textured
+            if left_header_artifacts.any():
+                static_master_mask &= ~left_header_artifacts
+                master_valid_mask &= ~left_header_artifacts
+                field, _, _, _, _ = _estimate_canvas_field_lab(master_plate, excluded_mask=~master_valid_mask)
+                master_plate[left_header_artifacts] = np.clip(np.rint(field[left_header_artifacts]), 0, 255).astype(np.uint8)
             for logo_box in master_logo_boxes:
                 logo_mask = _box_mask(logo_box, h, w, pad=12)
                 static_master_mask &= ~logo_mask
