@@ -43,6 +43,17 @@ def slide_count(path):
         return sum(bool(re.fullmatch(r'ppt/slides/slide\d+.xml', name)) for name in archive.namelist())
 
 
+def test_svg_sidecar_bundle_roundtrip(tmp_path):
+    original = fixture_ir(tmp_path / 'original')
+    vector = original.parent / 'photo.svg'
+    vector.write_text('<svg xmlns="http://www.w3.org/2000/svg"><circle r="8"/></svg>')
+    bundle = tmp_path / 'bundle.zip'
+    pack_page_bundle(original.parent, original, bundle)
+    restored = unpack_page_bundle(bundle, tmp_path / 'restored')
+    asset = json.loads(restored.read_text())['assets'][0]
+    assert (restored.parent / asset['path']).with_suffix('.svg').read_bytes() == vector.read_bytes()
+
+
 def test_bundle_roundtrip_and_zip_slip(tmp_path):
     original = fixture_ir(tmp_path / 'old')
     bundle = tmp_path / 'bundle.zip'

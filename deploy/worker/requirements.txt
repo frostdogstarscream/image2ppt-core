@@ -1,2 +1,3 @@
 -r ../../services/product/requirements.txt
 cryptography>=44,<47
+pymupdf>=1.24,<2

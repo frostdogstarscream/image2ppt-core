@@ -73,3 +73,15 @@ def test_compile_dual_embed(tmp_path):
 
 
 
+def test_missing_fitz_retains_png(monkeypatch, tmp_path):
+    import builtins
+    from product.native_synthesis import svg_vectorizer
+    original_import = builtins.__import__
+    def unavailable(name, *args, **kwargs):
+        if name == 'fitz':
+            raise ImportError('not installed')
+        return original_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', unavailable)
+    assert svg_vectorizer._require_fitz() is None
+    assert svg_vectorizer.try_vectorize_assets(None, [{'id': 'icon'}], [], tmp_path) == {}
+

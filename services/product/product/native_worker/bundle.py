@@ -15,6 +15,8 @@ def _rewrite_paths(ir, replace):
         ir['source_image'] = replace(ir['source_image'])
     for asset in ir.get('assets', []):
         asset['path'] = replace(asset['path'])
+        if asset.get('svg_path'):
+            asset['svg_path'] = replace(asset['svg_path'])
     return ir
 
 
@@ -37,7 +39,25 @@ def pack_page_bundle(page_work_dir: Path, ir_path: Path, out_zip: Path):
         files[name] = data
         return name
 
-    ir = _rewrite_paths(json.loads(ir_path.read_text('utf-8')), pack)
+    ir = json.loads(ir_path.read_text('utf-8'))
+    for asset in ir.get('assets', []):
+        png = Path(asset['path'])
+        if not png.is_absolute():
+            png = ir_path.parent / png
+        candidates = [Path(asset['svg_path'])] if asset.get('svg_path') else []
+        candidates.append(png.with_suffix('.svg'))
+        for vector in candidates:
+            if not vector.is_absolute():
+                vector = ir_path.parent / vector
+            if vector.is_file() and vector.suffix.lower() == '.svg':
+                import xml.etree.ElementTree as ET
+                data = vector.read_bytes()
+                if ET.fromstring(data).tag.split('}')[-1] != 'svg':
+                    raise ValueError('Invalid SVG sidecar')
+                files['assets/' + digest(png.read_bytes()) + '.svg'] = data
+                break
+        asset.pop('svg_path', None)
+    ir = _rewrite_paths(ir, pack)
     files['slideir.json'] = json.dumps(ir, ensure_ascii=False).encode('utf-8')
     manifest = {name: digest(data) for name, data in files.items()}
     out_zip = Path(out_zip)

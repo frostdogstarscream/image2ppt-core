@@ -5,12 +5,19 @@ import re
 import xml.etree.ElementTree as ET
 import numpy as np
 from PIL import Image
-import fitz
 from ..recovery.unlimited_svg_adapter import UnlimitedSvgClient, default_unlimited_svg_url
 
 NUM = r'[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?'
 SVG = 'http://www.w3.org/2000/svg'
 ET.register_namespace('', SVG)
+
+
+def _require_fitz():
+    try:
+        import fitz
+        return fitz
+    except ImportError:
+        return None
 
 
 def _tag(element):
@@ -179,6 +186,9 @@ def split_sprite_svg(svg, cells):
 
 
 def rasterize_svg(svg, width, height):
+    fitz = _require_fitz()
+    if fitz is None:
+        raise RuntimeError('PyMuPDF unavailable; retain PNG')
     with fitz.open(stream=svg.encode(),filetype='svg') as document:
         page=document[0]; pix=page.get_pixmap(matrix=fitz.Matrix(width*4/page.rect.width,height*4/page.rect.height),alpha=True)
         rgba=np.frombuffer(pix.samples,np.uint8).reshape(pix.height,pix.width,4).copy()
@@ -189,7 +199,7 @@ def rasterize_svg(svg, width, height):
 
 
 def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache_dir=None, service_url=None):
-    if not candidates: return {}
+    if not candidates or _require_fitz() is None: return {}
     url=service_url or default_unlimited_svg_url(Path(__file__).resolve().parents[4])
     if not url: return {}
     out_dir=Path(out_dir); client=UnlimitedSvgClient(url,cache_dir or out_dir/'svg-cache'); generated={}
