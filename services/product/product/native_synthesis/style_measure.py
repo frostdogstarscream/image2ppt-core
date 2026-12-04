@@ -5383,6 +5383,7 @@ def _align_text_grid(
         src_rx1 = (float(src_bb[0]) + float(src_bb[2])) if (src_bb and len(src_bb) == 4) else None
         if (
             math.isfinite(obs_lim)
+            and not tn.get('_cross_card_spanning')
             and tn['bbox'][0] + tn['bbox'][2] > obs_lim + 1.0
             and obs_lim - tn['bbox'][0] >= 28.0
             and (src_rx1 is None or obs_lim >= src_rx1 - 12.0)
@@ -6138,13 +6139,12 @@ def _finalize_layout(
     text_nodes: list[dict] = measured['text_nodes']
     shape_styles: dict[str, dict] = measured.get('shape_styles', {})
     lf = locked_fields if locked_fields is not None else measured.get('_locked_fields')
-    spanning_boxes = {}
     for text_node in text_nodes:
         source_box = text_node.get('source_text_bbox', text_node['bbox'])
         area = max(1.0, source_box[2] * source_box[3])
         cards = [shape for shape in bp.shapes if shape.role in ('card', 'subcard') and _inter(source_box, shape.bbox) >= .20 * area]
         if parent_of.get(text_node['id']) not in {shape.id for shape in cards} and any(a.id != b.id and a.parent_id == b.parent_id and abs(a.bbox[0] - b.bbox[0]) >= min(a.bbox[2], b.bbox[2]) * .5 for a in cards for b in cards):
-            spanning_boxes[text_node['id']] = list(text_node['bbox'])
+            text_node['_cross_card_spanning'] = True
     _guard_section_columns(bp, source_rgb, shape_styles, lf, measured=measured)
     _deduplicate_source_substrings(measured, lf)
 
@@ -6206,8 +6206,7 @@ def _finalize_layout(
 
     _lock_sibling_kpis(measured, slide_size, locked_fields=lf)
     for tn in text_nodes:
-        if tn['id'] in spanning_boxes:
-            tn['bbox'] = spanning_boxes[tn['id']]
+        if tn.get('_cross_card_spanning'):
             continue
         if _is_locked(lf, tn['id'], 'bbox'):
             continue
@@ -6228,14 +6227,21 @@ def _finalize_layout(
         for candidate in candidates:
             siblings = [shape for shape in bp.shapes if shape.role in ('card', 'subcard') and shape.parent_id == candidate.parent_id and shape.id not in measured.get('suppressed_shape_ids', [])]
             spans = sum(_inter(source_box, shape.bbox) >= .20 * source_area for shape in siblings) >= 2
-            if parent_id == candidate.id or ((parent is None or parent.role not in ('card', 'subcard')) and _inter(source_box, candidate.bbox) >= .65 * source_area and not spans):
+            if parent_id == candidate.id or ((parent is None or parent.role == 'outer_group_frame') and _inter(source_box, candidate.bbox) >= .65 * source_area and not spans):
                 owned.append(candidate)
         if not owned:
             continue
         sh = min(owned, key=lambda shape: shape.bbox[2] * shape.bbox[3])
         _, right_limit = _container_usable_chord_x(sh, ty, ty + th, pad_x=8.0)
-        if tx + tw > right_limit + 2.0:
+        if tn.get('align') == 'center' and parent_id == sh.id and tw <= sh.bbox[2] - 4.0:
+            tx = round(sh.bbox[0] + .5 * (sh.bbox[2] - tw), 2)
+            tn['bbox'][0] = tx
+        if tx + tw > sh.bbox[0] + sh.bbox[2] - 2.0 or tx < sh.bbox[0] + 2.0:
             new_w = round(max(24.0, right_limit - tx), 1)
+            if tn.get('align') == 'center' and parent_id == sh.id:
+                cx = sh.bbox[0] + .5 * sh.bbox[2]
+                new_w = round(max(24.0, min(new_w, 2 * (right_limit - cx))), 1)
+                tn['bbox'][0] = round(cx - new_w / 2, 2)
             tn['bbox'][2] = new_w
             txt = str(tn.get('text', ''))
             size = tn['font']['size_pt']
@@ -6263,6 +6269,8 @@ def _finalize_layout(
                         width = min(width, w + (x-nx-nw)/factor)
             node['bbox'] = [max(0, min(x-factor*(width-w), slide_size[0]-width)), y, width, h]
             node['wrap'] = False
+    for node in text_nodes:
+        node.pop('_cross_card_spanning', None)
     measured['text_styles'] = _sync_text_styles_dict(text_nodes)
     return measured
 

@@ -312,7 +312,7 @@ def _expand_footprint_and_shadow(
     length_sq = (direction * direction).sum(axis=2)
     t = ((win_rgb - bg_rgb) * direction).sum(axis=2) / np.maximum(length_sq, 1)
     bright = bg_rgb.mean(axis=2) >= 200
-    aa = (distance > 0) & (distance <= np.where(bright, 7, 2)) & (length_sq >= 144) & (t >= np.where(bright, 0.02, 0.05)) & (t <= 1.08) & ~blocked
+    aa = (distance > 0) & (distance <= np.where(bright, 7, 2)) & (length_sq >= 144) & (t >= np.where(bright, 0.02, 0.05)) & (t <= 1.08) & ~blocked & ~(fg_cand & ~attached)
     if aa.any():
         projected = bg_rgb[aa] + np.clip(t[aa], 0, 1)[:, None] * direction[aa]
         aa[aa] = delta_e_cie2000(win_lab[aa], rgb_to_lab(projected)) <= np.where(bright[aa], 5.0, 3.5)
@@ -703,6 +703,8 @@ def _try_layerd_base_fill(work, mask, layer_dir, *, prefixes=None, excluded=None
                 continue
             offset = np.clip(np.median(work[ring].astype(float) - rgb[ring], axis=0), -6, 6)
             weight = cv2.GaussianBlur(comp.astype(np.float32), (7, 7), 1.0)
+            ink = cv2.dilate(contrast.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+            weight[comp & ink] = 1.0
             weight[~comp] = 0
             out = np.clip(out * (1 - weight[..., None]) + (rgb + offset) * weight[..., None], 0, 255).astype(np.uint8)
             rem[comp] = False
@@ -785,6 +787,7 @@ def _smooth_fill_components(
     grad_full = np.hypot(gx_full, gy_full)
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fill_mask.astype(np.uint8), 8)
+    dilated_excl = cv2.dilate(excl_ring_mask.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
     for idx in range(1, num_labels):
         x0, y0, bw, bh, area = [int(v) for v in stats[idx]]
         if area < 16:
@@ -794,7 +797,7 @@ def _smooth_fill_components(
         rx0, ry0 = max(0, x0 - pad_r), max(0, y0 - pad_r)
         rx1, ry1 = min(w, x0 + bw + pad_r), min(h, y0 + bh + pad_r)
         sub_comp = comp[ry0:ry1, rx0:rx1]
-        sub_excl = cv2.dilate(excl_ring_mask.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)[ry0:ry1, rx0:rx1]
+        sub_excl = dilated_excl[ry0:ry1, rx0:rx1]
         ring = (~sub_excl) & (~sub_comp)
         ry, rx = np.nonzero(ring)
         if len(ry) < 24:
@@ -972,15 +975,15 @@ def _guard_lama_bright_band_smudge(
     grad_full = np.hypot(gx_full, gy_full)
 
     count, labels, stats, _ = cv2.connectedComponentsWithStats(dil_mask.astype(np.uint8), 8)
-    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
     # The Sobel filter reaches one pixel into the hole at its boundary. Use
     # neighbours whose gradients only depend on known background pixels.
     unknown = cv2.dilate((dil_mask | erase_mask).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
     unknown = cv2.dilate(unknown.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
     for label in range(1, count):
         x, y, width, height, _ = stats[label]
-        x0, y0 = max(0, x - 6), max(0, y - 6)
-        x1, y1 = min(w, x + width + 6), min(h, y + height + 6)
+        x0, y0 = max(0, x - 10), max(0, y - 10)
+        x1, y1 = min(w, x + width + 10), min(h, y + height + 10)
         area = np.s_[y0:y1, x0:x1]
         hole = labels[area] == label
         ring = cv2.dilate(hole.astype(np.uint8), ring_kernel).astype(bool)
@@ -1269,7 +1272,8 @@ def build_clean_background(
     global_protect_mask = np.zeros((h, w), dtype=bool)
     owners = np.zeros((h, w), dtype=np.uint16)
 
-    def count_owner(box):
+    def count_owner(box, pad=0):
+        box = [box[0] - pad, box[1] - pad, box[2] + 2 * pad, box[3] + 2 * pad]
         left, top = max(0, math.floor(box[0])), max(0, math.floor(box[1]))
         right, bottom = min(w, math.ceil(box[0] + box[2])), min(h, math.ceil(box[1] + box[3]))
         if right > left and bottom > top:
@@ -1304,7 +1308,17 @@ def build_clean_background(
             _mask_bbox(global_protect_mask, box, pad=2)
     for text in blueprint.text_blocks:
         if not text.intrinsic:
-            count_owner(text.bbox)
+            text_box = _get_source_union_box(text.id, text.bbox)
+            for oid in text.ocr_ids or []:
+                line = clean_ocr_by_id.get(str(oid))
+                if line is not None:
+                    text_box = _union_box(_union_box(text_box, line.raw_bbox), line.clean_bbox)
+                else:
+                    raw = raw_ocr_by_id.get(str(oid), {})
+                    for key in ('raw_bbox', 'clean_bbox', 'bbox'):
+                        if raw.get(key):
+                            text_box = _union_box(text_box, raw[key])
+            count_owner(text_box, pad=2)
     known_core = owners > 0
     decoration_mask = np.zeros_like(known_core)
     for sid, record in (decorations or {}).items():
@@ -1324,6 +1338,8 @@ def build_clean_background(
         known_core=known_core,
     )
 
+    logo_erase_mask = np.zeros_like(erase_mask)
+    non_logo_erase_mask = erase_mask.copy()
     icon_repairs = []
     extracted_by_id = {a['id']: a for a in extracted_assets}
     shell_asset_support = {}
@@ -1373,6 +1389,10 @@ def build_clean_background(
                 support &= _compute_scenic_text_halo_mask(src_rgb, src_lab, ub, ub[3], blocked=global_protect_mask)
             shell_asset_support[a.id] = support
             support &= ~global_protect_mask
+            if a.asset_kind == 'logo':
+                logo_erase_mask |= support
+            else:
+                non_logo_erase_mask |= support
             erase_mask |= support
             iy, ix = np.where(support)
             if ix.size and a.asset_kind == 'icon':
@@ -1381,18 +1401,19 @@ def build_clean_background(
                 icon_repairs.append(([x, y, w_icon, h_icon], None, support[y : y + h_icon, x : x + w_icon].copy()))
             continue
         if a.asset_kind == 'logo':
-            erase_mask |= _expand_footprint_and_shadow(
+            logo_erase_mask |= _expand_footprint_and_shadow(
                 src_rgb, src_lab, ub, all_seed_union, **protection,
                 grow_x=80, grow_y=24, shadow_sweep_px=16, base_pad=10,
                 static_guard=static_master, master_plate=resolved_master,
             )
         else:
-            erase_mask |= _expand_footprint_and_shadow(
+            non_logo_erase_mask |= _expand_footprint_and_shadow(
                 src_rgb, src_lab, ub, all_seed_union, **protection,
                 grow_x=28, grow_y=24, shadow_sweep_px=24, base_pad=12,
                 static_guard=static_master, master_plate=resolved_master,
             )
 
+    erase_mask |= logo_erase_mask | non_logo_erase_mask
     blueprint_asset_ids = {asset.id for asset in blueprint.visual_assets}
     for asset in extracted_assets:
         if asset['id'].removeprefix('shell_').removeprefix('va_solid_') in shells:
@@ -1426,6 +1447,7 @@ def build_clean_background(
             support[by:ey, bx:ex] = alpha[by-ay:ey-ay, bx-ax:ex-ax]
         support = cv2.dilate(support.astype('uint8'), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))).astype(bool)
         support &= ~global_protect_mask
+        non_logo_erase_mask |= support
         erase_mask |= support
         untouched_scenery &= ~support
 
@@ -1449,7 +1471,7 @@ def build_clean_background(
             if not has_native_shadow or has_support:
                 sw_px = 0
         style = shape_styles.get(s.id) or {}
-        erase_mask |= _expand_footprint_and_shadow(
+        non_logo_erase_mask |= _expand_footprint_and_shadow(
             src_rgb, src_lab, ub, all_seed_union, **protection,
             geometry=s.geometry, line_color=(style.get('line') or {}).get('color') or s.stroke_color,
             radius=style.get('corner_radius_px', s.corner_radius_px),
@@ -1458,6 +1480,7 @@ def build_clean_background(
             base_pad=b_pad,
             static_guard=static_master, master_plate=resolved_master,
         )
+    erase_mask |= non_logo_erase_mask
     global_protect_mask |= residual_protect & ~erase_mask
 
     prefixes = _load_layerd_prefix_composites(layer_dir, src_rgb)
@@ -1475,15 +1498,18 @@ def build_clean_background(
         if asset.asset_kind == 'logo' and (confirmed_asset_ids is None or asset.id in confirmed_asset_ids) and not any(_inter_area(box, parent) >= .85 * box[2] * box[3] for parent in opaque_boxes):
             box = _union_box(box, expand_logo_bbox_cc(src_rgb, box))
             candidates.append((asset.id, box, 10))
-    neighbor_cores = np.zeros_like(global_protect_mask)
+    neighbor_cores = non_logo_erase_mask.copy()
     for asset in blueprint.visual_assets:
         if asset.asset_kind != 'logo' and (confirmed_asset_ids is None or asset.id in confirmed_asset_ids):
             _mask_bbox(neighbor_cores, asset_u_boxes.get(asset.id, asset.bbox))
     for shape in blueprint.shapes:
-        if shape.id not in shells and shape.id not in sup_shapes:
+        if shape.id not in shells:
             _mask_bbox(neighbor_cores, shape_u_boxes.get(shape.id, shape.bbox))
+    for asset in extracted_assets:
+        if (confirmed_asset_ids is None or asset['id'] in confirmed_asset_ids) and asset['id'].removeprefix('shell_').removeprefix('va_solid_') not in shells:
+            _mask_bbox(neighbor_cores, asset['bbox'])
     work_src, layerd_settled_mask, settled_ids = _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, global_protect_mask, all_seed_union, neighbor_cores)
-    erase_mask &= ~layerd_settled_mask
+    erase_mask = (erase_mask & ~layerd_settled_mask) | non_logo_erase_mask
 
     # 3. Stroke-Halo Erase for Scenic/Unparented Text (preserves >80% inter-stroke sky gradient!)
     if anchor_pack is not None:
@@ -1595,7 +1621,8 @@ def build_clean_background(
     if has_extra_erase:
         untouched_scenery &= ~extra_erase_mask.astype(bool)
         erase_mask |= extra_erase_mask.astype(bool)
-    erase_mask &= ~(global_protect_mask | layerd_settled_mask)
+    erase_mask = (erase_mask & ~layerd_settled_mask) | non_logo_erase_mask
+    erase_mask &= ~global_protect_mask
     erase_mask &= ~untouched_scenery
 
     # 4. Hierarchical Infill:
@@ -1643,7 +1670,8 @@ def build_clean_background(
     # Donor feathering and model dilation can also reach beyond erase_mask.
     preserve = ~erase_mask | untouched_scenery | global_protect_mask
     work[preserve] = work_src[preserve]
-    work[layerd_settled_mask] = work_src[layerd_settled_mask]
+    settled_restore = layerd_settled_mask & ~non_logo_erase_mask
+    work[settled_restore] = work_src[settled_restore]
     _repair_under_text_residuals(
         work,
         src_lab,

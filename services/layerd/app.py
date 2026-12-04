@@ -86,8 +86,16 @@ class RefinementBudgetExceeded(RuntimeError):
 
 
 def _refinement_limits():
-    return (int(os.getenv("LAYERD_MAX_REFINE_COMPONENTS", "256")),
-            int(float(os.getenv("LAYERD_MAX_REFINE_GIB", "2.5")) * 1024**3))
+    defaults = (256, int(2.5 * 1024**3))
+    try:
+        components = int(os.getenv("LAYERD_MAX_REFINE_COMPONENTS", "256"))
+        gib = float(os.getenv("LAYERD_MAX_REFINE_GIB", "2.5"))
+        if components <= 0 or not math.isfinite(gib) or gib <= 0:
+            return defaults
+        budget = int(gib * 1024**3)
+        return (components, budget) if budget > 0 else defaults
+    except (ValueError, OverflowError):
+        return defaults
 
 
 def budgeted_components(mask):

@@ -140,6 +140,13 @@ class ServiceTests(unittest.TestCase):
         self.assertIs(model.matting_model, original)
         self.assertTrue(model.fg_refine and model.bg_refine)
 
+    def test_invalid_refinement_environment_uses_safe_defaults(self):
+        import os
+        for key in ('LAYERD_MAX_REFINE_COMPONENTS', 'LAYERD_MAX_REFINE_GIB'):
+            for value in ('', 'oops', '-1', '0', 'nan', 'inf', '1e999'):
+                with patch.dict(os.environ, {key: value}):
+                    self.assertEqual(service._refinement_limits(), (256, int(2.5 * 1024**3)))
+
     def test_full_hd_budget_and_environment_override(self):
         import numpy as np
         import os

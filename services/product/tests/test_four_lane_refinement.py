@@ -1244,3 +1244,37 @@ def test_v20_jpeg_logo_ring_is_not_sampled_inward(tmp_path):
     build_clean_background(source, plan, {}, [], tmp_path, confirmed_asset_ids={'logo'})
     result = np.asarray(Image.open(tmp_path / 'bg-clean.png'))
     assert result[46:84, 76:124].min() >= 248
+
+
+@pytest.mark.parametrize('prefix', ['shell_', 'va_solid_', 'svec-'])
+def test_v20_suppressed_backing_never_settled(tmp_path, monkeypatch, prefix):
+    from product.native_synthesis import clean_canvas as cc
+    source = np.full((120, 180, 3), 254, np.uint8)
+    source[35:85, 40:140] = [80, 130, 190]
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'), shapes=[dict(id='badge', role='header_pill', bbox=[40, 35, 100, 50])], text_blocks=[dict(id='title', explicit_text='Title', bbox=[45, 45, 60, 20])])
+    observed = []
+    original = cc._pre_scrub_text_and_logos_with_layerd
+    def inspect(*args):
+        observed.append(args[-1].copy())
+        return original(*args)
+    monkeypatch.setattr(cc, '_pre_scrub_text_and_logos_with_layerd', inspect)
+    cc.build_clean_background(source, plan, {}, [], tmp_path, suppressed_shape_ids={'badge'}, confirmed_asset_ids={prefix + 'badge'}, extracted_assets=[dict(id=prefix + 'badge', bbox=[40, 35, 100, 50], alpha_mask=np.full((50, 100), 255, np.uint8))])
+    assert observed[0][35:85, 40:140].all()
+    result = np.asarray(Image.open(tmp_path / 'bg-clean.png'))
+    assert result[45:75, 50:130].min() > 240
+
+
+@pytest.mark.parametrize('role', ['card', 'header_pill'])
+def test_v20_centered_owned_label_keeps_symmetry(role):
+    shapes = [dict(id='card', role='card', bbox=[79, 60, 160, 100])]
+    if role == 'header_pill':
+        shapes.append(dict(id='pill', role='header_pill', bbox=[150, 70, 160, 40]))
+    parent = 'card' if role == 'card' else 'pill'
+    box = [81, 80, 156, 30] if role == 'card' else [152, 75, 156, 30]
+    text = node('label', 'Label', box, 18)
+    text['align'] = 'center'
+    measured = dict(blueprint=NativeSlideBlueprint(shapes=shapes, text_blocks=[dict(id='label', explicit_text='Label', parent_id=parent, bbox=box, align='center')]), text_nodes=[text], shape_styles={}, parent_of={'label': parent}, host_of={'label': parent})
+    sm._finalize_layout(measured, (400, 240))
+    expected_center = 159 if role == 'card' else 230
+    assert abs(text['bbox'][0] + text['bbox'][2] / 2 - expected_center) < .01
+    assert '_cross_card_spanning' not in text
