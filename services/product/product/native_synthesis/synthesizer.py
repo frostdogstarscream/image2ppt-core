@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 
 from ..materialize import digest, write
 from .contracts import AssetBundle, NativeShapeSpec, NativeSlideBlueprint
+from .asset_cutout import _is_text_in_asset_cavity
 
 
 _ADJ_GEOMETRIES = frozenset({
@@ -39,6 +40,83 @@ _VALID_PARAGRAPH_KEYS = frozenset({
     'bullet',
     'runs',
 })
+
+
+def _order_visible_text(nodes, groups, assets):
+    """Sort nested groups as atomic blocks, keeping each group's leaves contiguous."""
+    by_id = {n['id']: n for n in nodes}
+    group_by_id = {g['id']: g for g in groups}
+    children = {g['id']: list(g['member_ids']) for g in groups}
+    members = {m for values in children.values() for m in values}
+    children[None] = [n['id'] for n in nodes if n['id'] not in members] + [g['id'] for g in groups if g['id'] not in members]
+    def leaves(ident):
+        if ident in by_id:
+            return {ident}
+        return set().union(*(leaves(m) for m in children.get(ident, [])))
+    edges = set()
+    for text in nodes:
+        if text['type'] != 'text':
+            continue
+        tx, ty, tw, th = text['bbox']
+        backings = [n for n in nodes if n['type'] == 'shape' and n.get('fill', 'none') != 'none'
+                    and _center_in(text['bbox'], n['bbox']) and n['bbox'][2]*n['bbox'][3] >= tw*th]
+        backing = min(backings, key=lambda n: n['bbox'][2]*n['bbox'][3], default=None)
+        for shape in nodes:
+            if shape['type'] != 'shape' or shape.get('fill', 'none') == 'none' or float(shape.get('fill_opacity') if shape.get('fill_opacity') is not None else 1) < .5:
+                continue
+            x, y, w, h = shape['bbox']
+            overlap = max(0, min(x+w, tx+tw)-max(x, tx))*max(0, min(y+h, ty+th)-max(y, ty))
+            if overlap >= .2 * tw * th:
+                edges.add((shape['id'], text['id']))
+            if backing is not None and backing['id'] != shape['id']:
+                bx, by, bw, bh = backing['bbox']
+                backing_overlap = max(0, min(x+w, bx+bw)-max(x, bx))*max(0, min(y+h, by+bh)-max(y, by))
+                if backing_overlap >= .5 * bw * bh and shape['z'] > backing['z']:
+                    edges.add((shape['id'], backing['id']))
+        for asset in assets:
+            if asset.get('is_hollow_ring') and asset['id'] in by_id and _is_text_in_asset_cavity(text, asset):
+                edges.add((asset['id'], text['id']))
+    def arrange(parent):
+        units = children[parent]
+        unit_leaves = {u: leaves(u) for u in units}
+        owner = {leaf: u for u, values in unit_leaves.items() for leaf in values}
+        dependencies = {u: set() for u in units}
+        for before, after in edges:
+            a, b = owner.get(before), owner.get(after)
+            if a is not None and b is not None and a != b:
+                dependencies[b].add(a)
+        ordered = []
+        pending = sorted(units, key=lambda u: min((by_id[v]['z'] for v in unit_leaves[u]), default=0))
+        while pending:
+            ready = next((u for u in pending if not dependencies[u].intersection(pending)), None)
+            if ready is None:
+                # Overlapping sibling groups can impose contradictory z ranges.
+                # Detach only their conflicting backings; retain all other members.
+                detached = {before for before, after in edges if owner.get(before) in pending
+                            and owner.get(after) in pending and owner.get(before) != owner.get(after)}
+                for group_id in group_by_id:
+                    children[group_id] = [m for m in children[group_id] if m not in detached]
+                children[None] = list(dict.fromkeys([*children[None], *sorted(detached)]))
+                raise ValueError('retry_group_order')
+            pending.remove(ready)
+            ordered.extend(arrange(ready) if ready in group_by_id else [by_id[ready]])
+        return ordered
+    while True:
+        try:
+            nodes[:] = arrange(None)
+            break
+        except ValueError as error:
+            if str(error) != 'retry_group_order':
+                raise
+    # Replace trivial groups by their remaining leaf/subgroup references.
+    for group in groups:
+        group['member_ids'] = children[group['id']]
+    for group in list(groups):
+        if len(group['member_ids']) < 2:
+            for parent in groups:
+                parent['member_ids'] = [child for member in parent['member_ids']
+                    for child in (group['member_ids'] if member == group['id'] else [member])]
+            groups.remove(group)
 
 
 def _clamp_canvas_bbox(bbox: list[float] | tuple[float, ...], canvas_w: int, canvas_h: int) -> list[float]:
@@ -278,11 +356,15 @@ def synthesize_slide_ir(
     )
     for asset in assets_list:
         if asset.get('is_hollow_ring'):
-            x, y, w, h = asset['bbox']
-            cavity = [x+.29*w, y+.29*h, .42*w, .42*h]
             for text in measured.get('text_nodes', []):
-                if _center_in(text['bbox'], cavity):
+                if _is_text_in_asset_cavity(text, asset):
                     suppressed_text_ids.discard(text['id'])
+    for bundle in (eff_bundle, measured.get('_asset_bundle')):
+        if isinstance(bundle, AssetBundle):
+            bundle.suppressed_text_ids = sorted(suppressed_text_ids)
+        elif isinstance(bundle, dict):
+            bundle['suppressed_text_ids'] = sorted(suppressed_text_ids)
+    measured['suppressed_text_ids'] = sorted(suppressed_text_ids)
 
     shells = set(
         eff_bundle.preserved_shell_shape_ids
@@ -304,6 +386,30 @@ def synthesize_slide_ir(
     local_texts: list[dict] = [
         copy.deepcopy(tn) for tn in measured.get('text_nodes', []) if tn['id'] not in suppressed_text_ids
     ]
+
+    from .cv_anchors import rgb_to_lab, delta_e_cie2000
+    child_hosts = set((measured.get('parent_of') or {}).values()) | set((measured.get('host_of') or {}).values())
+    child_hosts.update(item.parent_id for item in [*bp.shapes, *bp.text_blocks, *bp.visual_assets] if item.parent_id)
+    retained_shapes = []
+    for shape in local_shapes:
+        duplicate = False
+        fill = local_shape_styles.get(shape.id, {}).get('fill', shape.fill_color)
+        if shape.id not in child_hosts and isinstance(fill, str) and len(fill.lstrip('#')) == 6:
+            color = rgb_to_lab(np.array([int(fill.lstrip('#')[i:i+2], 16) for i in (0, 2, 4)]))
+            for peer in retained_shapes:
+                other_fill = local_shape_styles.get(peer.id, {}).get('fill', peer.fill_color)
+                if peer.parent_id != shape.parent_id or peer.role != shape.role or peer.geometry != shape.geometry or not isinstance(other_fill, str) or len(other_fill.lstrip('#')) != 6:
+                    continue
+                x, y, w, h = shape.bbox
+                a, b, c, d = peer.bbox
+                overlap = max(0, min(x+w, a+c)-max(x, a))*max(0, min(y+h, b+d)-max(y, b))
+                other_color = rgb_to_lab(np.array([int(other_fill.lstrip('#')[i:i+2], 16) for i in (0, 2, 4)]))
+                if overlap / max(1, w*h+c*d-overlap) >= .85 and float(delta_e_cie2000(color, other_color)) <= 6:
+                    duplicate = True
+                    break
+        if not duplicate:
+            retained_shapes.append(shape)
+    local_shapes = retained_shapes
 
     seen_sids = {s.id for s in local_shapes}
     for div_spec in discovered_dividers:
@@ -339,6 +445,20 @@ def synthesize_slide_ir(
         raw_host_map.update(measured['host_of'])
     else:
         raw_host_map.update(raw_parent_of)
+
+    for item in [*local_shapes, *local_texts]:
+        ident = item['id'] if isinstance(item, dict) else item.id
+        box = item['bbox'] if isinstance(item, dict) else item.bbox
+        old = shape_by_id.get(raw_host_map.get(ident))
+        if old is not None and not _center_in(box, old.bbox):
+            area = max(1, box[2]*box[3])
+            for candidate in local_shapes:
+                x, y, w, h = candidate.bbox
+                overlap = max(0, min(x+w, box[0]+box[2])-max(x, box[0])) * max(0, min(y+h, box[1]+box[3])-max(y, box[1]))
+                if candidate.id != ident and candidate.role == old.role and candidate.parent_id == old.parent_id and _center_in(box, candidate.bbox) and overlap >= .85*area:
+                    raw_host_map[ident] = candidate.id
+                    raw_parent_of[ident] = candidate.id
+                    break
 
     # Walk past any suppressed host IDs cleanly without losing ancestor containment
     def _resolve_valid_host(item_id: str, fallback_pid: str | None = None) -> str | None:
@@ -894,6 +1014,18 @@ def synthesize_slide_ir(
             if tn.get('line_spacing_pt'):
                 t_node['line_spacing_pt'] = round(max(1.0, float(tn['line_spacing_pt'])), 1)
 
+        for paragraph in t_node.get('paragraphs', []):
+            if paragraph.get('bullet'):
+                prefix = re.match(r'^\s*(?:(?:[\u25aa\u2022\u25cf\u25c6]\s*)|(?:-\s+))+', paragraph.get('text', ''))
+                if prefix:
+                    count = prefix.end()
+                    paragraph['text'] = paragraph['text'][count:]
+                    for run in paragraph.get('runs', []):
+                        removed = min(count, len(run.get('text', '')))
+                        run['text'] = run.get('text', '')[removed:]
+                        count -= removed
+        if t_node.get('paragraphs'):
+            t_node['text'] = '\n'.join(p['text'] for p in t_node['paragraphs'])
         ir_nodes.append(t_node)
         z_seq += 1
         return tn['id']
@@ -901,26 +1033,7 @@ def synthesize_slide_ir(
     for tk, tid in children.get(None, []):
         _emit_subtree(tk, tid)
 
-    # Ensure text nodes inside hollow annular rings sit cleanly above the ring before group contiguity verification
-    for asset in assets_list:
-        if not asset.get('is_hollow_ring'):
-            continue
-        ring_idx = next((idx for idx, n in enumerate(ir_nodes) if n['id'] == asset['id']), None)
-        if ring_idx is None:
-            continue
-        rx, ry, rw, rh = ir_nodes[ring_idx]['bbox']
-        cavity = [rx + 0.18 * rw, ry + 0.18 * rh, 0.64 * rw, 0.64 * rh]
-        to_lift = [
-            idx for idx in range(ring_idx)
-            if ir_nodes[idx]['type'] == 'text'
-            and _center_in(ir_nodes[idx].get('source_text_bbox') or ir_nodes[idx]['bbox'], cavity)
-        ]
-        if to_lift:
-            lifted = [ir_nodes[i] for i in to_lift]
-            lift_set = set(to_lift)
-            rem = [n for i, n in enumerate(ir_nodes) if i not in lift_set]
-            new_ring_idx = next(idx for idx, n in enumerate(rem) if n['id'] == asset['id'])
-            ir_nodes = rem[:new_ring_idx + 1] + lifted + rem[new_ring_idx + 1:]
+    _order_visible_text(ir_nodes, ir_groups, assets_list)
     for new_z, node_item in enumerate(ir_nodes, 1):
         node_item['z'] = new_z
 

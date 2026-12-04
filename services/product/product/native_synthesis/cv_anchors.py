@@ -834,9 +834,10 @@ def extract_deck_master_and_theme(
             k_cnt = len(members)
             min_static_agree = max(2, int(math.ceil(0.4 * k_cnt)))
 
-            # 1. Raw cross-slide pixel agreement (catches static waves/mountains/grids; exclude interior fg_masks!)
+            # 1. Raw cross-slide pixel agreement (catches static waves/mountains/grids; exclude foreground at every slide height!)
             raw_med = np.median(stack_f32, axis=0)
             raw_agree = np.abs(stack_f32 - raw_med[None, ...]).max(axis=-1) <= 6.5
+            foreground_agree_count = raw_agree.sum(axis=0)
             raw_agree &= unmasked_stack
             raw_agree_cnt = raw_agree.sum(axis=0)
 
@@ -863,10 +864,10 @@ def extract_deck_master_and_theme(
             hdr_x0 = int(0.62 * w)
             master_logo_bbox: list[float] | None = None
             if w - hdr_x0 >= 24:
-                hdr_plate_lab = rgb_to_lab(master_plate[:hdr_h, hdr_x0:])
+                hdr_plate_lab = rgb_to_lab(np.clip(np.rint(raw_med[:hdr_h, hdr_x0:]), 0, 255).astype(np.uint8))
                 bdr_h = np.concatenate([hdr_plate_lab[:2, :].reshape(-1, 3), hdr_plate_lab[:, -2:].reshape(-1, 3)], axis=0)
                 hdr_bg_lab = np.median(bdr_h, axis=0)
-                hdr_fg_agree = (raw_agree_cnt[:hdr_h, hdr_x0:] >= min_static_agree) & (
+                hdr_fg_agree = (foreground_agree_count[:hdr_h, hdr_x0:] >= min_static_agree) & (
                     delta_e_cie2000(hdr_plate_lab, hdr_bg_lab) >= 8.5
                 )
                 if int(hdr_fg_agree.sum()) >= 24:

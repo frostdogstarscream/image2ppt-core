@@ -210,6 +210,9 @@ def _run_stage2_solver(
 
 def _extracted_source_boxes(measured, bundle):
     boxes = dict(measured.get('source_bboxes') or {})
+    for text in measured.get('text_nodes', []):
+        box = _clean_canvas_mod._union_box(text['bbox'], text.get('source_text_bbox'))
+        boxes[text['id']] = _clean_canvas_mod._union_box(box, boxes.get(text['id']))
     for asset in bundle.assets if bundle else ():
         box = asset.get('bbox')
         if asset.get('id') and box and len(box) == 4:

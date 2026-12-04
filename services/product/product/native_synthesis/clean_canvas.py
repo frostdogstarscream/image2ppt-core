@@ -544,14 +544,19 @@ def _try_donor_fill(
     master_plate: np.ndarray | None = None,
     master_valid_mask: np.ndarray | None = None,
     scenic_text_mask: np.ndarray | None = None,
+    forbidden_donor_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Transfer clean master-plate or sibling donor patches where boundary rings match (`L1 <= 6.0`)
     For glyph-shaped holes, require interior texture to agree with the observed backdrop."""
     if (master_plate is None and not donor_images) or not mask.any():
         return work, mask
     h, w = work.shape[:2]
+    original_mask = mask.copy()
     out = work.copy()
     rem = mask.copy()
+    if forbidden_donor_mask is not None:
+        mask = mask & ~forbidden_donor_mask
+        rem = mask.copy()
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(rem.astype(np.uint8), 8)
     k15 = np.ones((15, 15), dtype=np.uint8)
 
@@ -638,6 +643,8 @@ def _try_donor_fill(
             out = _blend_donor_component(out, chosen_donor, comp, ring, (x0, y0, bw, bh))
             rem[comp] = False
 
+    if forbidden_donor_mask is not None:
+        rem |= forbidden_donor_mask & original_mask
     return out, rem
 
 
@@ -1184,6 +1191,18 @@ def build_clean_background(
     if static_master is None and untouched_scenery.any():
         static_master = untouched_scenery
 
+    excluded_owners = np.zeros((h, w), dtype=bool)
+    for asset in extracted_assets:
+        if confirmed_asset_ids is None or asset['id'] in confirmed_asset_ids:
+            _mask_bbox(excluded_owners, asset['bbox'], pad=12)
+    for shape in blueprint.shapes:
+        if shape.id not in shells and (shape.bbox[1] <= .14*h or shape.bbox[1] >= .85*h):
+            _mask_bbox(excluded_owners, shape.bbox, pad=12)
+    if static_master is not None:
+        static_master = static_master.copy() & ~excluded_owners
+    if master_valid is not None:
+        master_valid = master_valid.copy() & ~excluded_owners
+    untouched_scenery &= ~excluded_owners
     erase_mask = np.zeros((h, w), dtype=bool)
 
     global_protect_mask = np.zeros((h, w), dtype=bool)
@@ -1336,7 +1355,7 @@ def build_clean_background(
                 if stored_mask is not None:
                     stored_mask = np.asarray(stored_mask)
                     if stored_mask.shape == (ah, aw):
-                        alpha = stored_mask if stored_mask.dtype == bool else stored_mask >= 12
+                        alpha = stored_mask.astype(bool) if mask_key == 'cutout_mask' or stored_mask.dtype == bool else stored_mask >= 12
                         break
         if alpha is None:
             continue
@@ -1489,6 +1508,7 @@ def build_clean_background(
         master_plate=resolved_master,
         master_valid_mask=master_valid,
         scenic_text_mask=scenic_mask,
+        forbidden_donor_mask=excluded_owners,
     )
 
     if layer_dir is not None:

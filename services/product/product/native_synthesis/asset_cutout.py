@@ -3225,17 +3225,22 @@ def _build_decoupled_text_excl(
     return text_excl
 
 
+def _is_text_in_asset_cavity(text, asset):
+    box = (text.get('source_text_bbox') or text['bbox']) if isinstance(text, dict) else text
+    x, y, w, h = asset['bbox'] if isinstance(asset, dict) else asset
+    return (x + .18*w <= box[0] + .5*box[2] <= x + .82*w
+            and y + .18*h <= box[1] + .5*box[3] <= y + .82*h)
+
+
 def _annular_cutout(source_rgb, bbox, text_boxes):
     """Retain ring and interior emblems; remove only known text and cavity background."""
     x, y, w, h = map(round, bbox)
     if min(w, h) < 130 or not 0.70 <= w / h <= 1.42:
         return None
-    core = [x + .18*w, y + .18*h, .64*w, .64*h]
     inside = [
         b for b in text_boxes
         if len(b) == 4 and b[2] <= .88*w and b[3] <= .55*h
-        and core[0] <= b[0] + .5*b[2] <= core[0] + core[2]
-        and core[1] <= b[1] + .5*b[3] <= core[1] + core[3]
+        and _is_text_in_asset_cavity(b, bbox)
     ]
     if not inside:
         return None
@@ -3516,7 +3521,9 @@ def extract_visual_assets(
     )
 
     logo_boxes = [v.bbox for v in work_bp.visual_assets if v.asset_kind in ('logo', 'embedded_ui')]
-    editable_boxes = [list(t.bbox) for t in work_bp.text_blocks if not t.intrinsic and t.role != 'badge_symbol']
+    measured_texts = {t['id']: t for t in (measured or {}).get('text_nodes', [])}
+    editable_boxes = [list(measured_texts.get(t.id, {}).get('source_text_bbox') or t.bbox)
+                      for t in work_bp.text_blocks if not t.intrinsic and t.role != 'badge_symbol']
     editable_boxes += [list(line['bbox']) for line in ocr_lines
                        if line.get('bbox') and not line.get('intrinsic_hint')
                        and not any(_inter_area_box(line['bbox'], box) > 0 for box in logo_boxes)]
@@ -4507,6 +4514,53 @@ def extract_visual_assets(
             emit_recovered(aid, 'icon', vec_results[aid], parent_id=work_parent_of.get(shape.id))
             suppressed_shape_ids.append(shape.id)
             shells.discard(shape.id)
+    safe_assets = []
+    for asset in extracted_assets:
+        if not asset.get('path'):
+            safe_assets.append(asset)
+            continue
+        file = out_root / asset['path']
+        if file.suffix.lower() != '.png':
+            safe_assets.append(asset)
+            continue
+        with Image.open(file) as image:
+            rgba = np.array(image.convert('RGBA'))
+        alpha = rgba[..., 3]
+        if np.mean(alpha < 8) >= .94 or not np.any(alpha == 255):
+            ys, xs = np.where(alpha >= 8)
+            if not xs.size:
+                continue
+            left, top, right, bottom = xs.min(), ys.min(), xs.max()+1, ys.max()+1
+            if min(right-left, bottom-top) < 14:
+                continue
+            crop = rgba[top:bottom, left:right].copy()
+            if np.mean(crop[..., 3] < 8) >= .94 or not np.any(crop[..., 3] == 255):
+                x, y, w, h = map(round, asset['bbox'])
+                local = source_rgb[max(0, y-2):min(h_img, y+h+2), max(0, x-2):min(w_img, x+w+2)]
+                if not local.size:
+                    continue
+                backdrop = np.median(np.concatenate((local[0], local[-1], local[:, 0], local[:, -1])), axis=0)
+                opacity = crop[..., 3:4].astype(np.float32) / 255
+                crop[..., :3] = np.rint(crop[..., :3]*opacity + backdrop*(1-opacity)).astype(np.uint8)
+                crop[..., 3] = 255
+                asset['description'] = 'Solid-core PNG on local clean backing'
+                quality_by_id[asset['id']] = {'mode': 'solid_core_png'}
+            x, y, w, h = asset['bbox']
+            asset['bbox'] = [x+left*w/rgba.shape[1], y+top*h/rgba.shape[0], (right-left)*w/rgba.shape[1], (bottom-top)*h/rgba.shape[0]]
+            Image.fromarray(crop).save(file)
+            asset['is_svg_vector'] = False
+            asset['sha256'] = digest(file)
+        safe_assets.append(asset)
+    dropped_ids = {a['id'] for a in extracted_assets} - {a['id'] for a in safe_assets}
+    suppressed_shape_ids = [sid for sid in suppressed_shape_ids if 'shell_' + sid not in dropped_ids and 'va_solid_' + sid not in dropped_ids]
+    extracted_assets = safe_assets
+    for asset in extracted_assets:
+        if asset.get('is_hollow_ring'):
+            for text in (measured or {}).get('text_nodes', []):
+                if _is_text_in_asset_cavity(text, asset) and text['id'] in suppressed_text_ids:
+                    suppressed_text_ids.remove(text['id'])
+    if isinstance(measured, dict):
+        measured['suppressed_text_ids'] = list(suppressed_text_ids)
     bundle = AssetBundle(
         assets=extracted_assets,
         preserved_shell_shape_ids=sorted(shells),

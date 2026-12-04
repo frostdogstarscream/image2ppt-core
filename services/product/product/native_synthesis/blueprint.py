@@ -85,9 +85,21 @@ Strict anchor-indexed decomposition rules:
      * On any `circle_badge` or icon pad, emit EITHER `VisualAssetSpec(asset_kind="icon")` (for graphic icons or stylized emblems) OR `TextBlockSpec(role="badge_symbol")` (for plain alphanumeric sequence labels), NEVER both on the same badge!"""
 
 
+def _release_sibling_anchor_collisions(shapes):
+    claimed = set()
+    for shape in shapes:
+        ids = ([shape.anchor_id] if shape.anchor_id else []) + list(shape.merge_anchor_ids)
+        keys = {(shape.parent_id, shape.role, aid) for aid in ids}
+        if keys & claimed:
+            shape.anchor_id = None
+            shape.merge_anchor_ids = []
+            shape.bbox_source = 'vlm_fallback'
+        else:
+            claimed.update(keys)
+
+
 def _correct_domain_ocr(text: str) -> str:
-    text = re.sub(r'(?<![A-Za-z0-9])A1(?=(?:质检|核验|核查|识别|智能|引擎|模型|算法|助手|赋能|平台|系统|视觉|审核|巡检))', 'AI', text)
-    return re.sub(r'(全量|智能|四维|灵犀·)A1(?![A-Za-z0-9])', r'\1AI', text)
+    return text
 
 
 def _clip_box(box: list[float], w: int, h: int) -> list[float]:
@@ -672,6 +684,7 @@ def sanitize_blueprint(
     anchor_by_id: dict[str, CVAnchor] = {
         a.id: a for a in (anchor_pack.anchors if anchor_pack else []) if a.id not in rejected_aids
     }
+    _release_sibling_anchor_collisions(bp.shapes)
     compact_hosts = _ground_compact_children(bp, anchor_by_id, w, h)
     raw_children_by_parent: dict[str, list[list[float]]] = {}
     for ch_item in (*bp.shapes, *bp.visual_assets, *bp.text_blocks):

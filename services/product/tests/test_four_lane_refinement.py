@@ -702,9 +702,9 @@ def test_color_runs_compile(tmp_path):
 
 
 def test_domain_ocr_correction():
-    assert _correct_domain_ocr("2026年5—9月累计A1质检") == "2026年5—9月累计AI质检"
-    assert _correct_domain_ocr("全量A1") == "全量AI"
-    assert _correct_domain_ocr("XA1质检 A123 A1") == "XA1质检 A123 A1"
+    for source in ('A1', 'A123', 'XA1', '\u7075\u7280\u00b7A1', '\u5168\u91cfA1'):
+        assert _correct_domain_ocr(source) == source
+
 
 
 @pytest.mark.parametrize('locked', [False, True])
@@ -717,3 +717,343 @@ def test_kpi_font_lock_and_paragraph_sync(locked):
     assert (small['font']['size_pt'] == 15) if locked else (small['font']['size_pt'] > 15)
     assert small['paragraphs'][0]['font']['size_pt'] == small['font']['size_pt']
     assert small['paragraphs'][0]['runs'][0]['font']['size_pt'] == small['font']['size_pt']
+
+
+def test_cavity_uses_source_and_wide_core():
+    from product.native_synthesis.asset_cutout import _is_text_in_asset_cavity
+    assert _is_text_in_asset_cavity({'bbox': [300, 300, 10, 10], 'source_text_bbox': [20, 40, 10, 10]}, [0, 0, 100, 100])
+    assert not _is_text_in_asset_cavity([2, 40, 10, 10], [0, 0, 100, 100])
+
+
+def test_cavity_lift_preserves_nested_group_spans():
+    from product.native_synthesis.synthesizer import _order_visible_text
+    nodes = [dict(id='text', type='text', bbox=[20, 40, 10, 10], z=1),
+             dict(id='peer', type='text', bbox=[300, 40, 10, 10], z=2),
+             dict(id='ring', type='image', bbox=[0, 0, 100, 100], z=3),
+             dict(id='other', type='text', bbox=[400, 40, 10, 10], z=4)]
+    groups = [dict(id='labels', member_ids=['text', 'peer']), dict(id='ring_group', member_ids=['ring', 'other'])]
+    _order_visible_text(nodes, groups, [dict(id='ring', bbox=[0, 0, 100, 100], is_hollow_ring=True)])
+    order = [n['id'] for n in nodes]
+    assert order.index('text') > order.index('ring')
+    for group in groups:
+        indices = sorted(order.index(i) for i in group['member_ids'])
+        assert indices[-1] - indices[0] == len(indices)-1
+
+
+def test_childless_backing_moves_below_text():
+    from product.native_synthesis.synthesizer import _order_visible_text
+    nodes = [dict(id='label', type='text', bbox=[526, 961, 868, 34], z=1),
+             dict(id='sh_c017', type='shape', bbox=[1051, 942, 793, 68], fill='F0F6FD', z=2)]
+    _order_visible_text(nodes, [], [])
+    assert [n['id'] for n in nodes] == ['sh_c017', 'label']
+
+
+def test_wrong_neighbor_parent_rebound():
+    plan = NativeSlideBlueprint(shapes=[dict(id='card_a', role='card', bbox=[76, 372, 381, 310]),
+        dict(id='card_b', role='card', bbox=[412, 372, 314, 310]),
+        dict(id='pill_b', role='header_pill', bbox=[435, 395.5, 265, 42.5], parent_id='card_a')])
+    parents = sm._resolve_shape_children(plan.shapes, [], [])
+    assert parents['pill_b'] == 'card_b'
+    assert plan.shapes[-1].parent_id == 'card_b'
+
+
+def test_duplicate_sibling_anchor_released():
+    from product.native_synthesis.blueprint import _release_sibling_anchor_collisions
+    plan = NativeSlideBlueprint(shapes=[dict(id='a', role='card', bbox=[10, 10, 100, 60], anchor_id='c1'),
+        dict(id='b', role='card', bbox=[10, 80, 100, 60], anchor_id='c1')])
+    _release_sibling_anchor_collisions(plan.shapes)
+    assert plan.shapes[0].anchor_id == 'c1'
+    assert plan.shapes[1].anchor_id is None
+    assert plan.shapes[1].bbox == [10, 80, 100, 60]
+
+
+def test_missing_asset_never_erases_unknown_pixels(tmp_path):
+    from product.native_synthesis.clean_canvas import build_clean_background
+    source = np.full((100, 140, 3), 240, np.uint8)
+    source[25:60, 30:90] = [20, 60, 140]
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'))
+    result = build_clean_background(source, plan, {}, [], tmp_path,
+        extracted_assets=[dict(id='missing', bbox=[20, 20, 90, 50], path='missing.png')])
+    output = np.array(Image.open(tmp_path / result['asset_path']).convert('RGB'))
+    assert np.array_equal(output, source)
+
+
+def test_sparse_chapter_text_donors_rejected():
+    from product.native_synthesis.clean_canvas import _try_donor_fill
+    source = np.full((160, 240, 3), 245, np.uint8)
+    mask = np.zeros((160, 240), bool)
+    mask[30:130, 30:210] = True
+    first = source.copy(); second = source.copy()
+    first[65:75, 55:120] = 15
+    second[90:100, 130:195] = 15
+    out, remaining = _try_donor_fill(source, mask, [first, second])
+    assert np.array_equal(out, source)
+    assert remaining[mask].all()
+
+
+def test_logo_hole_cannot_receive_any_donor():
+    from product.native_synthesis.clean_canvas import _try_donor_fill
+    source = np.full((100, 160, 3), 245, np.uint8)
+    mask = np.zeros((100, 160), bool); mask[10:30, 110:145] = True
+    out, remaining = _try_donor_fill(source, mask, [source.copy()], master_plate=source,
+        master_valid_mask=np.ones(mask.shape, bool), forbidden_donor_mask=mask)
+    assert remaining[mask].all()
+    assert np.array_equal(out, source)
+
+
+def test_shifted_text_erasure_unions_source():
+    from product.native_synthesis.pipeline import _extracted_source_boxes
+    boxes = _extracted_source_boxes(dict(text_nodes=[dict(id='t', bbox=[45, 20, 60, 20], source_text_bbox=[30, 20, 60, 20])]), None)
+    assert boxes['t'] == [30, 20, 75, 20]
+
+
+@pytest.mark.parametrize('number', ['1', '11', '21', '123'])
+def test_footer_number_has_powerpoint_width(number):
+    plan = NativeSlideBlueprint(text_blocks=[dict(id='page', explicit_text=number, bbox=[180, 180, 10, 20])])
+    measured = dict(blueprint=plan, text_nodes=[node('page', number, [180, 180, 10, 20], 12)], shape_styles={}, parent_of={}, host_of={})
+    result = sm._finalize_layout(measured, (200, 200))
+    page = result['text_nodes'][0]
+    assert page['bbox'][2] >= 2.2 * page['font']['size_pt'] * 96/72
+    assert page['wrap'] is False
+
+
+def test_master_foregrounds_at_both_edges_are_not_valid(tmp_path):
+    from product.native_synthesis.cv_anchors import extract_deck_master_and_theme
+    paths, ocr = [], []
+    for index in range(3):
+        array = np.full((300, 500, 3), 245, np.uint8)
+        array[8:25, 30:220] = 30
+        array[275:292, 30:400] = 45
+        array[10:28, 420:480] = [20, 80, 180]
+        path = tmp_path / f'page{index}.png'; Image.fromarray(array).save(path); paths.append(path)
+        ocr.append([dict(id='header', text='Header', bbox=[30, 8, 190, 17]), dict(id='footer', text='Summary', bbox=[30, 275, 370, 17])])
+    result = extract_deck_master_and_theme(paths, ocr_per_page=ocr)
+    page = result['per_page'][0]
+    valid = page['master_valid_mask']
+    assert not valid[10:23, 35:215].any()
+    assert not valid[278:290, 35:395].any()
+    assert page['master_plate'][15, 80].mean() > 220
+    assert page['master_plate'][282, 80].mean() > 220
+    assert page['master_logo_bbox'] is not None
+    assert not valid[5:35, 415:485].any()
+    assert not page['static_master_mask'][5:35, 415:485].any()
+    assert page['master_plate'][18, 450].min() > 220
+
+
+def test_extracted_logo_erased_despite_master_and_sibling(tmp_path):
+    from product.native_synthesis.clean_canvas import build_clean_background
+    source = np.full((180, 300, 3), 245, np.uint8)
+    source[10:35, 220:280] = [20, 80, 180]
+    Image.fromarray(source).save(tmp_path/'donor.png')
+    Image.fromarray(source[10:35, 220:280]).save(tmp_path/'logo.png')
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'), visual_assets=[dict(id='logo', asset_kind='logo', bbox=[220, 10, 60, 25])])
+    result = build_clean_background(source, plan, {}, [], tmp_path,
+        master_plate=source.copy(), donor_paths=(tmp_path/'donor.png',),
+        masks={'static_master_mask': np.ones((180, 300), bool), 'master_valid_mask': np.ones((180, 300), bool)},
+        extracted_assets=[dict(id='logo', path='logo.png', bbox=[220, 10, 60, 25])], confirmed_asset_ids={'logo'})
+    out = np.array(Image.open(tmp_path/result['asset_path']))
+    assert out[10:35, 220:280].min() >= 235
+
+
+def test_final_vector_png_ghost_gate(tmp_path, monkeypatch):
+    from product.native_synthesis import asset_cutout, svg_vectorizer
+    svg = tmp_path/'stub.svg'; svg.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+    rgba = np.zeros((30, 30, 4), np.uint8); rgba[14:16, 14:16] = 255
+    monkeypatch.setattr(svg_vectorizer, 'try_vectorize_assets', lambda *args, **kwargs: {'icon': dict(rgba=rgba, bbox=[20, 20, 30, 30], svg_path=svg)})
+    plan = NativeSlideBlueprint(visual_assets=[dict(id='icon', asset_kind='icon', bbox=[20, 20, 30, 30])])
+    assets, _ = asset_cutout.extract_visual_assets(np.full((100, 100, 3), 245, np.uint8), plan, {}, {}, [], tmp_path, use_matting=False)
+    assert not any(a['id'] == 'icon' for a in assets)
+    for asset in assets:
+        if asset.get('path', '').endswith('.png'):
+            alpha = np.array(Image.open(tmp_path/asset['path']).convert('RGBA'))[..., 3]
+            assert (alpha < 8).mean() < .94 and (alpha == 255).any()
+
+
+def test_synthesis_strips_double_bullets_preserves_runs(tmp_path):
+    source = tmp_path/'source.png'; Image.new('RGB', (400, 300), 'white').save(source)
+    text = '\u25aa \u2022 First\nSecond'
+    label = node('label', text, [20, 30, 300, 100], 16)
+    label['paragraphs'] = [dict(text='\u25aa \u2022 First', bullet={'char': '\u2022'}, runs=[dict(text='\u25aa \u2022 ', bold=False), dict(text='First', bold=True)]), dict(text='Second')]
+    measured = dict(blueprint=NativeSlideBlueprint(), text_nodes=[label], shape_styles={}, parent_of={}, host_of={})
+    ir, _ = synthesize_slide_ir(source, hashlib.sha256(source.read_bytes()).hexdigest(), (400, 300), (400, 300), measured, {'color': 'FFFFFF'}, extracted_assets=[], out_dir=tmp_path)
+    result = next(n for n in ir['nodes'] if n['id']=='label')
+    assert result['paragraphs'][0]['text'] == 'First'
+    assert result['paragraphs'][0]['bullet']['char'] == '\u2022'
+    assert result['paragraphs'][0]['runs'][-1]['bold']
+    assert 'bullet' not in result['paragraphs'][1]
+
+
+def test_display_guard_reentry_preserves_asset_text():
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'), visual_assets=[dict(id='photo', asset_kind='photo', bbox=[20, 20, 160, 100])])
+    measured = dict(blueprint=plan, text_nodes=[node('text', 'Caption', [30, 40, 100, 30], 18)], parent_of={}, host_of={}, shape_styles={})
+    source = np.full((160, 240, 3), 40, np.uint8)
+    sm._guard_display_backings(measured, source)
+    first = plan.model_dump()
+    sm._guard_display_backings(measured, source)
+    assert plan.model_dump() == first
+    assert measured['text_nodes'][0]['text'] == 'Caption'
+
+
+def test_generated_solid_asset_retains_parent_on_merge():
+    import copy
+    from product.native_synthesis.regional_gate import _merge_accepted_groups_into_state
+    plan = NativeSlideBlueprint(shapes=[dict(id='card', role='card', bbox=[0, 0, 120, 100])])
+    before = dict(measured=dict(blueprint=plan, text_nodes=[], parent_of={}, host_of={}, shape_styles={}), asset_bundle=dict(assets=[]))
+    after = copy.deepcopy(before)
+    after['asset_bundle']['assets'] = [dict(id='va_solid_icon', bbox=[20, 20, 30, 30], path='icon.png')]
+    after['measured']['parent_of']['va_solid_icon'] = 'card'
+    after['measured']['host_of']['va_solid_icon'] = 'card'
+    result = _merge_accepted_groups_into_state(before, after, {'va_solid_icon'}, [])
+    assert result['measured']['parent_of']['va_solid_icon'] == 'card'
+    assert result['measured']['host_of']['va_solid_icon'] == 'card'
+
+
+@pytest.mark.parametrize('explicit', [False, True, 'mismatch'])
+def test_chart_claim_source_changes_only_for_explicit_revision(monkeypatch, explicit):
+    import copy
+    from product.native_synthesis import regional_gate as gate
+    from product.native_synthesis.contracts import TextPatch
+    from product.native_synthesis.data_graphics import text_ownership as real_ownership
+    source = np.full((100, 200, 3), 245, np.uint8)
+    plan = NativeSlideBlueprint(text_blocks=[dict(id='cat', explicit_text='North', bbox=[10, 20, 80, 20])])
+    chart = dict(type='chart', id='bars', bbox=[0, 0, 200, 100], categories=['North'], series=[{'values': [1]}], show_data_labels=True, value_format='General', evidence_ids=['ev-cat', 'ev-val'])
+    first = dict(measured=dict(blueprint=plan, text_nodes=[node('cat', 'North', [10, 20, 80, 20], 14), node('val', '1', [100, 20, 20, 20], 14)], parent_of={}, host_of={}, shape_styles={}), asset_bundle=dict(assets=[]), ir={'nodes': [chart]})
+    second = copy.deepcopy(first)
+    second['measured']['text_nodes'][0]['text'] = 'South'
+    second['ir']['nodes'][0]['categories'] = ['South']
+    if explicit:
+        second['patch'] = CropRefinementPatch(text_patches=[TextPatch(id='cat', text='West' if explicit == 'mismatch' else 'South')])
+    calls = []
+    class Captured(Exception):
+        pass
+    def capture(measured, ir, *args):
+        result = real_ownership(measured, ir, *args)
+        calls.append(result)
+        if len(calls) == 2:
+            assert ('cat' not in result[2]) is (explicit is True)
+            raise Captured()
+        return result
+    monkeypatch.setattr(gate, 'text_ownership', capture)
+    with pytest.raises(Captured):
+        gate.verify_and_merge_patch_groups(source, source, source, first, second)
+
+
+def test_cavity_unsuppression_updates_both_bundles(tmp_path):
+    from product.native_synthesis.contracts import AssetBundle
+    source = tmp_path/'source.png'; Image.new('RGB', (300, 200), 'white').save(source)
+    ring = tmp_path/'ring.png'; Image.new('RGBA', (100, 100), (0, 0, 0, 0)).save(ring)
+    asset = dict(id='ring', asset_kind='icon', bbox=[0, 0, 100, 100], path='ring.png', sha256=hashlib.sha256(ring.read_bytes()).hexdigest(), is_hollow_ring=True)
+    bundle = AssetBundle(assets=[asset], suppressed_text_ids=['label'])
+    other = bundle.model_copy(deep=True)
+    measured = dict(blueprint=NativeSlideBlueprint(), text_nodes=[node('label', 'Inside', [20, 40, 10, 10], 12)], shape_styles={}, parent_of={}, host_of={}, _asset_bundle=other)
+    ir, _ = synthesize_slide_ir(source, hashlib.sha256(source.read_bytes()).hexdigest(), (300, 200), (300, 200), measured, {'color': 'FFFFFF'}, asset_bundle=bundle, out_dir=tmp_path)
+    assert any(n['id']=='label' for n in ir['nodes'])
+    assert bundle.suppressed_text_ids == other.suppressed_text_ids == measured['suppressed_text_ids'] == []
+
+
+def test_duplicate_childless_shapes_do_not_occlude_text(tmp_path):
+    source = tmp_path/'source.png'; Image.new('RGB', (400, 300), 'white').save(source)
+    plan = NativeSlideBlueprint(shapes=[dict(id=name, role='card', bbox=[20, 30, 300, 60], fill_color='F8FAF9') for name in ('persona', 'kb', 'model')])
+    label = node('label', 'Knowledge', [30, 40, 160, 30], 16)
+    measured = dict(blueprint=plan, text_nodes=[label], shape_styles={name: {'fill': 'F8FAF9'} for name in ('persona', 'kb', 'model')}, parent_of={}, host_of={})
+    ir, path = synthesize_slide_ir(source, hashlib.sha256(source.read_bytes()).hexdigest(), (400, 300), (400, 300), measured, {'color': 'FFFFFF'}, extracted_assets=[], out_dir=tmp_path)
+    shapes = [n for n in ir['nodes'] if n['type']=='shape']
+    assert len(shapes) == 1
+    assert shapes[0]['z'] < next(n['z'] for n in ir['nodes'] if n['id']=='label')
+    from product.scorecard import inspect_pptx
+    result = compile_slide_irs([path], tmp_path/'compiled')
+    assert inspect_pptx(result['pptx'], (400, 300))['exploded_view']['occluded_text_count'] == 0
+
+
+def test_plain_wrapped_prose_preserves_bold_without_bullets(tmp_path):
+    source = tmp_path/'source.png'; Image.new('RGB', (400, 300), 'white').save(source)
+    label = node('label', 'Lead: content\ncontinued prose', [20, 30, 300, 100], 16)
+    label['paragraphs'] = [dict(text='Lead: content', runs=[dict(text='Lead:', bold=True), dict(text=' content', bold=False)]), dict(text='continued prose')]
+    measured = dict(blueprint=NativeSlideBlueprint(), text_nodes=[label], shape_styles={}, parent_of={}, host_of={})
+    ir, _ = synthesize_slide_ir(source, hashlib.sha256(source.read_bytes()).hexdigest(), (400, 300), (400, 300), measured, {'color': 'FFFFFF'}, extracted_assets=[], out_dir=tmp_path)
+    result = next(n for n in ir['nodes'] if n['id']=='label')
+    assert all('bullet' not in p for p in result['paragraphs'])
+    assert result['paragraphs'][0]['runs'][0]['bold']
+
+
+def test_kpi_enlargement_respects_adjacent_unit():
+    plan = NativeSlideBlueprint(shapes=[dict(id='a', role='card', bbox=[0, 0, 300, 200]), dict(id='b', role='card', bbox=[320, 0, 300, 200])])
+    number = node('number', '3000+', [20, 20, 70, 60], 15)
+    unit = node('unit', 'items', [94, 30, 50, 30], 15)
+    measured = dict(blueprint=plan, text_nodes=[number, unit, node('reference', '82%', [340, 20, 160, 60], 48)])
+    sm._lock_sibling_kpis(measured, (640, 240))
+    assert number['bbox'][0] + number['bbox'][2] <= unit['bbox'][0]
+
+
+def test_asset_module_import_does_not_require_svg_dependencies(monkeypatch):
+    import builtins
+    import importlib
+    from product.native_synthesis import asset_cutout
+    original = builtins.__import__
+    def guarded(name, *args, **kwargs):
+        if 'svg_vectorizer' in name or name in ('fitz', 'pymupdf') or any(isinstance(arg, tuple) and 'svg_vectorizer' in arg for arg in args):
+            raise ImportError('Optional vector dependency unavailable')
+        return original(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', guarded)
+    importlib.reload(asset_cutout)
+    assert callable(asset_cutout.extract_visual_assets)
+
+
+def test_conflicting_group_backings_detach_without_occlusion():
+    from product.native_synthesis.synthesizer import _order_visible_text
+    nodes = [dict(id='a', type='shape', bbox=[0, 0, 100, 100], fill='FFFFFF', z=1),
+             dict(id='ta', type='text', bbox=[20, 20, 30, 20], z=2),
+             dict(id='b', type='shape', bbox=[0, 0, 100, 100], fill='FFFFFF', z=3),
+             dict(id='tb', type='text', bbox=[20, 60, 30, 20], z=4)]
+    groups = [dict(id='ga', member_ids=['a', 'ta']), dict(id='gb', member_ids=['b', 'tb'])]
+    _order_visible_text(nodes, groups, [])
+    ids = [n['id'] for n in nodes]
+    assert max(ids.index('a'), ids.index('b')) < min(ids.index('ta'), ids.index('tb'))
+    for group in groups:
+        indices = sorted(ids.index(i) for i in group['member_ids'])
+        assert indices[-1] - indices[0] + 1 == len(indices)
+
+
+def test_missing_file_uses_only_precomputed_support(tmp_path):
+    from product.native_synthesis.clean_canvas import build_clean_background
+    source = np.full((100, 160, 3), 245, np.uint8)
+    source[30:45, 40:55] = 20
+    source[65:75, 95:110] = 80
+    support = np.zeros((70, 110), np.uint8); support[10:25, 20:35] = 1
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'))
+    result = build_clean_background(source, plan, {}, [], tmp_path,
+        extracted_assets=[dict(id='missing', bbox=[20, 20, 110, 70], path='missing.png', cutout_mask=support)])
+    out = np.array(Image.open(tmp_path/result['asset_path']))
+    assert out[30:45, 40:55].min() > 230
+    assert np.array_equal(out[65:75, 95:110], source[65:75, 95:110])
+
+
+@pytest.mark.parametrize('sparse', [False, True])
+def test_ghost_png_recovers_valid_large_icon(tmp_path, monkeypatch, sparse):
+    from product.native_synthesis import asset_cutout, svg_vectorizer
+    svg = tmp_path/'stub.svg'; svg.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+    rgba = np.zeros((100, 100, 4), np.uint8)
+    if sparse:
+        rgba[20:22, 20:22] = (20, 80, 180, 255)
+        rgba[78:80, 78:80] = (20, 80, 180, 255)
+    else:
+        rgba[40:60, 40:60] = (20, 80, 180, 255)
+    monkeypatch.setattr(svg_vectorizer, 'try_vectorize_assets', lambda *args, **kwargs: {'icon': dict(rgba=rgba, bbox=[20, 20, 100, 100], svg_path=svg)})
+    plan = NativeSlideBlueprint(visual_assets=[dict(id='icon', asset_kind='icon', bbox=[20, 20, 100, 100])])
+    assets, meta = asset_cutout.extract_visual_assets(np.full((180, 180, 3), 245, np.uint8), plan, {}, {}, [], tmp_path, use_matting=False)
+    icon = next(a for a in assets if a['id']=='icon')
+    alpha = np.array(Image.open(tmp_path/icon['path']).convert('RGBA'))[..., 3]
+    assert min(alpha.shape) >= 14
+    assert (alpha < 8).mean() < .94 and (alpha == 255).any()
+    assert icon['bbox'][2] < 100
+    if sparse:
+        assert (alpha == 255).all()
+
+
+@pytest.mark.parametrize('text', ['', '  ', '11', 'Index'])
+def test_kpi_guard_leaves_short_indices_and_nonvalues_alone(text):
+    plan = NativeSlideBlueprint(shapes=[dict(id='a', role='card', bbox=[0, 0, 300, 200]), dict(id='b', role='card', bbox=[320, 0, 300, 200])])
+    label = node('index', text, [20, 20, 70, 60], 15)
+    measured = dict(blueprint=plan, text_nodes=[label, node('value', '82%', [340, 20, 160, 60], 48)])
+    sm._lock_sibling_kpis(measured, (640, 240))
+    assert label['font']['size_pt'] == 15

@@ -1618,7 +1618,7 @@ def _merge_accepted_groups_into_state(
     ]
 
     # Update parent_of & host_of for accepted objects
-    active_all_ids = seen_sids | seen_tids | seen_vids | {d.id for d in divs_merged}
+    active_all_ids = seen_sids | seen_tids | seen_vids | {d.id for d in divs_merged} | {a['id'] for a in merged_assets}
     p2_map = m2_orig.get('parent_of') or {}
     h2_map = m2_orig.get('host_of') or {}
     for oid in accepted_ids:
@@ -1711,7 +1711,7 @@ def verify_and_merge_patch_groups(
     m1, b1, bg1, ir1, wdir1 = _unpack_state(pass1_state)
     m2, b2, bg2, ir2, wdir2 = _unpack_state(pass2_state)
 
-    patch_hint: CropRefinementPatch | RefinementPatch | None = None
+    patch_hint: CropRefinementPatch | RefinementPatch | None = pass2_state.get('patch')
     if isinstance(patch_groups, (CropRefinementPatch, RefinementPatch)):
         patch_hint = patch_groups
         groups = build_disjoint_patch_groups(pass1_state, pass2_state, (w, h), patch=patch_hint)
@@ -1773,6 +1773,11 @@ def verify_and_merge_patch_groups(
     active1, owners1, _ = text_ownership(m1, ir1)
     # Promotion transfers a source label; a revised measurement cannot rewrite that source to match a bad field.
     source_texts = {**tn2_by_id, **tn1_by_id}
+    if patch_hint is not None:
+        for revision in patch_hint.text_patches or []:
+            if (revision.id in tn2_by_id and getattr(revision, 'text', None) is not None
+                    and normalized_label(revision.text) == normalized_label(tn2_by_id[revision.id].get('text', ''))):
+                source_texts[revision.id] = tn2_by_id[revision.id]
     compiled_fields = None if pass2_pptx_path is None else (sc2 or {}).get('objects', [])
     active2, owners2, missing2 = text_ownership({'text_nodes': source_texts.values()}, ir2, compiled_fields)
     if ir2 is not None:
