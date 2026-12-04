@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sqlite3
 import threading
+import time
+from datetime import datetime
 from contextlib import asynccontextmanager
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, Header, HTTPException
@@ -22,29 +24,64 @@ class NativeWorker:
         self.database = config.work_root / 'queue.sqlite3'
         self.cipher = Fernet(base64.urlsafe_b64encode(hashlib.sha256(config.token.encode()).digest()))
         self.runner = runner or Runner(config)
+        self.runner.lease_valid = self.lease_valid
         self.stop = threading.Event()
         self.threads = []
         self.active = 0
         self.active_key = None
+        self.lock = threading.RLock()
+        self.active_lease = None
         with self.connect() as connection:
             connection.execute('CREATE TABLE IF NOT EXISTS jobs (key TEXT PRIMARY KEY, spec BLOB NOT NULL, state TEXT NOT NULL)')
+            columns = {row[1] for row in connection.execute('PRAGMA table_info(jobs)')}
+            for name, definition in [('lease_id', 'TEXT'), ('attempt_count', 'INTEGER DEFAULT 0'),
+                                     ('max_attempts', 'INTEGER DEFAULT 3'), ('next_retry_at', 'REAL DEFAULT 0'),
+                                     ('receipt', 'TEXT')]:
+                if name not in columns:
+                    connection.execute(f'ALTER TABLE jobs ADD COLUMN {name} {definition}')
             connection.execute("UPDATE jobs SET state='QUEUED' WHERE state='PROCESSING'")
 
     def connect(self):
         return sqlite3.connect(self.database, timeout=30)
 
+    def lease_valid(self, key, lease):
+        with self.connect() as connection:
+            row = connection.execute('SELECT lease_id, spec FROM jobs WHERE key=?', (key,)).fetchone()
+        if row is None or row[0] != lease:
+            return False
+        spec = json.loads(self.cipher.decrypt(row[1]))
+        expiry = spec.get('leaseExpiresAt')
+        if expiry is None:
+            return True
+        deadline = float(expiry) if isinstance(expiry, (int, float)) else datetime.fromisoformat(expiry.replace('Z', '+00:00')).timestamp()
+        return deadline > time.time()
+
     def submit(self, spec):
         validate_spec(spec)
         encrypted = self.cipher.encrypt(json.dumps(spec).encode())
-        with self.connect() as connection:
-            connection.execute("INSERT OR IGNORE INTO jobs VALUES (?, ?, 'QUEUED')", (spec['jobKey'], encrypted))
+        with self.lock, self.connect() as connection:
+            row = connection.execute('SELECT lease_id FROM jobs WHERE key=?', (spec['jobKey'],)).fetchone()
+            if row and not self.lease_valid(spec['jobKey'], row[0]):
+                connection.execute("UPDATE jobs SET state='QUEUED' WHERE key=? AND state='PROCESSING'", (spec['jobKey'],))
+            connection.execute("""INSERT INTO jobs (key, spec, state, lease_id, max_attempts)
+                VALUES (?, ?, 'QUEUED', ?, ?) ON CONFLICT(key) DO UPDATE SET
+                spec=excluded.spec, lease_id=excluded.lease_id, max_attempts=excluded.max_attempts,
+                state=CASE WHEN jobs.state='COMPLETE' THEN jobs.state ELSE 'QUEUED' END,
+                receipt=CASE WHEN jobs.state='COMPLETE' THEN jobs.receipt ELSE NULL END,
+                next_retry_at=0,
+                attempt_count=CASE WHEN jobs.lease_id IS NOT excluded.lease_id THEN 0 ELSE jobs.attempt_count END
+                WHERE jobs.state != 'PROCESSING' AND
+                (jobs.state != 'FAILED' OR jobs.lease_id IS NOT excluded.lease_id)""",
+                (spec['jobKey'], encrypted, spec.get('leaseId'), max(1, min(10, int(spec.get('maxAttempts', 3))))))
         return self.snapshot(spec['jobKey'])
 
     def snapshot(self, key):
         with self.connect() as connection:
-            row = connection.execute('SELECT state FROM jobs WHERE key=?', (key,)).fetchone()
+            row = connection.execute('SELECT state, receipt FROM jobs WHERE key=?', (key,)).fetchone()
         if row is None:
             raise KeyError(key)
+        if row[1]:
+            return dict(json.loads(row[1]), jobKey=key, state=row[0])
         root = self.config.work_root / key
         for name in ('result.json', 'progress.json'):
             if (root / name).exists():
@@ -68,20 +105,13 @@ class NativeWorker:
                 lama = bool(endpoint and _probe_lama_endpoint(endpoint))
         except Exception:
             pass
-        render_backend = self.config.render_backend
-        if render_backend == 'auto':
-            render_backend = 'preview'
-            if os.name == 'nt':
-                try:
-                    import win32com.client
-                    render_backend = 'office_com'
-                except ImportError:
-                    pass
-            if render_backend == 'preview' and (shutil.which('libreoffice') or shutil.which('soffice')):
-                render_backend = 'libreoffice'
+        from ..native_synthesis.compiler_bridge import resolve_render_backend
+        render_backend = resolve_render_backend(self.config.render_backend)
+        with self.lock:
+            active = self.active
         return dict(workerId=self.config.worker_id, hostname=socket.gethostname(),
                     renderBackend=render_backend,
-                    lamaHealthy=lama, gpuAvailable=gpu, activeJobs=self.active)
+                    lamaHealthy=lama, gpuAvailable=gpu, activeJobs=active)
 
     def backend(self, suffix, body):
         response = self.runner.client.post(self.config.backend_url.rstrip('/') + '/ppt/internal/worker/' + suffix,
@@ -97,18 +127,40 @@ class NativeWorker:
         while not self.stop.is_set():
             try:
                 self.backend('heartbeat', self.health())
-                if self.active_key:
-                    snapshot = self.snapshot(self.active_key)
-                    self.backend('jobs/' + self.active_key + '/progress', dict(
-                        workerId=self.config.worker_id, state='PROCESSING',
-                        processed=snapshot.get('processed', 0), pageStages=snapshot.get('pageStages', {}), keyMetrics=[]))
+                with self.lock:
+                    if self.active_key and self.lease_valid(self.active_key, self.active_lease):
+                        snapshot = self.snapshot(self.active_key)
+                        self.backend('jobs/' + self.active_key + '/progress', dict(
+                            workerId=self.config.worker_id, leaseId=self.active_lease, state='PROCESSING',
+                            processed=snapshot.get('processed', 0), pageStages=snapshot.get('pageStages', {}), keyMetrics=[]))
             except Exception:
                 pass
             self.stop.wait(15)
 
     def tick(self):
+        # Retry terminal failure notification independently of execution attempts.
         with self.connect() as connection:
-            row = connection.execute("SELECT key, spec FROM jobs WHERE state='QUEUED' ORDER BY rowid LIMIT 1").fetchone()
+            pending = connection.execute("SELECT key, receipt FROM jobs WHERE state='FAILED' AND receipt IS NOT NULL").fetchall()
+        for key, encoded in pending:
+            receipt = json.loads(encoded)
+            if receipt.get('failureReportPending'):
+                try:
+                    self.backend('jobs/' + key + '/fail', {k: v for k, v in receipt.items() if k != 'failureReportPending'})
+                except Exception:
+                    continue
+                receipt.pop('failureReportPending')
+                with self.connect() as connection:
+                    connection.execute('UPDATE jobs SET receipt=? WHERE key=? AND lease_id IS ?', (json.dumps(receipt), key, receipt.get('leaseId')))
+        with self.lock, self.connect() as connection:
+            if self.active_key is not None:
+                return
+            connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute("SELECT key, spec, attempt_count, max_attempts, lease_id FROM jobs WHERE state='QUEUED' AND next_retry_at<=? ORDER BY rowid LIMIT 1", (time.time(),)).fetchone()
+            if row:
+                connection.execute("UPDATE jobs SET state='PROCESSING', attempt_count=attempt_count+1 WHERE key=?", (row[0],))
+                self.active = 1
+                self.active_key = row[0]
+                self.active_lease = row[4]
         if row is None and self.config.mode in ('pull', 'both'):
             job = self.backend('claim', {'workerId': self.config.worker_id}).get('job')
             if job:
@@ -116,24 +168,30 @@ class NativeWorker:
             return
         if row is None:
             return
-        key, encrypted = row
-        self.active = 1
-        self.active_key = key
-        with self.connect() as connection:
-            connection.execute("UPDATE jobs SET state='PROCESSING' WHERE key=?", (key,))
+        key, encrypted, attempts, maximum, lease = row
+        receipt = {}
         try:
             spec = json.loads(self.cipher.decrypt(encrypted))
-            self.runner.run(spec)
+            receipt = self.runner.run(spec) or {}
         except Exception:
-            # Retain the encrypted spec for checkpoint resume. Never log exception bodies.
-            state = 'QUEUED'
+            state = 'FAILED' if attempts + 1 >= maximum else 'QUEUED'
+            if state == 'FAILED' and self.lease_valid(key, lease):
+                receipt = dict(workerId=self.config.worker_id, leaseId=lease, state='FAILED', failureReason='Worker attempts exhausted')
+                try:
+                    self.backend('jobs/' + key + '/fail', receipt)
+                except Exception:
+                    # Persist a terminal receipt even if the upstream is unavailable.
+                    receipt['failureReportPending'] = True
         else:
             state = 'COMPLETE'
-        finally:
+        with self.lock, self.connect() as connection:
+            updated = connection.execute('UPDATE jobs SET state=?, next_retry_at=?, receipt=? WHERE key=? AND lease_id IS ? AND state=\'PROCESSING\'',
+                (state, time.time() + min(60, 2 ** (attempts + 1)), json.dumps(receipt) if state != 'QUEUED' else None, key, lease))
+            if updated.rowcount and state in ('COMPLETE', 'FAILED'):
+                shutil.rmtree(self.config.work_root / key, ignore_errors=True)
             self.active = 0
             self.active_key = None
-        with self.connect() as connection:
-            connection.execute('UPDATE jobs SET state=? WHERE key=?', (state, key))
+            self.active_lease = None
 
     def loop(self):
         while not self.stop.is_set():

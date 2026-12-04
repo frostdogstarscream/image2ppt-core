@@ -219,3 +219,246 @@ def test_empty_review_keys_skip_both_review_paths(tmp_path, monkeypatch):
         assert patch.verdict == 'PASS'
         assert receipt['status'] == 'SKIPPED_NO_VISION_MODEL'
     assert measured['text_nodes'] == []
+
+
+def test_queue_refresh_fencing_poison_cleanup(tmp_path, monkeypatch):
+    import threading
+    from product.native_worker import service
+    clock = [100.0]
+    monkeypatch.setattr(service.time, 'time', lambda: clock[0])
+    config = Config(token='secret', work_root=tmp_path, mode='push')
+    entered, release = threading.Event(), threading.Event()
+    class FailingRunner:
+        def run(self, job):
+            root = tmp_path / job['jobKey']; root.mkdir(exist_ok=True)
+            (root / 'temporary').write_text('data')
+            entered.set()
+            release.wait(3)
+            raise ValueError('poison')
+    worker = NativeWorker(config, FailingRunner())
+    reports = []
+    monkeypatch.setattr(worker, 'backend', lambda suffix, body: reports.append((suffix,body)) or {})
+    job = dict(spec(), leaseId='old', leaseExpiresAt=150, maxAttempts=2)
+    worker.submit(job)
+    thread = threading.Thread(target=worker.tick); thread.start()
+    assert entered.wait(2)
+    replacement = dict(job, leaseId='new', leaseExpiresAt=500)
+    worker.submit(replacement)
+    assert worker.lease_valid(job['jobKey'],'old')
+    clock[0] = 151
+    worker.submit(replacement)
+    assert not worker.lease_valid(job['jobKey'],'old')
+    release.set(); thread.join(5)
+    assert worker.snapshot(job['jobKey'])['state'] == 'QUEUED'
+    worker.tick()
+    assert worker.snapshot(job['jobKey'])['state'] == 'QUEUED'
+    worker.tick()  # Backoff prevents an immediate retry.
+    assert worker.snapshot(job['jobKey'])['state'] == 'QUEUED'
+    clock[0] += 10
+    worker.tick()
+    assert worker.snapshot(job['jobKey'])['state'] == 'FAILED'
+    assert reports[-1][0].endswith('/fail') and reports[-1][1]['leaseId'] == 'new'
+    assert not (tmp_path / job['jobKey']).exists()
+    worker.submit(replacement)
+    assert worker.snapshot(job['jobKey'])['state'] == 'FAILED'
+
+
+def test_refresh_queued_spec_and_no_head_blocking(tmp_path,monkeypatch):
+    config = Config(token='secret',work_root=tmp_path,mode='push')
+    seen = []
+    class FakeRunner:
+        def run(self, job):
+            seen.append(job)
+            if job['taskId'] == 100:
+                raise ValueError('poison')
+            return {'outputUploaded':True}
+    worker = NativeWorker(config,FakeRunner())
+    job = dict(spec(),leaseId='a')
+    worker.submit(job)
+    refreshed = dict(job,pages=[dict(job['pages'][0],sourceUrl='/fresh')])
+    worker.submit(refreshed)
+    worker.tick()
+    assert seen[0]['pages'][0]['sourceUrl'] == '/fresh'
+    next_job = dict(spec(),taskId=101,jobKey='101-v1',leaseId='b')
+    worker.submit(next_job); worker.tick()
+    assert worker.snapshot('101-v1')['state'] == 'COMPLETE'
+    assert worker.snapshot('100-v1')['state'] == 'QUEUED'
+
+
+def test_runner_origin_atomic_and_thread_clients(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from product.native_worker.runner import atomic_bytes
+    runner = Runner(Config(token='secret',backend_url='https://trusted.test/api',work_root=tmp_path))
+    runner.base = 'https://trusted.test/api'
+    for url in ('http://trusted.test/file','https://evil.test/file','//evil.test/file'):
+        with pytest.raises(ValueError):
+            runner.request('GET',url)
+    with pytest.raises(ValueError):
+        runner.run(dict(spec(),backendBaseUrl='https://evil.test'))
+    def write(index):
+        atomic_json(tmp_path / 'same.json', {'index':index,'data':'x'*10000})
+        atomic_bytes(tmp_path / 'source-image',bytes([index])*10000)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(write,range(32)))
+    assert len(json.loads((tmp_path / 'same.json').read_text())['data']) == 10000
+    assert len(set((tmp_path / 'source-image').read_bytes())) == 1
+    import threading
+    clients = []
+    def get_client():
+        clients.append(runner.client)
+    threads = [threading.Thread(target=get_client) for _ in range(2)]
+    for thread in threads: thread.start()
+    for thread in threads: thread.join()
+    assert clients[0] is not clients[1]
+    assert all(client._trust_env is False for client in clients)
+    for client in clients: client.close()
+
+
+def test_failed_reuse_reports_failure(tmp_path):
+    client = httpx.Client(transport=httpx.MockTransport(lambda request:httpx.Response(404)))
+    runner = Runner(Config(token='secret',work_root=tmp_path),client)
+    with pytest.raises(RuntimeError,match='reused page'):
+        runner.run(spec(2))
+    assert not (tmp_path / '100-v2/result.json').exists()
+
+
+def test_callbacks_fenced_and_metrics_drained_after_send(tmp_path,monkeypatch):
+    job = dict(spec(1,1),leaseId='lease-123')
+    client, _, _, _ = backend(tmp_path,job)
+    runner = Runner(Config(token='test-worker-secret',work_root=tmp_path/'jobs',render_backend='preview'),client,
+                    lambda source,directory,job:fixture_ir(directory/'fresh'))
+    calls = []
+    original = runner.request
+    def request(method,url,**kwargs):
+        if url.endswith(('/progress','/complete')):
+            assert kwargs['json']['leaseId'] == 'lease-123'
+            calls.append('send')
+        return original(method,url,**kwargs)
+    monkeypatch.setattr(runner,'request',request)
+    original_drain = KeyPool.drain
+    def drain(pool):
+        calls.append('drain'); return original_drain(pool)
+    monkeypatch.setattr(KeyPool,'drain',drain)
+    runner.run(job)
+    assert calls == ['send','drain','send','drain']
+    runner.lease_valid = lambda key,lease:False
+    with pytest.raises(RuntimeError,match='lease'):
+        original('POST','/complete',json={})
+
+
+def test_libreoffice_export_and_backend_resolution(tmp_path,monkeypatch):
+    from product.native_synthesis import compiler_bridge as bridge
+    from product.native_worker.key_pool_adapter import render_preference
+    import fitz
+    monkeypatch.setattr(bridge.shutil,'which',lambda name:'/usr/bin/soffice' if name=='soffice' else None)
+    assert bridge.resolve_render_backend('libreoffice') == 'libreoffice'
+    assert bridge.resolve_render_backend('preview') == 'preview'
+    commands = []
+    def run(command,**kwargs):
+        commands.append(command)
+        output = Path(command[command.index('--outdir')+1])
+        with fitz.open() as document:
+            document.new_page(width=160,height=90)
+            document.save(output/'deck.pdf')
+    monkeypatch.setattr(bridge.subprocess,'run',run)
+    token = render_preference.set('libreoffice')
+    try:
+        paths = bridge.render_pptx_slides_once(tmp_path/'deck.pptx',[tmp_path/'ir.json'],tmp_path/'render')
+    finally:
+        render_preference.reset(token)
+    assert len(paths)==1 and Image.open(paths[0]).size == (320,180)
+    assert '--headless' in commands[0] and '--convert-to' in commands[0]
+    # Replace only the module's os binding, so pathlib retains the real platform.
+    from types import SimpleNamespace
+    monkeypatch.setattr(bridge,'os',SimpleNamespace(name='posix'))
+    assert bridge.resolve_render_backend() == 'libreoffice'
+    monkeypatch.setattr(bridge.shutil,'which',lambda name:None)
+    assert bridge.resolve_render_backend() == 'preview'
+    monkeypatch.setattr(bridge,'os',SimpleNamespace(name='nt'))
+    assert bridge.resolve_render_backend() == 'office_com'
+
+
+def test_keypool_backoff_content_finish_and_reviewer(monkeypatch):
+    from product.native_worker import key_pool_adapter
+    from product.runtime.provider import has_independent_vlm_reviewer
+    sleeps = []
+    monkeypatch.setattr(key_pool_adapter.time,'sleep',sleeps.append)
+    statuses = iter([429,503,200])
+    def handle(request):
+        return httpx.Response(next(statuses),json={'choices':[{'finish_reason':'stop','message':{'content':['hello',{'text':' world'}]}}]})
+    job = dict(reviewKeys=[dict(keyId=1,fingerprint='1',apiKey='secret')],modelConfig=dict(
+        reviewBaseUrl='https://model.test/v1',reviewModel='review',visionModel='vision'))
+    pool = KeyPool(job,httpx.Client(transport=httpx.MockTransport(handle)))
+    with pool.scope(): assert has_independent_vlm_reviewer()
+    assert pool.actor('review')._post({})['content'] == 'hello world'
+    assert sleeps == [0.5,1.0]
+    pool.client = httpx.Client(transport=httpx.MockTransport(lambda request:httpx.Response(200,json={
+        'choices':[{'finish_reason':'length','message':{'content':'partial'}}]})))
+    with pytest.raises(RuntimeError,match='incomplete'):
+        pool.actor('review')._post({})
+    with KeyPool({}).scope(): assert not has_independent_vlm_reviewer()
+
+
+def test_provider_backoff_ssl_and_mixed_content(monkeypatch):
+    from product.runtime import provider
+    sleeps, options = [], []
+    monkeypatch.setattr(provider.time,'sleep',sleeps.append)
+    statuses = iter([429,503,200])
+    real = httpx.Client
+    def handle(request):
+        return httpx.Response(next(statuses),json={'choices':[{'finish_reason':'stop','message':{'content':['a',{'text':'b'}]}}]})
+    def client(**kwargs):
+        options.append(kwargs)
+        return real(transport=httpx.MockTransport(handle),**kwargs)
+    monkeypatch.setattr(provider.httpx,'Client',client)
+    actor = provider.OpenAICompatReviewer(provider='moma',base_url='https://model.test',api_keys=['secret'],model='m',session='test')
+    assert actor._post({})['content'] == 'ab'
+    assert sleeps == [15,30]
+    assert all(option['verify'].verify_mode != 0 and option['trust_env'] is False for option in options)
+
+
+def test_failure_callback_retry_is_durable(tmp_path,monkeypatch):
+    class FailingRunner:
+        def run(self,job): raise ValueError('fail')
+    worker = NativeWorker(Config(token='secret',work_root=tmp_path,mode='push'),FailingRunner())
+    job = dict(spec(),leaseId='lease',maxAttempts=1)
+    worker.submit(job)
+    def unavailable(*args): raise httpx.ConnectError('offline')
+    monkeypatch.setattr(worker,'backend',unavailable)
+    worker.tick()
+    assert worker.snapshot(job['jobKey'])['failureReportPending']
+    reports = []
+    monkeypatch.setattr(worker,'backend',lambda suffix,body:reports.append(body))
+    worker.tick()
+    assert reports[0]['leaseId'] == 'lease'
+    assert 'failureReportPending' not in worker.snapshot(job['jobKey'])
+
+
+def test_explicit_renderer_failure_is_not_preview_success(tmp_path,monkeypatch):
+    from product.native_synthesis import compiler_bridge as bridge
+    from product.native_worker.key_pool_adapter import render_preference
+    monkeypatch.setattr(bridge.shutil,'which',lambda name:None)
+    token = render_preference.set('libreoffice')
+    try:
+        with pytest.raises(RuntimeError,match='libreoffice rendering failed'):
+            bridge.render_pptx_slides_once(tmp_path/'deck.pptx',[],tmp_path/'render')
+    finally:
+        render_preference.reset(token)
+    assert (tmp_path/'render/office-error.json').is_file()
+
+
+def test_runner_routes_libreoffice(tmp_path,monkeypatch):
+    from product.native_worker import runner as module
+    from product.native_worker.key_pool_adapter import render_preference
+    job = dict(spec(1,1),leaseId='lease')
+    client, _, _, _ = backend(tmp_path,job)
+    renders = []
+    def render(pptx,irs,directory,previews):
+        renders.append(render_preference.get())
+        return previews
+    monkeypatch.setattr(module,'render_pptx_slides_once',render)
+    runner = Runner(Config(token='test-worker-secret',work_root=tmp_path/'jobs',render_backend='libreoffice'),client,
+                    lambda source,directory,job:fixture_ir(directory/'fresh'))
+    result = runner.run(job)
+    assert renders == ['libreoffice']
+    assert result['renderBackend'] == 'libreoffice'

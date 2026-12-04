@@ -262,7 +262,7 @@ class OpenAICompatReviewer:
             'User-Agent': 'image2ppt-product/1.0',
             'x-opencode-session': self.session,
         }
-        backoff_waits = (15.0, 30.0, 45.0)
+        backoff_waits = (15.0, 30.0, 60.0)
         for backoff_idx in range(len(backoff_waits) + 1):
             pass_transient = True
             for idx, api_key in enumerate(self.keys):
@@ -291,7 +291,7 @@ class OpenAICompatReviewer:
                     choice = data['choices'][0]
                     content = choice['message']['content']
                     if isinstance(content, list):
-                        content = ''.join(p.get('text', '') for p in content if isinstance(p, dict))
+                        content = ''.join(p if isinstance(p, str) else p.get('text', '') for p in content if isinstance(p, (str, dict)))
                     if any(k in content for k in self.keys):
                         raise PipelineError('credential_echo_rejected')
                     if choice.get('finish_reason') not in ('stop', None):
@@ -434,6 +434,12 @@ def resolve_review_config(job=None, *, mutate_env: bool = False) -> tuple[str, s
 
 def has_independent_vlm_reviewer(job=None) -> bool:
     """Return True only when an independent multimodal VLM reviewer is actually configured."""
+    from ..native_worker.key_pool_adapter import active_pool
+    pool = active_pool.get()
+    if pool is not None:
+        return bool(pool.keys['review'] and pool.config.get('reviewModel') and
+                    (pool.config.get('reviewModel'), pool.config.get('reviewBaseUrl')) !=
+                    (pool.config.get('visionModel'), pool.config.get('visionBaseUrl')))
     try:
         rev_prov, _, rev_keys, _ = resolve_review_config(job, mutate_env=False)
     except ValueError:

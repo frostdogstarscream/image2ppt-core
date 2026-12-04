@@ -3,6 +3,9 @@ import hashlib
 import json
 import os
 import re
+import threading
+import time
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 from uuid import uuid4
 from pathlib import Path
@@ -10,15 +13,33 @@ from PIL import Image
 import httpx
 from .bundle import pack_page_bundle, unpack_page_bundle
 from .key_pool_adapter import KeyPool, render_preference
-from ..native_synthesis.compiler_bridge import compile_slide_irs, render_pptx_slides_once
+from ..native_synthesis.compiler_bridge import compile_slide_irs, render_pptx_slides_once, resolve_render_backend
+
+_ATOMIC_REPLACE_LOCK = threading.RLock()
 
 
 def atomic_json(path, data):
+    atomic_bytes(path, json.dumps(data, ensure_ascii=False).encode('utf-8'))
+
+
+def atomic_bytes(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix('.tmp')
-    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-    temporary.replace(path)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write(data)
+    try:
+        with _ATOMIC_REPLACE_LOCK:
+            for attempt in range(6):
+                try:
+                    os.replace(temporary, path)
+                    break
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.01 * 2 ** attempt)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def validate_spec(spec):
@@ -34,12 +55,29 @@ def validate_spec(spec):
 class Runner:
     def __init__(self, config, client=None, reconstruct=None):
         self.config = config
-        self.client = client or httpx.Client(timeout=300, follow_redirects=False)
+        self._client = client
+        self._local = threading.local()
+        self._run_lock = threading.RLock()
+        self.lease_valid = None
+        self._job = None
         self.reconstruct = reconstruct or self._reconstruct
 
+    @property
+    def client(self):
+        if self._client is not None:
+            return self._client
+        if not hasattr(self._local, 'client'):
+            self._local.client = httpx.Client(timeout=300, follow_redirects=False, trust_env=False)
+        return self._local.client
+
     def request(self, method, url, **kwargs):
+        if self.lease_valid and self._job and not self.lease_valid(self._job['jobKey'], self._job.get('leaseId')):
+            raise RuntimeError('Worker lease superseded or expired')
+        if url.startswith('//'):
+            raise ValueError('Protocol-relative worker URL rejected')
         address = url if urlsplit(url).scheme else self.base + '/' + url.lstrip('/')
-        if urlsplit(address).netloc != urlsplit(self.base).netloc:
+        parsed, trusted = urlsplit(address), urlsplit(self.config.backend_url)
+        if parsed.scheme not in ('http', 'https') or (parsed.scheme, parsed.netloc) != (trusted.scheme, trusted.netloc):
             raise ValueError('Worker file URL must use the backend origin')
         response = self.client.request(method, address,
             headers={**kwargs.pop('headers', {}), 'Authorization': 'Bearer ' + self.config.token,
@@ -59,12 +97,21 @@ class Runner:
         return Path(result['ir_path'])
 
     def run(self, spec):
+        with self._run_lock:
+            return self._run(spec)
+
+    def _run(self, spec):
         validate_spec(spec)
+        self._job = spec
         self.base = spec.get('backendBaseUrl', self.config.backend_url).rstrip('/')
+        parsed, trusted = urlsplit(self.base), urlsplit(self.config.backend_url)
+        if (parsed.scheme, parsed.netloc) != (trusted.scheme, trusted.netloc):
+            raise ValueError('Untrusted backend origin')
         root = self.config.work_root.resolve() / spec['jobKey']
         root.mkdir(parents=True, exist_ok=True)
         if (root / 'result.json').is_file():
             result = json.loads((root / 'result.json').read_text('utf-8'))
+            result['leaseId'] = spec.get('leaseId')
             self.request('POST', '/ppt/internal/worker/jobs/' + spec['jobKey'] + '/complete', json=result)
             return result
         pool = KeyPool(spec)
@@ -102,7 +149,7 @@ class Runner:
                             ir = None
                     if ir is None:
                         source = directory / 'source-image'
-                        source.write_bytes(source_bytes)
+                        atomic_bytes(source, source_bytes)
                         normalized = directory / 'normalized.png'
                         with Image.open(source) as image:
                             image.convert('RGB').resize((spec.get('canvasWidth') or 1920,
@@ -120,6 +167,8 @@ class Runner:
                     receipt.update(attemptStatus='SUCCESS', bundleUploaded=True)
                     atomic_json(checkpoint, {'source_sha256': source_sha, 'ir_path': str(ir)})
             except Exception as exc:
+                if not page['regenerate']:
+                    raise RuntimeError('Required reused page unavailable') from exc
                 ir = None
                 receipt.update(attemptStatus='FAILED' if page['regenerate'] else 'REUSED',
                     failureReason=pool.redact(str(exc)).replace(self.config.token, '[REDACTED]')[:500])
@@ -133,19 +182,27 @@ class Runner:
                 receipt.update(finalIncluded=True, outputPage=len(irs))
             pages.append(receipt)
             processed += int(page['regenerate'])
-            progress = dict(workerId=self.config.worker_id, state='PROCESSING', processed=processed,
-                pageStages={str(item['originalPage']): item['attemptStatus'] for item in pages}, keyMetrics=pool.drain())
+            progress = dict(workerId=self.config.worker_id, leaseId=spec.get('leaseId'), state='PROCESSING', processed=processed,
+                pageStages={str(item['originalPage']): item['attemptStatus'] for item in pages}, keyMetrics=pool.peek())
             atomic_json(root / 'progress.json', progress)
-            self.request('POST', endpoint + '/progress', json=progress)
+            try:
+                self.request('POST', endpoint + '/progress', json=progress)
+            finally:
+                pool.drain()
         output_uploaded = False
         render_backend = 'preview'
         if irs:
             compiled = compile_slide_irs(irs, root / ('deck-' + uuid4().hex[:12]))
             previews = compiled['previews']
-            if self.config.render_backend != 'preview' and os.name == 'nt':
-                previews = render_pptx_slides_once(compiled['pptx'], irs, root / 'render', previews)
+            selected_backend = resolve_render_backend(self.config.render_backend)
+            if selected_backend != 'preview':
+                render_token = render_preference.set(selected_backend)
+                try:
+                    previews = render_pptx_slides_once(compiled['pptx'], irs, root / 'render', previews)
+                finally:
+                    render_preference.reset(render_token)
                 if not (root / 'render' / 'office-error.json').exists():
-                    render_backend = 'office_com'
+                    render_backend = selected_backend
             for receipt in pages:
                 if receipt['finalIncluded'] and receipt['outputPage'] <= len(previews):
                     page = next(item for item in spec['pages'] if item['originalPage'] == receipt['originalPage'])
@@ -155,8 +212,11 @@ class Runner:
             self.request('PUT', spec['uploadOutputUrl'], content=Path(compiled['pptx']).read_bytes(),
                 headers={'Content-Type': 'application/vnd.openxmlformats-officedocument.presentationml.presentation'})
             output_uploaded = True
-        result = dict(workerId=self.config.worker_id, renderBackend=render_backend,
-                      outputUploaded=output_uploaded, pages=pages, keyMetrics=pool.drain())
+        result = dict(workerId=self.config.worker_id, leaseId=spec.get('leaseId'), renderBackend=render_backend,
+                      outputUploaded=output_uploaded, pages=pages, keyMetrics=pool.peek())
         atomic_json(root / 'result.json', result)
-        self.request('POST', endpoint + '/complete', json=result)
+        try:
+            self.request('POST', endpoint + '/complete', json=result)
+        finally:
+            pool.drain()
         return result
