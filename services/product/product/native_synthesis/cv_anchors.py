@@ -837,9 +837,7 @@ def extract_deck_master_and_theme(
             # 1. Raw cross-slide pixel agreement (catches static waves/mountains/grids; exclude interior fg_masks!)
             raw_med = np.median(stack_f32, axis=0)
             raw_agree = np.abs(stack_f32 - raw_med[None, ...]).max(axis=-1) <= 6.5
-            interior_band = np.zeros((h, w), dtype=bool)
-            interior_band[int(0.12 * h):int(0.88 * h), :] = True
-            raw_agree &= ~( (~unmasked_stack) & interior_band[None, ...] )
+            raw_agree &= unmasked_stack
             raw_agree_cnt = raw_agree.sum(axis=0)
 
             # 2. Unmasked clean background samples (recovers background behind cards where >=2 siblings expose it)
@@ -922,7 +920,11 @@ def extract_deck_master_and_theme(
             scenic_or_textured = (delta_e_cie2000(master_lab, smooth_f_lab) >= 5.0) | (std5_m >= 2.8)
             static_master_mask = (raw_agree_cnt >= min_static_agree) & scenic_or_textured
             if master_logo_bbox is not None:
-                static_master_mask &= ~_box_mask(master_logo_bbox, h, w, pad=6)
+                logo_mask = _box_mask(master_logo_bbox, h, w, pad=12)
+                static_master_mask &= ~logo_mask
+                master_valid_mask &= ~logo_mask
+                field, _, _, _, _ = _estimate_canvas_field_lab(master_plate, excluded_mask=~master_valid_mask)
+                master_plate[logo_mask] = np.clip(np.rint(field[logo_mask]), 0, 255).astype(np.uint8)
 
             plate_path_str: str | None = None
             static_path_str: str | None = None

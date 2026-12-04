@@ -692,6 +692,7 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
     measured = state['measured']
     # Only reuse vectors whose source specification and extracted placement are unchanged.
     base_specs = {a.id: a.model_dump() for a in base['measured']['blueprint'].visual_assets}
+    expected_specs = dict(base_specs)
     current_specs = {a.id: a.model_dump() for a in measured['blueprint'].visual_assets}
     base_assets = {a['id']: a for a in base['asset_bundle'].assets}
     patched_ids = set(page.get('_review_modified_ids', ()))
@@ -702,10 +703,11 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
             if (asset.get('is_svg_vector') and asset['id'] not in patched_ids
                     and candidate_specs.get(asset['id']) == current_specs.get(asset['id'])):
                 base_assets[asset['id']] = asset
+                expected_specs[asset['id']] = candidate_specs.get(asset['id'])
     for index, asset in enumerate(state['asset_bundle'].assets):
         original = base_assets.get(asset['id'])
         if (asset['id'] in patched_ids or not original or asset.get('is_svg_vector') or not original.get('is_svg_vector')
-                or base_specs.get(asset['id']) != current_specs.get(asset['id'])
+                or expected_specs.get(asset['id']) != current_specs.get(asset['id'])
                 or original.get('bbox') != asset.get('bbox')):
             continue
         path = wdir / original['path']

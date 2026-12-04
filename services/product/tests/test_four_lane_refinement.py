@@ -630,7 +630,8 @@ def test_staging_svg_pair_and_stale_cleanup(tmp_path, monkeypatch):
     assert not (tmp_path/'pass2/icon.svg').exists()
 
 
-def test_hybrid_prefers_unchanged_verified_vector(tmp_path, monkeypatch):
+@pytest.mark.parametrize('candidate_kind', ['base', 'new', 'updated', 'unverified'])
+def test_hybrid_prefers_unchanged_verified_vector(tmp_path, monkeypatch, candidate_kind):
     import copy
     import pytest
     from product.native_synthesis import pipeline
@@ -650,13 +651,24 @@ def test_hybrid_prefers_unchanged_verified_vector(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, 'refresh_clean_background_incremental', stop)
     page = dict(pass1_state=base, work_dir=tmp_path, ocr_data={}, source_rgb=np.zeros((30, 30, 3)),
                 donor_paths=[], layer_dir=None, lama_client=None, anchor_pack=None, masks=None)
+    if candidate_kind != 'base':
+        candidate = copy.deepcopy(base)
+        page['_verified_candidate_state'] = candidate
+        base['asset_bundle'] = AssetBundle(assets=[])
+        if candidate_kind == 'new':
+            base['measured'] = dict(blueprint=NativeSlideBlueprint())
+        else:
+            base['measured'] = copy.deepcopy(measured)
+            base['measured']['blueprint'].visual_assets[0].bbox = [1, 1, 18, 18]
+        if candidate_kind == 'unverified':
+            candidate['measured']['blueprint'].visual_assets[0].bbox = [2, 2, 16, 16]
     for modified in (False, True):
         raster = dict(asset, path='raster.png', is_svg_vector=False)
         state = dict(measured=copy.deepcopy(measured), asset_bundle=AssetBundle(assets=[raster]))
         page['_review_modified_ids'] = {'icon'} if modified else set()
         with pytest.raises(StopBeforeRendering):
             pipeline._stage_verified_subset(page, state, 1)
-        assert state['asset_bundle'].assets[0]['is_svg_vector'] is (not modified)
+        assert state['asset_bundle'].assets[0]['is_svg_vector'] is (not modified and candidate_kind != 'unverified')
 
 
 def test_kpi_lock():
@@ -693,3 +705,15 @@ def test_domain_ocr_correction():
     assert _correct_domain_ocr("2026年5—9月累计A1质检") == "2026年5—9月累计AI质检"
     assert _correct_domain_ocr("全量A1") == "全量AI"
     assert _correct_domain_ocr("XA1质检 A123 A1") == "XA1质检 A123 A1"
+
+
+@pytest.mark.parametrize('locked', [False, True])
+def test_kpi_font_lock_and_paragraph_sync(locked):
+    plan = NativeSlideBlueprint(shapes=[dict(id='a', role='card', bbox=[0, 0, 300, 200]), dict(id='b', role='card', bbox=[320, 0, 300, 200])])
+    small = node('a1', '3000+', [20, 20, 70, 60], 15)
+    small['paragraphs'] = [{'font': {'size_pt': 15}, 'runs': [{'text': '3000+', 'font': {'size_pt': 15}}]}]
+    measured = dict(blueprint=plan, text_nodes=[small, node('b1', '82%', [340, 20, 160, 60], 48)], _locked_fields={'a1': {'font_size'}} if locked else {})
+    sm._lock_sibling_kpis(measured, (640, 240))
+    assert (small['font']['size_pt'] == 15) if locked else (small['font']['size_pt'] > 15)
+    assert small['paragraphs'][0]['font']['size_pt'] == small['font']['size_pt']
+    assert small['paragraphs'][0]['runs'][0]['font']['size_pt'] == small['font']['size_pt']

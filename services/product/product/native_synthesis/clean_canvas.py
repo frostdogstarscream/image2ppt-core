@@ -617,7 +617,10 @@ def _try_donor_fill(
                 dc = cand_d[y0:y0 + bh, x0:x0 + bw].astype(np.float32)
                 off_dc = np.median(d0[comp_sub] - dc[comp_sub], axis=0)
                 agree_p90 = float(np.percentile(np.abs((dc[comp_sub] + off_dc[None, :]) - d0[comp_sub]).mean(axis=1), 90))
-                if agree_p90 <= 6.0:
+                agree_p99 = float(np.percentile(np.abs((dc[comp_sub] + off_dc[None, :]) - d0[comp_sub]).mean(axis=1), 99))
+                if (agree_p90 <= 6.0 and agree_p99 <= 10.0
+                        and _consistent_donor_interior(matching[0][1], comp, ring, (x0, y0, bw, bh))
+                        and _consistent_donor_interior(cand_d, comp, ring, (x0, y0, bw, bh))):
                     med_patch = np.clip(np.rint(0.5 * (d0 + dc + off_dc[None, None, :])), 0, 255).astype(np.uint8)
                     full_d = matching[0][1].copy()
                     full_d[y0:y0 + bh, x0:x0 + bw] = med_patch
@@ -1319,11 +1322,24 @@ def build_clean_background(
         ax, ay, aw, ah = map(round, asset['bbox'])
         if aw <= 0 or ah <= 0:
             continue
-        alpha = np.ones((ah, aw), dtype=bool)
+        alpha = None
         path = out_root / (asset.get('path') or '')
-        if path.is_file():
-            with Image.open(path) as png:
-                alpha = np.asarray(png.convert('RGBA').getchannel('A').resize((aw, ah))) >= 12
+        try:
+            if path.is_file():
+                with Image.open(path) as png:
+                    alpha = np.asarray(png.convert('RGBA').getchannel('A').resize((aw, ah))) >= 12
+        except (OSError, ValueError):
+            pass
+        if alpha is None:
+            for mask_key in ('cutout_mask', 'alpha_mask'):
+                stored_mask = asset.get(mask_key)
+                if stored_mask is not None:
+                    stored_mask = np.asarray(stored_mask)
+                    if stored_mask.shape == (ah, aw):
+                        alpha = stored_mask if stored_mask.dtype == bool else stored_mask >= 12
+                        break
+        if alpha is None:
+            continue
         support = np.zeros_like(erase_mask)
         bx, by, ex, ey = max(0, ax), max(0, ay), min(w, ax + aw), min(h, ay + ah)
         if bx < ex and by < ey:

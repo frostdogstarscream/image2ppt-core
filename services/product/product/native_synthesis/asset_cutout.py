@@ -12,7 +12,6 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from . import svg_vectorizer
 from ..contracts import Shape
 from ..materialize import digest
 from ..recovery.vector_icons import try_vectorize_monochrome_icon
@@ -3547,6 +3546,7 @@ def extract_visual_assets(
             candidates.append(dict(id='shell_' + shape.id, bbox=box, kind='badge',
                                    erase_text_bboxes=[b for b in editable_boxes if _inter_area_box(b, box) > 0]))
     try:
+        from . import svg_vectorizer
         vec_results = svg_vectorizer.try_vectorize_assets(source_rgb, candidates, ocr_lines, save_dir / 'vectorized', cache_dir=out_root / 'cache')
     except Exception:
         # Optional inference must never interrupt the established bitmap path.
