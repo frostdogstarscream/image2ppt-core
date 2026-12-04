@@ -66,7 +66,7 @@ def _order_visible_text(nodes, groups, assets):
                 continue
             x, y, w, h = shape['bbox']
             overlap = max(0, min(x+w, tx+tw)-max(x, tx))*max(0, min(y+h, ty+th)-max(y, ty))
-            if overlap >= .2 * tw * th:
+            if overlap >= .18 * tw * th:
                 edges.add((shape['id'], text['id']))
             if backing is not None and backing['id'] != shape['id']:
                 bx, by, bw, bh = backing['bbox']
@@ -74,6 +74,12 @@ def _order_visible_text(nodes, groups, assets):
                 if backing_overlap >= .5 * bw * bh and shape['z'] > backing['z']:
                     edges.add((shape['id'], backing['id']))
         for asset in assets:
+            image = by_id.get(asset['id'])
+            if image is not None and asset.get('asset_kind') != 'photo' and (asset['id'].startswith(('shell_', 'va_solid_')) or asset.get('is_hollow_ring') or asset.get('mode') == 'solid_core_png' or 'solid-core' in str(asset.get('description', '')).lower()):
+                x, y, w, h = image['bbox']
+                overlap = max(0, min(x+w, tx+tw)-max(x, tx))*max(0, min(y+h, ty+th)-max(y, ty))
+                if overlap >= .18 * tw * th:
+                    edges.add((image['id'], text['id']))
             if asset.get('is_hollow_ring') and asset['id'] in by_id and _is_text_in_asset_cavity(text, asset):
                 edges.add((asset['id'], text['id']))
     def arrange(parent):
@@ -1017,15 +1023,21 @@ def synthesize_slide_ir(
         for paragraph in t_node.get('paragraphs', []):
             if paragraph.get('bullet'):
                 prefix = re.match(r'^\s*(?:(?:[\u25aa\u2022\u25cf\u25c6]\s*)|(?:-\s+))+', paragraph.get('text', ''))
-                if prefix:
+                if prefix and paragraph['text'][prefix.end():].strip():
                     count = prefix.end()
                     paragraph['text'] = paragraph['text'][count:]
                     for run in paragraph.get('runs', []):
                         removed = min(count, len(run.get('text', '')))
                         run['text'] = run.get('text', '')[removed:]
                         count -= removed
+                    if 'runs' in paragraph:
+                        paragraph['runs'] = [r for r in paragraph['runs'] if r.get('text')]
+                        if not paragraph['runs']:
+                            paragraph.pop('runs')
         if t_node.get('paragraphs'):
             t_node['text'] = '\n'.join(p['text'] for p in t_node['paragraphs'])
+        if ev_text != t_node['text'] and not t_node.get('text_override_reason'):
+            t_node['text_override_reason'] = str(tn.get('text_override_reason') or 'native_bullet_prefix_strip')
         ir_nodes.append(t_node)
         z_seq += 1
         return tn['id']

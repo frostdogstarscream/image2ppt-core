@@ -88,7 +88,7 @@ class Runner:
     def _reconstruct(self, source, directory, spec):
         from ..native_synthesis.pipeline import reconstruct_page_native, reconstruct_deck_native
         model = spec.get('modelConfig', {})
-        if model.get('runVlmReview', False) or self.config.render_backend == 'office_com':
+        if model.get('runVlmReview', False) or resolve_render_backend(self.config.render_backend) != 'preview':
             result = reconstruct_deck_native([source], directory / 'synthesis',
                 canonical_16_9=None, run_vlm_review=model.get('runVlmReview', False),
                 use_matting=model.get('useMatting', True))
@@ -109,11 +109,15 @@ class Runner:
             raise ValueError('Untrusted backend origin')
         root = self.config.work_root.resolve() / spec['jobKey']
         root.mkdir(parents=True, exist_ok=True)
+        execution_spec = {k: v for k, v in spec.items() if k not in ('leaseId', 'leaseExpiresAt', 'maxAttempts')}
+        execution_spec['configuredRenderBackend'] = self.config.render_backend
+        spec_digest = hashlib.sha256(json.dumps(execution_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         if (root / 'result.json').is_file():
             result = json.loads((root / 'result.json').read_text('utf-8'))
-            result['leaseId'] = spec.get('leaseId')
-            self.request('POST', '/ppt/internal/worker/jobs/' + spec['jobKey'] + '/complete', json=result)
-            return result
+            if result.get('specDigest') == spec_digest:
+                result['leaseId'] = spec.get('leaseId')
+                self.request('POST', '/ppt/internal/worker/jobs/' + spec['jobKey'] + '/complete', json=result)
+                return result
         pool = KeyPool(spec)
         pages = []
         irs = []
@@ -137,12 +141,16 @@ class Runner:
                     ir = reuse()
                 else:
                     source_file = directory / 'source-image'
-                    source_bytes = source_file.read_bytes() if source_file.is_file() else self.request('GET', page['sourceUrl']).content
+                    source_meta = directory / 'source-meta.json'
+                    saved_source = json.loads(source_meta.read_text('utf-8')) if source_meta.is_file() else {}
+                    source_bytes = source_file.read_bytes() if source_file.is_file() and saved_source.get('sourceUrl') == page['sourceUrl'] else self.request('GET', page['sourceUrl']).content
+                    atomic_bytes(source_file, source_bytes)
+                    atomic_json(source_meta, {'sourceUrl': page['sourceUrl']})
                     source_sha = hashlib.sha256(source_bytes).hexdigest()
                     checkpoint = directory / 'checkpoint-done.json'
                     bundle = directory / 'bundle.zip'
                     saved = json.loads(checkpoint.read_text('utf-8')) if checkpoint.exists() else {}
-                    if saved.get('source_sha256') == source_sha and bundle.is_file():
+                    if saved.get('source_sha256') == source_sha and saved.get('specDigest') == spec_digest and bundle.is_file():
                         try:
                             ir = unpack_page_bundle(bundle, directory / 'restored')
                         except (ValueError, OSError):
@@ -165,7 +173,7 @@ class Runner:
                     self.request('PUT', page['uploadBundleUrl'], content=bundle.read_bytes(),
                                  headers={'Content-Type': 'application/octet-stream'})
                     receipt.update(attemptStatus='SUCCESS', bundleUploaded=True)
-                    atomic_json(checkpoint, {'source_sha256': source_sha, 'ir_path': str(ir)})
+                    atomic_json(checkpoint, {'source_sha256': source_sha, 'specDigest': spec_digest, 'ir_path': str(ir)})
             except Exception as exc:
                 if not page['regenerate']:
                     raise RuntimeError('Required reused page unavailable') from exc
@@ -212,7 +220,7 @@ class Runner:
             self.request('PUT', spec['uploadOutputUrl'], content=Path(compiled['pptx']).read_bytes(),
                 headers={'Content-Type': 'application/vnd.openxmlformats-officedocument.presentationml.presentation'})
             output_uploaded = True
-        result = dict(workerId=self.config.worker_id, leaseId=spec.get('leaseId'), renderBackend=render_backend,
+        result = dict(specDigest=spec_digest, workerId=self.config.worker_id, leaseId=spec.get('leaseId'), renderBackend=render_backend,
                       outputUploaded=output_uploaded, pages=pages, keyMetrics=pool.peek())
         atomic_json(root / 'result.json', result)
         try:

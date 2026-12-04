@@ -54,6 +54,53 @@ def test_svg_sidecar_bundle_roundtrip(tmp_path):
     assert (restored.parent / asset['path']).with_suffix('.svg').read_bytes() == vector.read_bytes()
 
 
+def test_lease_handoff_refreshes_source_and_uploads(tmp_path):
+    job = spec(count=1)
+    client, calls, uploads, _ = backend(tmp_path, job)
+    runner = Runner(Config(token='test-worker-secret', work_root=tmp_path/'jobs', render_backend='preview'),
+                    client, lambda source, directory, spec: fixture_ir(directory/'fresh'))
+    first = runner.run(job)
+    job['leaseId'] = 'replacement'
+    job['pages'][0]['sourceUrl'] += '-refreshed'
+    job['uploadOutputUrl'] += '-refreshed'
+    second = runner.run(job)
+    assert first['specDigest'] != second['specDigest']
+    assert any(url.endswith(job['pages'][0]['sourceUrl']) for url in calls)
+    assert any(url.endswith(job['uploadOutputUrl']) for url in uploads)
+
+
+def test_expired_lease_keeps_checkpoint_without_attempt(tmp_path):
+    job = spec(count=1)
+    job.update(leaseId='expired', leaseExpiresAt=1)
+    client, calls, _, _ = backend(tmp_path, job)
+    config = Config(token='test-worker-secret', work_root=tmp_path/'jobs', mode='push', render_backend='preview')
+    worker = NativeWorker(config, Runner(config, client))
+    worker.submit(job)
+    checkpoint = config.work_root/job['jobKey']/'checkpoint'
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint.write_text('retain')
+    worker.tick()
+    with worker.connect() as connection:
+        assert connection.execute('SELECT attempt_count FROM jobs').fetchone()[0] == 0
+    assert checkpoint.exists()
+    assert not calls
+
+
+def test_disabled_svg_sidecar_not_bundled_or_compiled(tmp_path):
+    path = fixture_ir(tmp_path/'original')
+    (path.parent/'photo.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>')
+    ir = json.loads(path.read_text())
+    ir['assets'][0]['is_svg_vector'] = False
+    atomic_json(path, ir)
+    bundle = tmp_path/'bundle.zip'
+    pack_page_bundle(path.parent, path, bundle)
+    with zipfile.ZipFile(bundle) as archive:
+        assert not any(name.endswith('.svg') for name in archive.namelist())
+    compiled = compile_slide_irs([path], tmp_path/'compiled')
+    with zipfile.ZipFile(compiled['pptx']) as archive:
+        assert not any(name.endswith('.svg') for name in archive.namelist())
+
+
 def test_bundle_roundtrip_and_zip_slip(tmp_path):
     original = fixture_ir(tmp_path / 'old')
     bundle = tmp_path / 'bundle.zip'
@@ -126,7 +173,9 @@ def test_checkpoint_resume(tmp_path):
     page = root / '100-v1/page-01'
     ir = fixture_ir(page)
     pack_page_bundle(page, ir, page / 'bundle.zip')
-    atomic_json(page / 'checkpoint-done.json', {'source_sha256': hashlib.sha256(source).hexdigest()})
+    execution_spec = dict(job, configuredRenderBackend='preview')
+    spec_digest = hashlib.sha256(json.dumps(execution_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    atomic_json(page / 'checkpoint-done.json', {'source_sha256': hashlib.sha256(source).hexdigest(), 'specDigest': spec_digest})
     reconstructed = []
 
     def reconstruct(source, directory, job):

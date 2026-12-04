@@ -1193,11 +1193,15 @@ def build_clean_background(
 
     excluded_owners = np.zeros((h, w), dtype=bool)
     for asset in extracted_assets:
-        if confirmed_asset_ids is None or asset['id'] in confirmed_asset_ids:
-            _mask_bbox(excluded_owners, asset['bbox'], pad=12)
+        ub = asset_u_boxes.get(asset['id'], asset['bbox'])
+        if asset.get('asset_kind') == 'logo' or any(a.id == asset['id'] and a.asset_kind == 'logo' for a in blueprint.visual_assets):
+            _mask_bbox(excluded_owners, ub, pad=16)
+        elif (confirmed_asset_ids is None or asset['id'] in confirmed_asset_ids) and (ub[1] <= .14*h or (ub[1] >= .72*h and ub[1]+ub[3] >= .75*h)):
+            _mask_bbox(excluded_owners, ub, pad=12)
     for shape in blueprint.shapes:
-        if shape.id not in shells and (shape.bbox[1] <= .14*h or shape.bbox[1] >= .85*h):
-            _mask_bbox(excluded_owners, shape.bbox, pad=12)
+        ub = shape_u_boxes.get(shape.id, shape.bbox)
+        if shape.id not in shells and (ub[1] <= .14*h or (ub[1] >= .72*h and ub[1]+ub[3] >= .75*h)):
+            _mask_bbox(excluded_owners, ub, pad=12)
     if static_master is not None:
         static_master = static_master.copy() & ~excluded_owners
     if master_valid is not None:

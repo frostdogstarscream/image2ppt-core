@@ -5,6 +5,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 import math
 import shutil
+try:
+    from . import svg_vectorizer
+except ImportError:
+    svg_vectorizer = None
+
 from pathlib import Path
 from statistics import median
 
@@ -3478,7 +3483,10 @@ def extract_visual_assets(
                 sb = _union_box(sb, anchor_by_id[mid].source_bbox)
         return sb
 
-    def _suppress_icon_duplicate_texts(icon_box: Sequence[float]) -> None:
+    icon_text_owners = {}
+    initial_suppressed_text_ids = set(suppressed_text_ids)
+
+    def _suppress_icon_duplicate_texts(icon_box: Sequence[float], asset_id: str) -> None:
         for tb in work_bp.text_blocks:
             t_txt = str(tb.explicit_text or '').strip()
             if not t_txt and tb.ocr_ids:
@@ -3491,6 +3499,7 @@ def extract_visual_assets(
                 and not _is_multi_cjk_word(t_txt)
                 and _inter_area_box(tb.bbox, icon_box) >= 0.45 * max(1.0, tb.bbox[2] * tb.bbox[3])
             ):
+                icon_text_owners.setdefault(tb.id, set()).add(asset_id)
                 if tb.id not in suppressed_text_ids:
                     suppressed_text_ids.append(tb.id)
 
@@ -3553,7 +3562,6 @@ def extract_visual_assets(
             candidates.append(dict(id='shell_' + shape.id, bbox=box, kind='badge',
                                    erase_text_bboxes=[b for b in editable_boxes if _inter_area_box(b, box) > 0]))
     try:
-        from . import svg_vectorizer
         vec_results = svg_vectorizer.try_vectorize_assets(source_rgb, candidates, ocr_lines, save_dir / 'vectorized', cache_dir=out_root / 'cache')
     except Exception:
         # Optional inference must never interrupt the established bitmap path.
@@ -4204,7 +4212,7 @@ def extract_visual_assets(
                         if p_sh.id not in suppressed_shape_ids:
                             suppressed_shape_ids.append(p_sh.id)
                         handled_shape_widgets.add(p_sh.id)
-                        _suppress_icon_duplicate_texts([float(fx), float(fy), float(fw), float(fh)])
+                        _suppress_icon_duplicate_texts([float(fx), float(fy), float(fw), float(fh)], va.id)
                         extracted_icon_boxes.append([float(fx), float(fy), float(fw), float(fh)])
                         quality_by_id[va.id] = {**gate_report, **sc_meta, 'mode': 'solid_badge_fallback'}
                         extracted_assets.append(
@@ -4265,7 +4273,7 @@ def extract_visual_assets(
                     accept_sc = ((res_ic is None) or explicit_solid_patch or prefer_solid_hint or int(sc_meta.get('raw_cut_edge_px', 0)) < (raw_cut_c if res_ic else 999)) and not _is_displaced_icon_scrap((sx_f, sy_f, sw_f, sh_f), base_box)
                     if accept_sc:
                         Image.fromarray(sc_rgba).save(png_path)
-                        _suppress_icon_duplicate_texts([float(sx_f), float(sy_f), float(sw_f), float(sh_f)])
+                        _suppress_icon_duplicate_texts([float(sx_f), float(sy_f), float(sw_f), float(sh_f)], va.id)
                         extracted_icon_boxes.append([float(sx_f), float(sy_f), float(sw_f), float(sh_f)])
                         quality_by_id[va.id] = {**gate_report, **sc_meta, 'mode': 'solid_core_subwidget'}
                         extracted_assets.append({
@@ -4344,7 +4352,7 @@ def extract_visual_assets(
             rgba, (fx, fy, fw, fh) = _ensure_min_rgba_canvas(rgba, (fx, fy, fw, fh), (w_img, h_img), min_side=14)
             if float((rgba[..., 3] < 8).mean()) >= 0.935:
                 continue
-            _suppress_icon_duplicate_texts([float(fx), float(fy), float(fw), float(fh)])
+            _suppress_icon_duplicate_texts([float(fx), float(fy), float(fw), float(fh)], va.id)
 
             # Optional monochrome custom vectorization (`svec-*`) with strict contrast & `fg_recon_mae <= 5.5` gate
             allow_vec = re_mode not in ('disable_vectorize', 'solid_core_png', 'solid_composite_png')
@@ -4466,7 +4474,7 @@ def extract_visual_assets(
             png_s = save_dir / f'{aid_s}.png'
             Image.fromarray(rgba_s).save(png_s)
             suppressed_shape_ids.append(sh.id)
-            _suppress_icon_duplicate_texts([float(fx_s), float(fy_s), float(fw_s), float(fh_s)])
+            _suppress_icon_duplicate_texts([float(fx_s), float(fy_s), float(fw_s), float(fh_s)], aid_s)
             quality_by_id[aid_s] = {**sc_m, 'mode': 'standalone_shape_solid_fallback', 'replaced_shape_id': sh.id}
             extracted_assets.append({
                 'id': aid_s,
@@ -4508,6 +4516,7 @@ def extract_visual_assets(
     # Compare the actual alpha extents against the other instances before publishing.
     if not icons_finalized:
         finalize_icon_boxes()
+    initial_shells = set(shells)
     for shape in work_bp.shapes:
         aid = 'shell_' + shape.id
         if aid in vec_results:
@@ -4529,15 +4538,24 @@ def extract_visual_assets(
         if np.mean(alpha < 8) >= .94 or not np.any(alpha == 255):
             ys, xs = np.where(alpha >= 8)
             if not xs.size:
+                file.unlink(missing_ok=True)
+                file.with_suffix('.svg').unlink(missing_ok=True)
+                asset.pop('svg_path', None)
                 continue
             left, top, right, bottom = xs.min(), ys.min(), xs.max()+1, ys.max()+1
             if min(right-left, bottom-top) < 14:
+                file.unlink(missing_ok=True)
+                file.with_suffix('.svg').unlink(missing_ok=True)
+                asset.pop('svg_path', None)
                 continue
             crop = rgba[top:bottom, left:right].copy()
             if np.mean(crop[..., 3] < 8) >= .94 or not np.any(crop[..., 3] == 255):
                 x, y, w, h = map(round, asset['bbox'])
                 local = source_rgb[max(0, y-2):min(h_img, y+h+2), max(0, x-2):min(w_img, x+w+2)]
                 if not local.size:
+                    file.unlink(missing_ok=True)
+                    file.with_suffix('.svg').unlink(missing_ok=True)
+                    asset.pop('svg_path', None)
                     continue
                 backdrop = np.median(np.concatenate((local[0], local[-1], local[:, 0], local[:, -1])), axis=0)
                 opacity = crop[..., 3:4].astype(np.float32) / 255
@@ -4549,10 +4567,14 @@ def extract_visual_assets(
             asset['bbox'] = [x+left*w/rgba.shape[1], y+top*h/rgba.shape[0], (right-left)*w/rgba.shape[1], (bottom-top)*h/rgba.shape[0]]
             Image.fromarray(crop).save(file)
             asset['is_svg_vector'] = False
+            file.with_suffix('.svg').unlink(missing_ok=True)
+            asset.pop('svg_path', None)
             asset['sha256'] = digest(file)
         safe_assets.append(asset)
     dropped_ids = {a['id'] for a in extracted_assets} - {a['id'] for a in safe_assets}
     suppressed_shape_ids = [sid for sid in suppressed_shape_ids if 'shell_' + sid not in dropped_ids and 'va_solid_' + sid not in dropped_ids]
+    shells.update(sid for sid in initial_shells if 'shell_' + sid in dropped_ids)
+    suppressed_text_ids = [tid for tid in suppressed_text_ids if tid in initial_suppressed_text_ids or not icon_text_owners.get(tid) or not icon_text_owners[tid].issubset(dropped_ids)]
     extracted_assets = safe_assets
     for asset in extracted_assets:
         if asset.get('is_hollow_ring'):

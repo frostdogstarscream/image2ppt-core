@@ -6205,7 +6205,19 @@ def _finalize_layout(
         x, y, w, h = node['bbox']
         if text.isdigit() and 1 <= len(text) <= 3 and (y >= .85 * slide_size[1] or (y <= .14 * slide_size[1] and (x <= .14 * slide_size[0] or x >= .85 * slide_size[0]))):
             width = max(w, 2.2 * node['font']['size_pt'] * 96 / 72)
-            node['bbox'] = [min(x, slide_size[0] - width), y, width, h]
+            alignment = node.get('align', 'left')
+            factor = .5 if alignment == 'center' else 1 if alignment == 'right' else 0
+            width = min(width, slide_size[0])
+            for neighbor in text_nodes:
+                if neighbor is node:
+                    continue
+                nx, ny, nw, nh = neighbor['bbox']
+                if min(y+h, ny+nh) > max(y, ny):
+                    if nx >= x+w and factor < 1:
+                        width = min(width, w + (nx-x-w)/(1-factor))
+                    elif nx+nw <= x and factor > 0:
+                        width = min(width, w + (x-nx-nw)/factor)
+            node['bbox'] = [max(0, min(x-factor*(width-w), slide_size[0]-width)), y, width, h]
             node['wrap'] = False
     measured['text_styles'] = _sync_text_styles_dict(text_nodes)
     return measured

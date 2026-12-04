@@ -26,7 +26,9 @@ def _tag(element):
 
 def _bounds(element, ids, seen=()):
     tag = _tag(element)
-    number = lambda key, default=0: float(re.findall(NUM, str(element.get(key, default)))[0])
+    def number(key, default=0):
+        matches = re.findall(NUM, str(element.get(key, default)))
+        return float(matches[0]) if matches else float(default)
     points = []
     if tag == 'use':
         ref = element.get('href', element.get('{http://www.w3.org/1999/xlink}href', '')).lstrip('#')
@@ -88,6 +90,8 @@ def _bounds(element, ids, seen=()):
     points = np.array(points)
     for name, args in reversed(re.findall(r'(\w+)\(([^)]*)\)', element.get('transform',''))):
         values = list(map(float,re.findall(NUM,args)))
+        if (name in ('translate', 'scale') and not values) or (name == 'matrix' and len(values) != 6):
+            raise ValueError('Invalid transform arguments')
         if name == 'translate': points += [values[0],values[1] if len(values)>1 else 0]
         elif name == 'scale': points *= [values[0],values[1] if len(values)>1 else values[0]]
         elif name == 'matrix':
@@ -127,12 +131,14 @@ def clean_and_deletter_svg(svg: str, erase_text_bboxes=(), source_crop=None) -> 
             return len(color) == 3 and np.max(np.abs(np.array(color) - backdrop)) <= 12
         except ValueError:
             return False
-    def visit(parent):
+    def visit(parent, transforms=''):
         nonlocal seen_fg
         for child in list(parent):
             tag = _tag(child)
             if tag == 'defs': continue
-            box = _bounds(child,ids)
+            transformed = deepcopy(child)
+            transformed.set('transform', transforms + ' ' + child.get('transform', ''))
+            box = _bounds(transformed,ids)
             area = max(0,(box[2]-box[0])*(box[3]-box[1])) if box else 0
             named_bg = False
             edges = sum([box[0]<=vx+2,box[1]<=vy+2,box[2]>=vx+vw-2,box[3]>=vy+vh-2]) if box else 0
@@ -142,7 +148,7 @@ def clean_and_deletter_svg(svg: str, erase_text_bboxes=(), source_crop=None) -> 
             if named_bg or background or lettering or glyph:
                 parent.remove(child)
             else:
-                visit(child)
+                visit(child, transforms + ' ' + child.get('transform', ''))
                 if tag == 'g' and len(child) == 0:
                     parent.remove(child)
                 if box and tag in ('path','rect','circle','ellipse','polygon','polyline','use'):
@@ -278,5 +284,5 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
             out_dir.mkdir(parents=True,exist_ok=True); png=out_dir/f"{c['id']}.png"; vector=png.with_suffix('.svg')
             Image.fromarray(rgba).save(png); vector.write_text(svg,encoding='utf-8')
             result[c['id']]=dict(id=c['id'],png_path=png,svg_path=vector,bbox=[x,y,w,h],rgba=rgba,mae=mae,custom_paths=None)
-        except (ValueError,ET.ParseError,RuntimeError,OSError): continue
+        except (ValueError,IndexError,ET.ParseError,RuntimeError,OSError): continue
     return result

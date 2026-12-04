@@ -33,8 +33,29 @@ def compile_slide_irs(ir_paths: list[str | Path], output_dir: str | Path) -> dic
     compile_dir.mkdir(parents=True, exist_ok=True)
 
     try:
+        compiler_irs = []
+        for index, original in enumerate(resolved_irs):
+            ir = json.loads(Path(original).read_text('utf-8-sig'))
+            if any('is_svg_vector' in asset for asset in ir.get('assets', [])):
+                # Product transport metadata is not part of the fixed SlideIR schema.
+                normalized_dir = compile_dir / f'normalized-{index}'
+                normalized_dir.mkdir()
+                for asset_index, asset in enumerate(ir.get('assets', [])):
+                    asset.pop('is_svg_vector', None)
+                    asset_source = Path(original).parent / asset['path']
+                    asset['path'] = f'asset-{asset_index}{asset_source.suffix}'
+                    shutil.copy2(asset_source, normalized_dir / asset['path'])
+                if ir.get('source_image'):
+                    source = Path(original).parent / ir['source_image']
+                    ir['source_image'] = 'source' + source.suffix
+                    shutil.copy2(source, normalized_dir / ir['source_image'])
+                normalized = normalized_dir / 'slideir.json'
+                normalized.write_text(json.dumps(ir), encoding='utf-8')
+                compiler_irs.append(str(normalized))
+            else:
+                compiler_irs.append(original)
         manifest_file = compile_dir / 'input-irs.json'
-        manifest_file.write_text(json.dumps(resolved_irs, indent=2), encoding='utf-8')
+        manifest_file.write_text(json.dumps(compiler_irs, indent=2), encoding='utf-8')
         cmd = [str(node), str(ROOT / 'services/product/compose_objects.mjs'), str(manifest_file), str(compile_dir)]
         with (compile_dir / 'compiler.stdout').open('w', encoding='utf-8') as out_f, (compile_dir / 'compiler.stderr').open('w', encoding='utf-8') as err_f:
             res = subprocess.run(
@@ -95,18 +116,20 @@ def render_pptx_slides_once(
                 raise RuntimeError('LibreOffice unavailable')
             out_root.mkdir(parents=True, exist_ok=True)
             profile = (out_root / ('profile-' + uuid4().hex)).resolve()
-            subprocess.run([executable, '-env:UserInstallation=' + profile.as_uri(), '--headless',
-                            '--convert-to', 'pdf', '--outdir', str(out_root.resolve()),
-                            str(Path(pptx_path).resolve())], check=True, timeout=180)
-            rendered = []
-            with fitz.open(out_root / (Path(pptx_path).stem + '.pdf')) as document:
-                if len(document) != len(ir_paths):
-                    raise ValueError('Rendered slide count mismatch')
-                for index, page in enumerate(document, 1):
-                    destination = out_root / f'page-{index:02d}-before.png'
-                    page.get_pixmap(matrix=fitz.Matrix(2, 2)).save(destination)
-                    rendered.append(destination)
-            shutil.rmtree(profile, ignore_errors=True)
+            try:
+                subprocess.run([executable, '-env:UserInstallation=' + profile.as_uri(), '--headless',
+                                '--convert-to', 'pdf', '--outdir', str(out_root.resolve()),
+                                str(Path(pptx_path).resolve())], check=True, timeout=180)
+                rendered = []
+                with fitz.open(out_root / (Path(pptx_path).stem + '.pdf')) as document:
+                    if len(document) != len(ir_paths):
+                        raise ValueError('Rendered slide count mismatch')
+                    for index, page in enumerate(document, 1):
+                        destination = out_root / f'page-{index:02d}-before.png'
+                        page.get_pixmap(matrix=fitz.Matrix(2, 2)).save(destination)
+                        rendered.append(destination)
+            finally:
+                shutil.rmtree(profile, ignore_errors=True)
             return rendered
         if backend == 'preview':
             raise RuntimeError('Compiler preview rendering selected')
@@ -146,6 +169,7 @@ def attach_svg_blips_to_pptx(pptx_path: Path, ir_paths: list[str | Path]) -> int
     for index, ir_path in enumerate(ir_paths, 1):
         ir_path = Path(ir_path)
         ir = json.loads(ir_path.read_text('utf-8-sig'))
+        disabled_vectors = {asset['id'] for asset in ir.get('assets', []) if asset.get('is_svg_vector') is False}
         assets = {asset['id']: ir_path.parent / asset['path'] for asset in ir.get('assets', [])}
         slide_name = f'ppt/slides/slide{index}.xml'
         rel_name = f'ppt/slides/_rels/slide{index}.xml.rels'
@@ -157,6 +181,7 @@ def attach_svg_blips_to_pptx(pptx_path: Path, ir_paths: list[str | Path]) -> int
         for node in nodes(ir.get('nodes', [])):
             if node.get('type') != 'image': continue
             asset_id = node.get('asset_id', node.get('asset'))
+            if asset_id in disabled_vectors: continue
             png = assets.get(asset_id)
             if png is None or not png.with_suffix('.svg').exists(): continue
             vector = png.with_suffix('.svg').read_bytes()

@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, Header, HTTPException
 from .runner import Runner, validate_spec
@@ -41,8 +41,14 @@ class NativeWorker:
                     connection.execute(f'ALTER TABLE jobs ADD COLUMN {name} {definition}')
             connection.execute("UPDATE jobs SET state='QUEUED' WHERE state='PROCESSING'")
 
+    @contextmanager
     def connect(self):
-        return sqlite3.connect(self.database, timeout=30)
+        connection = sqlite3.connect(self.database, timeout=30)
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def lease_valid(self, key, lease):
         with self.connect() as connection:
@@ -145,7 +151,8 @@ class NativeWorker:
             receipt = json.loads(encoded)
             if receipt.get('failureReportPending'):
                 try:
-                    self.backend('jobs/' + key + '/fail', {k: v for k, v in receipt.items() if k != 'failureReportPending'})
+                    if self.lease_valid(key, receipt.get('leaseId')):
+                        self.backend('jobs/' + key + '/fail', {k: v for k, v in receipt.items() if k != 'failureReportPending'})
                 except Exception:
                     continue
                 receipt.pop('failureReportPending')
@@ -155,7 +162,8 @@ class NativeWorker:
             if self.active_key is not None:
                 return
             connection.execute('BEGIN IMMEDIATE')
-            row = connection.execute("SELECT key, spec, attempt_count, max_attempts, lease_id FROM jobs WHERE state='QUEUED' AND next_retry_at<=? ORDER BY rowid LIMIT 1", (time.time(),)).fetchone()
+            candidates = connection.execute("SELECT key, spec, attempt_count, max_attempts, lease_id FROM jobs WHERE state='QUEUED' AND next_retry_at<=? ORDER BY rowid", (time.time(),)).fetchall()
+            row = next((candidate for candidate in candidates if self.lease_valid(candidate[0], candidate[4])), None)
             if row:
                 connection.execute("UPDATE jobs SET state='PROCESSING', attempt_count=attempt_count+1 WHERE key=?", (row[0],))
                 self.active = 1
@@ -174,7 +182,12 @@ class NativeWorker:
             spec = json.loads(self.cipher.decrypt(encrypted))
             receipt = self.runner.run(spec) or {}
         except Exception:
-            state = 'FAILED' if attempts + 1 >= maximum else 'QUEUED'
+            if not self.lease_valid(key, lease):
+                with self.connect() as connection:
+                    connection.execute("UPDATE jobs SET attempt_count=MAX(0, attempt_count-1) WHERE key=? AND lease_id IS ?", (key, lease))
+                state = 'QUEUED'
+            else:
+                state = 'FAILED' if attempts + 1 >= maximum else 'QUEUED'
             if state == 'FAILED' and self.lease_valid(key, lease):
                 receipt = dict(workerId=self.config.worker_id, leaseId=lease, state='FAILED', failureReason='Worker attempts exhausted')
                 try:

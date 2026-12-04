@@ -41,6 +41,9 @@ def pack_page_bundle(page_work_dir: Path, ir_path: Path, out_zip: Path):
 
     ir = json.loads(ir_path.read_text('utf-8'))
     for asset in ir.get('assets', []):
+        if asset.get('is_svg_vector') is False:
+            asset.pop('svg_path', None)
+            continue
         png = Path(asset['path'])
         if not png.is_absolute():
             png = ir_path.parent / png

@@ -716,7 +716,10 @@ def _quick_interior_fg_mask(src_rgb: np.ndarray, src_lab: np.ndarray, ocr_lines:
         if area < 120:
             continue
         touches_bottom_or_sides = (by + bh >= h - 3) or (bx <= 2 and bx + bw >= w - 3)
-        if touches_bottom_or_sides and by >= int(0.75 * h):
+        interior = src_rgb[by+1:by+bh-1, bx+1:bx+bw-1]
+        flat_banner = bw / max(1, bh) >= 3 and interior.size and np.max(np.std(interior.astype(float), axis=(0, 1))) < 18
+        has_text = fg[by:by+bh, bx:bx+bw].any()
+        if touches_bottom_or_sides and by >= int(0.75 * h) and not (flat_banner or has_text):
             continue
         border_count = sum((bx < 4, by < 4, bx + bw > w - 4, by + bh > h - 4))
         if bw * bh <= (0.88 if border_count < 3 else 0.72) * (w * h):
@@ -861,56 +864,58 @@ def extract_deck_master_and_theme(
 
             # Cross-slide invariant header brand logo detection via connected-component clustering (never quadrant min..max!)
             hdr_h = max(16, int(0.14 * h))
-            hdr_x0 = int(0.62 * w)
-            master_logo_bbox: list[float] | None = None
-            if w - hdr_x0 >= 24:
-                hdr_plate_lab = rgb_to_lab(np.clip(np.rint(raw_med[:hdr_h, hdr_x0:]), 0, 255).astype(np.uint8))
-                bdr_h = np.concatenate([hdr_plate_lab[:2, :].reshape(-1, 3), hdr_plate_lab[:, -2:].reshape(-1, 3)], axis=0)
-                hdr_bg_lab = np.median(bdr_h, axis=0)
-                hdr_fg_agree = (foreground_agree_count[:hdr_h, hdr_x0:] >= min_static_agree) & (
-                    delta_e_cie2000(hdr_plate_lab, hdr_bg_lab) >= 8.5
-                )
-                if int(hdr_fg_agree.sum()) >= 24:
-                    n_lcc, _, st_lcc, _ = cv2.connectedComponentsWithStats(hdr_fg_agree.astype(np.uint8), 8)
-                    lcc_boxes = [
-                        [float(hdr_x0 + st_lcc[k, 0]), float(st_lcc[k, 1]), float(st_lcc[k, 2]), float(st_lcc[k, 3]), float(st_lcc[k, 4])]
-                        for k in range(1, n_lcc)
-                        if int(st_lcc[k, 4]) >= 12
-                    ]
-                    if lcc_boxes:
-                        # Seed from rightmost/largest compact header emblem and merge only CCs within <= 28px gap (max <= 0.28*w)
-                        seed_cc = max(lcc_boxes, key=lambda b: (b[0] + b[2] * 0.5, b[4]))
-                        cluster = [seed_cc[:4]]
-                        changed_c = True
-                        while changed_c:
-                            changed_c = False
-                            ux0_c = min(b[0] for b in cluster)
-                            uy0_c = min(b[1] for b in cluster)
-                            ux1_c = max(b[0] + b[2] for b in cluster)
-                            uy1_c = max(b[1] + b[3] for b in cluster)
-                            for cb_c in lcc_boxes:
-                                bb4 = cb_c[:4]
-                                if bb4 in cluster:
-                                    continue
-                                gx_gap = max(0.0, max(bb4[0] - ux1_c, ux0_c - (bb4[0] + bb4[2])))
-                                gy_gap = max(0.0, max(bb4[1] - uy1_c, uy0_c - (bb4[1] + bb4[3])))
-                                cand_w = max(ux1_c, bb4[0] + bb4[2]) - min(ux0_c, bb4[0])
-                                if gx_gap <= 28.0 and gy_gap <= 18.0 and cand_w <= 0.28 * w:
-                                    cluster.append(bb4)
-                                    changed_c = True
-                        seed_logo = [
-                            min(b[0] for b in cluster),
-                            min(b[1] for b in cluster),
-                            max(b[0] + b[2] for b in cluster) - min(b[0] for b in cluster),
-                            max(b[1] + b[3] for b in cluster) - min(b[1] for b in cluster),
+            master_logo_bbox = None
+            master_logo_boxes = []
+            for hdr_x0, hdr_x1 in ((0, int(.38*w)), (int(.62*w), w)):
+                if hdr_x1 - hdr_x0 >= 24:
+                    hdr_plate_lab = rgb_to_lab(np.clip(np.rint(raw_med[:hdr_h, hdr_x0:hdr_x1]), 0, 255).astype(np.uint8))
+                    bdr_h = np.concatenate([hdr_plate_lab[:2, :].reshape(-1, 3), hdr_plate_lab[:, -2:].reshape(-1, 3)], axis=0)
+                    hdr_bg_lab = np.median(bdr_h, axis=0)
+                    hdr_fg_agree = (foreground_agree_count[:hdr_h, hdr_x0:hdr_x1] >= min_static_agree) & (
+                        delta_e_cie2000(hdr_plate_lab, hdr_bg_lab) >= 8.5
+                    )
+                    if int(hdr_fg_agree.sum()) >= 24:
+                        n_lcc, _, st_lcc, _ = cv2.connectedComponentsWithStats(hdr_fg_agree.astype(np.uint8), 8)
+                        lcc_boxes = [
+                            [float(hdr_x0 + st_lcc[k, 0]), float(st_lcc[k, 1]), float(st_lcc[k, 2]), float(st_lcc[k, 3]), float(st_lcc[k, 4])]
+                            for k in range(1, n_lcc)
+                            if int(st_lcc[k, 4]) >= 12
                         ]
-                        union_boxes = [expand_logo_bbox_cc(aligned_list[idx_m], seed_logo) for idx_m in range(k_cnt)]
-                        ux0 = min(b[0] for b in union_boxes)
-                        uy0 = min(b[1] for b in union_boxes)
-                        ux1 = max(b[0] + b[2] for b in union_boxes)
-                        uy1 = max(b[1] + b[3] for b in union_boxes)
-                        if (ux1 - ux0) <= 0.30 * w:
-                            master_logo_bbox = _clip_box([ux0, uy0, ux1 - ux0, uy1 - uy0], w, h)
+                        if lcc_boxes:
+                            # Seed from rightmost/largest compact header emblem and merge only CCs within <= 28px gap (max <= 0.28*w)
+                            seed_cc = max(lcc_boxes, key=lambda b: (b[0] + b[2] * 0.5, b[4]))
+                            cluster = [seed_cc[:4]]
+                            changed_c = True
+                            while changed_c:
+                                changed_c = False
+                                ux0_c = min(b[0] for b in cluster)
+                                uy0_c = min(b[1] for b in cluster)
+                                ux1_c = max(b[0] + b[2] for b in cluster)
+                                uy1_c = max(b[1] + b[3] for b in cluster)
+                                for cb_c in lcc_boxes:
+                                    bb4 = cb_c[:4]
+                                    if bb4 in cluster:
+                                        continue
+                                    gx_gap = max(0.0, max(bb4[0] - ux1_c, ux0_c - (bb4[0] + bb4[2])))
+                                    gy_gap = max(0.0, max(bb4[1] - uy1_c, uy0_c - (bb4[1] + bb4[3])))
+                                    cand_w = max(ux1_c, bb4[0] + bb4[2]) - min(ux0_c, bb4[0])
+                                    if gx_gap <= 28.0 and gy_gap <= 18.0 and cand_w <= 0.28 * w:
+                                        cluster.append(bb4)
+                                        changed_c = True
+                            seed_logo = [
+                                min(b[0] for b in cluster),
+                                min(b[1] for b in cluster),
+                                max(b[0] + b[2] for b in cluster) - min(b[0] for b in cluster),
+                                max(b[1] + b[3] for b in cluster) - min(b[1] for b in cluster),
+                            ]
+                            union_boxes = [expand_logo_bbox_cc(aligned_list[idx_m], seed_logo) for idx_m in range(k_cnt)]
+                            ux0 = min(b[0] for b in union_boxes)
+                            uy0 = min(b[1] for b in union_boxes)
+                            ux1 = max(b[0] + b[2] for b in union_boxes)
+                            uy1 = max(b[1] + b[3] for b in union_boxes)
+                            if (ux1 - ux0) <= 0.30 * w:
+                                master_logo_bbox = _clip_box([ux0, uy0, ux1 - ux0, uy1 - uy0], w, h)
+                                master_logo_boxes.append(master_logo_bbox)
 
             # Static master scenery mask: invariant non-OCR, non-logo pixels that carry master graphics/scenery
             master_lab = rgb_to_lab(master_plate)
@@ -920,8 +925,8 @@ def extract_deck_master_and_theme(
             std5_m = np.sqrt(np.maximum(cv2.blur(L_m * L_m, (5, 5)) - mean5_m * mean5_m, 0.0))
             scenic_or_textured = (delta_e_cie2000(master_lab, smooth_f_lab) >= 5.0) | (std5_m >= 2.8)
             static_master_mask = (raw_agree_cnt >= min_static_agree) & scenic_or_textured
-            if master_logo_bbox is not None:
-                logo_mask = _box_mask(master_logo_bbox, h, w, pad=12)
+            for logo_box in master_logo_boxes:
+                logo_mask = _box_mask(logo_box, h, w, pad=12)
                 static_master_mask &= ~logo_mask
                 master_valid_mask &= ~logo_mask
                 field, _, _, _, _ = _estimate_canvas_field_lab(master_plate, excluded_mask=~master_valid_mask)

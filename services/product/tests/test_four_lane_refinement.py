@@ -702,6 +702,9 @@ def test_color_runs_compile(tmp_path):
 
 
 def test_domain_ocr_correction():
+    import inspect
+    from product.native_synthesis import blueprint
+    assert '\u7075\u7280' not in inspect.getsource(blueprint)
     for source in ('A1', 'A123', 'XA1', '\u7075\u7280\u00b7A1', '\u5168\u91cfA1'):
         assert _correct_domain_ocr(source) == source
 
@@ -823,10 +826,11 @@ def test_master_foregrounds_at_both_edges_are_not_valid(tmp_path):
     for index in range(3):
         array = np.full((300, 500, 3), 245, np.uint8)
         array[8:25, 30:220] = 30
-        array[275:292, 30:400] = 45
+        array[275:300, :] = 45
+        array[35:40, 10:40] = [20, 80, 180]
         array[10:28, 420:480] = [20, 80, 180]
         path = tmp_path / f'page{index}.png'; Image.fromarray(array).save(path); paths.append(path)
-        ocr.append([dict(id='header', text='Header', bbox=[30, 8, 190, 17]), dict(id='footer', text='Summary', bbox=[30, 275, 370, 17])])
+        ocr.append([dict(id='header', text='Header', bbox=[30, 8, 190, 17]), dict(id='footer', text='Summary', bbox=[30, 280, 70, 10])])
     result = extract_deck_master_and_theme(paths, ocr_per_page=ocr)
     page = result['per_page'][0]
     valid = page['master_valid_mask']
@@ -838,6 +842,8 @@ def test_master_foregrounds_at_both_edges_are_not_valid(tmp_path):
     assert not valid[5:35, 415:485].any()
     assert not page['static_master_mask'][5:35, 415:485].any()
     assert page['master_plate'][18, 450].min() > 220
+    assert not valid[35:40, 10:40].any()
+    assert not valid[278:300, :].any()
 
 
 def test_extracted_logo_erased_despite_master_and_sibling(tmp_path):
@@ -869,11 +875,15 @@ def test_final_vector_png_ghost_gate(tmp_path, monkeypatch):
             assert (alpha < 8).mean() < .94 and (alpha == 255).any()
 
 
-def test_synthesis_strips_double_bullets_preserves_runs(tmp_path):
+@pytest.mark.parametrize('bullet_only', [False, True])
+def test_synthesis_strips_double_bullets_preserves_runs(tmp_path, bullet_only):
     source = tmp_path/'source.png'; Image.new('RGB', (400, 300), 'white').save(source)
     text = '\u25aa \u2022 First\nSecond'
     label = node('label', text, [20, 30, 300, 100], 16)
     label['paragraphs'] = [dict(text='\u25aa \u2022 First', bullet={'char': '\u2022'}, runs=[dict(text='\u25aa \u2022 ', bold=False), dict(text='First', bold=True)]), dict(text='Second')]
+    if bullet_only:
+        label['paragraphs'].append(dict(text='\u2022 ', bullet={'char': '\u2022'}))
+        label['text'] += '\n\u2022 '
     measured = dict(blueprint=NativeSlideBlueprint(), text_nodes=[label], shape_styles={}, parent_of={}, host_of={})
     ir, _ = synthesize_slide_ir(source, hashlib.sha256(source.read_bytes()).hexdigest(), (400, 300), (400, 300), measured, {'color': 'FFFFFF'}, extracted_assets=[], out_dir=tmp_path)
     result = next(n for n in ir['nodes'] if n['id']=='label')
@@ -881,6 +891,29 @@ def test_synthesis_strips_double_bullets_preserves_runs(tmp_path):
     assert result['paragraphs'][0]['bullet']['char'] == '\u2022'
     assert result['paragraphs'][0]['runs'][-1]['bold']
     assert 'bullet' not in result['paragraphs'][1]
+    from product.native_synthesis.compiler_bridge import compile_slide_irs
+    import json
+    ir_path = tmp_path/'bullet-ir.json'
+    ir_path.write_text(json.dumps(ir), encoding='utf-8')
+    compile_slide_irs([ir_path], tmp_path/'compiled')
+
+
+def test_interior_icon_preserves_master_donor_wave(tmp_path):
+    from product.native_synthesis.clean_canvas import build_clean_background
+    yy, xx = np.mgrid[:180, :300]
+    base = np.full((180, 300, 3), 245, np.uint8)
+    base[yy > 80 + 20*np.sin(xx/40)] = [190, 210, 230]
+    source = base.copy()
+    source[60:100, 120:160] = [200, 20, 30]
+    Image.fromarray(base).save(tmp_path/'donor.png')
+    Image.fromarray(source[60:100, 120:160]).save(tmp_path/'icon.png')
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'), visual_assets=[dict(id='icon', asset_kind='icon', bbox=[120, 60, 40, 40])])
+    result = build_clean_background(source, plan, {}, [], tmp_path,
+        master_plate=base, donor_paths=(tmp_path/'donor.png',),
+        masks={'static_master_mask': np.ones((180, 300), bool), 'master_valid_mask': np.ones((180, 300), bool)},
+        extracted_assets=[dict(id='icon', asset_kind='icon', path='icon.png', bbox=[120, 60, 40, 40])], confirmed_asset_ids={'icon'})
+    out = np.array(Image.open(tmp_path/result['asset_path']))
+    assert np.abs(out[60:100,120:160].astype(float)-base[60:100,120:160]).mean() < 2
 
 
 def test_display_guard_reentry_preserves_asset_text():
@@ -997,6 +1030,8 @@ def test_asset_module_import_does_not_require_svg_dependencies(monkeypatch):
     monkeypatch.setattr(builtins, '__import__', guarded)
     importlib.reload(asset_cutout)
     assert callable(asset_cutout.extract_visual_assets)
+    monkeypatch.setattr(builtins, '__import__', original)
+    importlib.reload(asset_cutout)
 
 
 def test_conflicting_group_backings_detach_without_occlusion():
@@ -1046,6 +1081,7 @@ def test_ghost_png_recovers_valid_large_icon(tmp_path, monkeypatch, sparse):
     assert min(alpha.shape) >= 14
     assert (alpha < 8).mean() < .94 and (alpha == 255).any()
     assert icon['bbox'][2] < 100
+    assert not (tmp_path/icon['path']).with_suffix('.svg').exists()
     if sparse:
         assert (alpha == 255).all()
 
