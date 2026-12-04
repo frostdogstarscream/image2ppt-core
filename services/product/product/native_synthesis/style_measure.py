@@ -1665,6 +1665,14 @@ def _resolve_shape_children(
         explicit_p = getattr(item, 'parent_id', None)
         chosen = None
         if explicit_p and explicit_p != item.id:
+            old_parent = next((s for s in shapes if s.id == explicit_p), None)
+            if old_parent is not None and not _center_in(item.bbox, old_parent.bbox):
+                replacement = next((s for s in ordered_shapes if s.id != item.id
+                    and s.role == old_parent.role and s.parent_id == old_parent.parent_id
+                    and _center_in(item.bbox, s.bbox) and _inter(item.bbox, s.bbox) >= .85 * area), None)
+                if replacement is not None:
+                    explicit_p = replacement.id
+                    item.parent_id = replacement.id
             match = next((s for s in shapes if s.id == explicit_p), None)
             if match is not None and match.bbox[2] * match.bbox[3] > area * 1.05:
                 better_non_frame = any(
@@ -5860,10 +5868,14 @@ def _guard_display_backings(measured, source):
     lab = rgb_to_lab(source)
     height, width = source.shape[:2]
     removed = set(measured.get('suppressed_shape_ids', []))
+    protected_assets = [a for a in bp.visual_assets if a.asset_kind in ('photo', 'embedded_ui', 'hero_cutout', 'logo')]
     for shape in bp.shapes:
         if shape.id in measured.get('preserved_shell_shape_ids', ()):
             continue
         if shape.role not in ('card', 'subcard', 'banner') or shape.fill_mode == 'none':
+            continue
+        if (any(_inter(shape.bbox, a.bbox) >= .85 * a.bbox[2] * a.bbox[3] for a in protected_assets)
+                or measure_boundary_de2000(lab, shape.bbox, np.zeros(source.shape[:2], bool)) >= 10):
             continue
         x, y, w, h = shape.bbox
         crop = lab[max(0, round(y)):min(height, round(y+h)), max(0, round(x)):min(width, round(x+w))]
@@ -5979,7 +5991,8 @@ def _guard_display_backings(measured, source):
                 measured['host_of'][other['id']] = sid
 
 
-def _lock_sibling_kpis(measured, slide_size):
+def _lock_sibling_kpis(measured, slide_size, locked_fields=None):
+    locked_fields = locked_fields if locked_fields is not None else measured.get('_locked_fields')
     cards = [s for s in measured['blueprint'].shapes if s.role == 'card']
     nodes = measured['text_nodes']
     visited = set()
@@ -6002,7 +6015,11 @@ def _lock_sibling_kpis(measured, slide_size):
             continue
         median = float(np.median([n['font']['size_pt'] for _, n in stats]))
         for host, node in stats:
-            if not re.fullmatch(r'[\d,.%+\s]+', node['text']) or node['font']['size_pt'] >= .78*median:
+            if (_is_locked(locked_fields, node['id'], 'font_size')
+                    or not re.fullmatch(r'[+-]?\d[\d,.]*[%+]?', node['text'].strip())
+                    or len(node['text'].strip()) < 2
+                    or (node['text'].strip().isdigit() and len(node['text'].strip()) <= 3)
+                    or node['font']['size_pt'] >= .78*median):
                 continue
             em_sum = max(0.5, sum(_estimate_em(c) for c in node['text']))
             available = min(slide_size[0], host.bbox[0]+host.bbox[2])-node['bbox'][0]
@@ -6013,10 +6030,14 @@ def _lock_sibling_kpis(measured, slide_size):
                 # Ignore thin baseline underlines (`ah < 0.35*nh`); only side-by-side modules clamp width.
                 if ax >= nx + min(nw, 32.0) and ah >= .35*nh and ov_h >= .35*nh:
                     available = min(available, ax-nx-4)
+            for neighbor in nodes:
+                ux, uy, uw, uh = neighbor['bbox']
+                if neighbor is not node and ux >= nx + nw and min(uy + uh, ny + nh) - max(uy, ny) >= .35 * nh:
+                    available = min(available, ux - nx - 4)
             target = min(.92*median, available / (em_sum * (96.0/72.0) * 1.06))
             if target >= max(node['font']['size_pt']*1.2, .72*median):
                 required = em_sum*target*(96.0/72.0)*1.06
-                node['font']['size_pt'] = round(target, 1)
+                _set_text_size(node, round(target, 1))
                 node['bbox'][2] = round(max(node['bbox'][2], required), 1)
                 node['wrap'] = False
 
@@ -6038,6 +6059,9 @@ def _deduplicate_source_substrings(measured, locked_fields=None):
     for small in nodes:
         sid = small['id']
         block = blocks.get(sid)
+        raw_text = str(small.get('text', '')).strip()
+        if raw_text.isdigit() and 1 <= len(raw_text) <= 3:
+            continue
         if (locked_fields or {}).get(sid) or (block is not None and block.intrinsic):
             continue
         text = re.sub(r'[\s丨|·•:：]', '', str(small.get('text', '')))
@@ -6173,9 +6197,16 @@ def _finalize_layout(
                 tn.pop('runs', None)
                 tn.pop('paragraph_runs', None)
 
-    _lock_sibling_kpis(measured, slide_size)
+    _lock_sibling_kpis(measured, slide_size, locked_fields=lf)
     if source_rgb is not None:
         _guard_display_backings(measured, source_rgb)
+    for node in text_nodes:
+        text = str(node.get('text', '')).strip()
+        x, y, w, h = node['bbox']
+        if text.isdigit() and 1 <= len(text) <= 3 and (y >= .85 * slide_size[1] or (y <= .14 * slide_size[1] and (x <= .14 * slide_size[0] or x >= .85 * slide_size[0]))):
+            width = max(w, 2.2 * node['font']['size_pt'] * 96 / 72)
+            node['bbox'] = [min(x, slide_size[0] - width), y, width, h]
+            node['wrap'] = False
     measured['text_styles'] = _sync_text_styles_dict(text_nodes)
     return measured
 
@@ -6287,6 +6318,8 @@ def solve_style_and_layout(
     # Bind explicit CV anchors where unlocked & capture immutable pre-layout `source_bboxes`
     rejected_aids = set(bp.rejected_anchor_ids or [])
     anchor_by_id: dict[str, CVAnchor] = {a.id: a for a in pack.anchors if a.id not in rejected_aids}
+    from .blueprint import _release_sibling_anchor_collisions
+    _release_sibling_anchor_collisions(bp.shapes)
     _ground_compact_children(bp, anchor_by_id, w_img, h_img, lf)
     source_bboxes: dict[str, list[float]] = {}
     anchor_peers = [(s.id, s.role, list(s.bbox)) for s in bp.shapes]
@@ -6592,9 +6625,10 @@ def solve_style_and_layout(
                 s.bbox = _clip_box([s.bbox[0], new_sy, s.bbox[2], max(60.0, new_ey - new_sy)], w_img, h_img)
 
     frame_boxes = {frame.id: list(frame.bbox) for frame in outer_frames}
+    consensus_boxes = dict(frame_boxes)
     for o in outer_frames:
         original = frame_boxes[o.id]
-        peers = [box for ident, box in frame_boxes.items() if box[2] >= .50 * w_img
+        peers = [box for ident, box in consensus_boxes.items() if box[2] >= .50 * w_img
                  and original[2] >= .50 * w_img and abs(box[0] - original[0]) <= 24
                  and (ident == o.id or min(box[1] + box[3], original[1] + original[3])
                       <= max(box[1], original[1]))]
@@ -6606,6 +6640,8 @@ def solve_style_and_layout(
             agree = sum(abs(box[0] + box[2] - right) <= 24 for box in peers)
             if agree >= .60 * len(peers) and abs(right - (original[0] + original[2])) <= .25 * original[2]:
                 o.bbox = _clip_box([left, original[1], right - left, original[3]], w_img, h_img)
+                frame_boxes[o.id] = list(o.bbox)
+                original = frame_boxes[o.id]
         o_kids = []
         for child in bp.shapes:
             if child.id == o.id or child.role not in ('card', 'subcard', 'banner', 'header_pill', 'section_tag'):
