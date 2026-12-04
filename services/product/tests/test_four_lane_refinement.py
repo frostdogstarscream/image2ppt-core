@@ -275,7 +275,10 @@ def test_layerd_textured_boundary_retains_clean_texture(tmp_path):
     source = texture.copy()
     source[30:70, 30:70] = 0
     Image.fromarray(texture).save(tmp_path / 'base.png')
-    (tmp_path / 'manifest.json').write_text(json.dumps({'layers': [{'z': 0, 'file': 'base.png'}]}))
+    top = np.zeros((100, 100, 4), np.uint8)
+    top[30:70, 30:70, 3] = 255
+    Image.fromarray(top).save(tmp_path / 'top.png')
+    (tmp_path / 'manifest.json').write_text(json.dumps({'layers': [{'z': 0, 'file': 'base.png'}, {'z': 1, 'file': 'top.png'}]}))
     mask = np.zeros((100, 100), bool)
     mask[30:70, 30:70] = True
     result, remaining = _try_layerd_base_fill(source, mask, tmp_path)
@@ -1167,3 +1170,36 @@ def test_kpi_guard_leaves_short_indices_and_nonvalues_alone(text):
     measured = dict(blueprint=plan, text_nodes=[label, node('value', '82%', [340, 20, 160, 60], 48)])
     sm._lock_sibling_kpis(measured, (640, 240))
     assert label['font']['size_pt'] == 15
+
+
+def test_v20_overflow_clamps_and_syncs_font():
+    plan = NativeSlideBlueprint(shapes=[dict(id='card', role='card', bbox=[1173, 722, 310, 188])])
+    text = node('action', '\u8f6c\u4ea4\u4eba\u5de5\uff0c\u8bb0\u5f55\u672a\u547d\u4e2d', [1193, 801, 372.2, 37], 25.2)
+    text['wrap'] = False
+    text['paragraphs'] = [{'font': {'size_pt': 25.2}}]
+    measured = dict(blueprint=plan, text_nodes=[text], shape_styles={}, parent_of={}, host_of={})
+    sm._finalize_layout(measured, (1920, 1080))
+    assert text['bbox'][0] + text['bbox'][2] <= 1483
+    assert text['font']['size_pt'] < 25.2
+    assert text['paragraphs'][0]['font']['size_pt'] == text['font']['size_pt']
+
+
+def test_v20_prefix_composite_with_crossing_line(tmp_path):
+    import json
+    from product.native_synthesis.clean_canvas import _load_layerd_prefix_composites, _pre_scrub_text_and_logos_with_layerd
+    matte = np.full((120, 180, 4), 140, np.uint8)
+    matte[..., 3] = 255
+    clean = np.full_like(matte, 255)
+    cv2.line(clean, (0, 10), (179, 110), (30, 120, 220, 255), 2)
+    top = np.zeros_like(matte)
+    cv2.putText(top, 'TEST', (45, 65), cv2.FONT_HERSHEY_SIMPLEX, .6, (0, 0, 0, 255), 2)
+    source = np.asarray(Image.alpha_composite(Image.fromarray(clean), Image.fromarray(top)))[..., :3]
+    for i, array in enumerate([matte, clean, top]):
+        Image.fromarray(array).save(tmp_path / f'{i}.png')
+    (tmp_path / 'manifest.json').write_text(json.dumps({'layers': [dict(z=i, file=f'{i}.png') for i in range(3)]}))
+    prefixes = _load_layerd_prefix_composites(tmp_path, source)
+    assert prefixes[0][0] == 2
+    blank = np.zeros(source.shape[:2], bool)
+    result, settled, ids = _pre_scrub_text_and_logos_with_layerd(source, prefixes, [('title', [43, 48, 52, 20], 10)], blank, blank)
+    assert ids == {'title'}
+    assert np.abs(result.astype(float) - clean[..., :3]).mean() < 1.5

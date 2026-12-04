@@ -311,10 +311,11 @@ def _expand_footprint_and_shadow(
     direction = win_rgb[ny, nx] - bg_rgb
     length_sq = (direction * direction).sum(axis=2)
     t = ((win_rgb - bg_rgb) * direction).sum(axis=2) / np.maximum(length_sq, 1)
-    aa = (distance > 0) & (distance <= 2) & (length_sq >= 144) & (t >= 0.05) & (t <= 1.05) & ~blocked
+    bright = bg_rgb.mean(axis=2) >= 200
+    aa = (distance > 0) & (distance <= np.where(bright, 5, 2)) & (length_sq >= 144) & (t >= np.where(bright, 0.02, 0.05)) & (t <= 1.08) & ~blocked
     if aa.any():
         projected = bg_rgb[aa] + np.clip(t[aa], 0, 1)[:, None] * direction[aa]
-        aa[aa] = delta_e_cie2000(win_lab[aa], rgb_to_lab(projected)) <= 3.5
+        aa[aa] = delta_e_cie2000(win_lab[aa], rgb_to_lab(projected)) <= np.where(bright[aa], 5.0, 3.5)
     # Only ramps that touch the inner edge own their outer samples.
     _, ramps = cv2.connectedComponents((solid | aa).astype(np.uint8), connectivity=8)
     footprint = solid | (aa & np.isin(ramps, np.unique(ramps[seed_core])))
@@ -409,7 +410,7 @@ def _compute_scenic_text_halo_mask(
     lab = src_lab[local]
     contrast = delta_e_cie2000(lab, background)
     seed = np.zeros_like(allowed)
-    inner = bounds(5)
+    inner = bounds(max(8, round(0.22 * max(8.0, float(h_line)))), max(10, round(0.30 * max(8.0, float(h_line)))))
     if existing_stroke_mask is not None:
         seed[inner] = existing_stroke_mask[local][inner]
     samples = contrast[inner][allowed[inner]]
@@ -648,68 +649,83 @@ def _try_donor_fill(
     return out, rem
 
 
-def _try_layerd_base_fill(
-    work: np.ndarray,
-    mask: np.ndarray,
-    layer_dir: Path | None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Use LayerD `z=0` bottom background layer where unmasked boundary pixels match faithfully."""
-    if layer_dir is None or not mask.any():
-        return work, mask
-    mf = Path(layer_dir) / 'manifest.json'
-    if not mf.is_file():
-        return work, mask
-    meta = json.loads(mf.read_text('utf-8'))
-    layers = sorted(meta.get('layers', []), key=lambda r: int(r.get('z', 0)))
-    if not layers or int(layers[0].get('z', 0)) != 0:
-        return work, mask
-    base_file = Path(layer_dir) / layers[0]['file']
-    if not base_file.is_file():
-        return work, mask
-    with Image.open(base_file) as im:
-        base_rgba = np.asarray(im.convert('RGBA'))
-    if base_rgba.shape[:2] != work.shape[:2] or float((base_rgba[..., 3] >= 240).mean()) < 0.70:
-        return work, mask
-    upper = np.zeros(mask.shape, dtype=bool)
-    for layer in layers[1:]:
-        path = Path(layer_dir) / layer['file']
-        if int(layer.get('z', 0)) > 0 and path.is_file():
-            with Image.open(path) as image:
-                if image.size == (mask.shape[1], mask.shape[0]) and 'A' in image.getbands():
-                    upper |= np.asarray(image.getchannel('A')) > 8
-    base_rgb = base_rgba[..., :3]
-    out = work.copy()
-    rem = mask.copy()
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(rem.astype(np.uint8), 8)
-    k15 = np.ones((15, 15), dtype=np.uint8)
-    for idx in range(1, num_labels):
-        comp = labels == idx
-        ring = (cv2.dilate(comp.astype(np.uint8), k15) > 0) & (~rem)
-        if int(ring.sum()) < 20:
+def _load_layerd_prefix_composites(layer_dir, src_rgb):
+    """Only trust prefixes of a stack that reconstructs the supplied source."""
+    if layer_dir is None:
+        return []
+    try:
+        root = Path(layer_dir)
+        rows = sorted(json.loads((root / 'manifest.json').read_text('utf-8'))['layers'], key=lambda row: int(row['z']))
+        canvas = Image.new('RGBA', (src_rgb.shape[1], src_rgb.shape[0]))
+        prefixes = []
+        for index, row in enumerate(rows):
+            with Image.open(root / row['file']) as layer:
+                if layer.size != canvas.size:
+                    return []
+                canvas = Image.alpha_composite(canvas, layer.convert('RGBA'))
+            if index < len(rows) - 1:
+                prefixes.append((index + 1, np.array(canvas)))
+        if np.abs(np.asarray(canvas)[..., :3].astype(float) - src_rgb).mean() > 4.0:
+            return []
+        return prefixes[::-1]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def _try_layerd_base_fill(work, mask, layer_dir, *, prefixes=None, excluded=None):
+    prefixes = _load_layerd_prefix_composites(layer_dir, work) if prefixes is None else prefixes
+    out, rem = work.copy(), mask.copy()
+    count, labels = cv2.connectedComponents(mask.astype(np.uint8), 8)
+    for label in range(1, count):
+        comp = labels == label
+        ring = cv2.dilate(comp.astype(np.uint8), np.ones((17, 17), np.uint8)).astype(bool) & ~mask
+        if excluded is not None:
+            ring &= ~excluded
+        if ring.sum() < 20:
             continue
-        x0, y0, bw, bh, _ = [int(v) for v in stats[idx]]
-        mae = float(np.abs(base_rgb[ring].astype(np.float32) - out[ring].astype(np.float32)).mean())
-        if mae > 6.0 or not (base_rgba[comp, 3] >= 240).all():
-            continue
-        source = work[comp].astype(np.float32)
         background = np.median(work[ring], axis=0)
-        contrast = np.linalg.norm(source - background, axis=1) >= 18
-        change = np.linalg.norm(base_rgb[comp] - source, axis=1)
-        # Upper alpha alone cannot prove removal: LayerD can duplicate a feature on both layers.
-        peeled = (change >= 12) | (upper[comp] & (change > 5))
-        if np.any(contrast & ~peeled):
-            continue
-        boundary_lab = rgb_to_lab(work[ring])
-        median_lab = np.median(boundary_lab, axis=0)
-        if np.percentile(delta_e_cie2000(boundary_lab, median_lab), 90) <= 6.0:
-            residual = delta_e_cie2000(rgb_to_lab(base_rgb[comp]), median_lab) >= 8.0
-            if 0 < float(residual.mean()) < 0.28:
-                # Preserve the hole for smooth interpolation instead of copying icon remnants.
+        for _, rgba in prefixes:
+            rgb = rgba[..., :3].astype(np.float32)
+            difference = np.abs(rgb[ring] - work[ring])
+            if difference.mean() > 4.5 or np.percentile(difference, 95) > 12 or not (rgba[comp, 3] >= 245).all():
                 continue
-        if _consistent_donor_interior(base_rgb, comp, ring, (x0, y0, bw, bh)):
-            out = _blend_donor_component(out, base_rgb, comp, ring, (x0, y0, bw, bh))
+            contrast = np.linalg.norm(work.astype(float) - background, axis=2) >= 18
+            unchanged = np.linalg.norm(rgb - work, axis=2) < 10
+            suspect = contrast & unchanged
+            n, cc, stats, _ = cv2.connectedComponentsWithStats(suspect.astype(np.uint8), 8)
+            interior = any(stats[k, cv2.CC_STAT_AREA] >= 12 and (comp & (cc == k)).any() and not (ring & (cc == k)).any() for k in range(1, n))
+            if (suspect & comp).sum() / max(1, comp.sum()) > .02 and interior:
+                continue
+            # Reject duplicate foreground on the underlayer, including shifted ink.
+            new_ink = np.linalg.norm(rgb - background, axis=2) >= 18
+            n, cc, stats, _ = cv2.connectedComponentsWithStats(new_ink.astype(np.uint8), 8)
+            if any(stats[k, cv2.CC_STAT_AREA] >= 12 and (comp & (cc == k)).any() and not (ring & (cc == k)).any() for k in range(1, n)):
+                continue
+            offset = np.clip(np.median(work[ring].astype(float) - rgb[ring], axis=0), -6, 6)
+            weight = cv2.GaussianBlur(comp.astype(np.float32), (7, 7), 1.0)
+            weight[~comp] = 0
+            out = np.clip(out * (1 - weight[..., None]) + (rgb + offset) * weight[..., None], 0, 255).astype(np.uint8)
             rem[comp] = False
+            break
     return out, rem
+
+
+def _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, protect, seeds):
+    work = src_rgb.copy()
+    settled = np.zeros(src_rgb.shape[:2], bool)
+    settled_ids = set()
+    for ident, box, pad in candidates:
+        candidate = np.zeros_like(settled)
+        _mask_bbox(candidate, box, pad=pad)
+        candidate &= ~protect
+        if not candidate.any():
+            continue
+        filled, remaining = _try_layerd_base_fill(work, candidate, None, prefixes=prefixes, excluded=seeds)
+        if not remaining.any():
+            work = filled
+            settled |= candidate
+            settled_ids.add(ident)
+    return work, settled, settled_ids
 
 
 def _smooth_fill_components(
@@ -741,7 +757,7 @@ def _smooth_fill_components(
         rx0, ry0 = max(0, x0 - pad_r), max(0, y0 - pad_r)
         rx1, ry1 = min(w, x0 + bw + pad_r), min(h, y0 + bh + pad_r)
         sub_comp = comp[ry0:ry1, rx0:rx1]
-        sub_excl = excl_ring_mask[ry0:ry1, rx0:rx1]
+        sub_excl = cv2.dilate(excl_ring_mask.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)[ry0:ry1, rx0:rx1]
         ring = (~sub_excl) & (~sub_comp)
         ry, rx = np.nonzero(ring)
         if len(ry) < 24:
@@ -923,6 +939,7 @@ def _guard_lama_bright_band_smudge(
     # The Sobel filter reaches one pixel into the hole at its boundary. Use
     # neighbours whose gradients only depend on known background pixels.
     unknown = cv2.dilate((dil_mask | erase_mask).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    unknown = cv2.dilate(unknown.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
     for label in range(1, count):
         x, y, width, height, _ = stats[label]
         x0, y0 = max(0, x - 6), max(0, y - 6)
@@ -942,8 +959,11 @@ def _guard_lama_bright_band_smudge(
             continue
         residual = np.abs(out[ry, rx] - pred[ry - y0, rx - x0]).max(axis=1)
         if np.percentile(residual, 85) <= 5.5:
-            repair = hole & (np.abs(out[area] - pred).max(axis=2) > 9)
-            out[area][repair] = pred[repair]
+            smooth = np.percentile(grad_full[ry, rx], 85) <= 3.5 and np.percentile(residual, 85) <= 4.0
+            repair = hole & (np.abs(out[area] - pred).max(axis=2) > (3.0 if smooth else 9.0))
+            weight = cv2.GaussianBlur(hole.astype(np.float32), (5, 5), 0) if smooth else hole.astype(np.float32)
+            blended = out[area] * (1 - weight[..., None]) + pred * weight[..., None]
+            out[area][repair] = blended[repair]
 
     return np.clip(np.rint(out), 0, 255).astype(np.uint8)
 
@@ -1403,6 +1423,23 @@ def build_clean_background(
         )
     global_protect_mask |= residual_protect & ~erase_mask
 
+    prefixes = _load_layerd_prefix_composites(layer_dir, src_rgb)
+    candidates = []
+    for tb in blueprint.text_blocks:
+        box = _get_source_union_box(tb.id, tb.bbox)
+        for oid in tb.ocr_ids or []:
+            if str(oid) in clean_ocr_by_id:
+                line = clean_ocr_by_id[str(oid)]
+                box = _union_box(_union_box(box, line.raw_bbox), line.clean_bbox)
+        if not tb.intrinsic and not any(_inter_area(box, parent) >= .85 * box[2] * box[3] for parent in opaque_boxes):
+            candidates.append((tb.id, box, max(8, round(.24 * box[3]))))
+    for asset in blueprint.visual_assets:
+        box = asset_u_boxes.get(asset.id, asset.bbox)
+        if asset.asset_kind == 'logo' and (confirmed_asset_ids is None or asset.id in confirmed_asset_ids) and not any(_inter_area(box, parent) >= .85 * box[2] * box[3] for parent in opaque_boxes):
+            candidates.append((asset.id, box, 10))
+    work_src, layerd_settled_mask, settled_ids = _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, global_protect_mask, all_seed_union)
+    erase_mask &= ~layerd_settled_mask
+
     # 3. Stroke-Halo Erase for Scenic/Unparented Text (preserves >80% inter-stroke sky gradient!)
     if anchor_pack is not None:
         for sb_b in anchor_pack.stripped_bullet_boxes:
@@ -1421,7 +1458,22 @@ def build_clean_background(
         elif s.geometry == 'line':
             _mask_bbox(blocked_text, shape_u_boxes[s.id], pad=1)
     for aid, box in asset_u_boxes.items():
-        if aid in shell_asset_support:
+        extracted = extracted_by_id.get(aid, {})
+        path = out_root / (extracted.get('path') or '')
+        alpha = None
+        if path.is_file():
+            with Image.open(path) as png:
+                if 'A' in png.getbands():
+                    ax, ay, aw, ah = map(round, extracted.get('bbox', box))
+                    if aw > 0 and ah > 0:
+                        alpha = np.asarray(png.getchannel('A').resize((aw, ah))) >= 12
+        if alpha is not None and (~alpha).mean() >= .10:
+            support = np.zeros_like(blocked_text)
+            bx, by, ex, ey = max(0, ax), max(0, ay), min(w, ax + aw), min(h, ay + ah)
+            if bx < ex and by < ey:
+                support[by:ey, bx:ex] = alpha[by-ay:ey-ay, bx-ax:ex-ax]
+            blocked_text |= cv2.dilate(support.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        elif aid in shell_asset_support:
             blocked_text |= shell_asset_support[aid]
         else:
             _mask_bbox(blocked_text, box, pad=0)
@@ -1429,7 +1481,7 @@ def build_clean_background(
         if intrinsic.intrinsic:
             _mask_bbox(blocked_text, intrinsic.bbox, pad=2)
     for tb in blueprint.text_blocks:
-        if getattr(tb, 'intrinsic', False):
+        if getattr(tb, 'intrinsic', False) or tb.id in settled_ids:
             continue
         t_ub = _get_source_union_box(tb.id, tb.bbox)
         t_area = max(1.0, t_ub[2] * t_ub[3])
@@ -1490,12 +1542,12 @@ def build_clean_background(
     if has_extra_erase:
         untouched_scenery &= ~extra_erase_mask.astype(bool)
         erase_mask |= extra_erase_mask.astype(bool)
-    erase_mask &= ~global_protect_mask
+    erase_mask &= ~(global_protect_mask | layerd_settled_mask)
     erase_mask &= ~untouched_scenery
 
     # 4. Hierarchical Infill:
     # (1) master_plate / sibling donors -> (2) LayerD z=0 -> (3) flat-ring smooth prefill -> (4) Big-LaMa / Telea
-    work = src_rgb.copy()
+    work = work_src.copy()
     donors: list[np.ndarray] = []
     for dp in donor_paths:
         p = Path(dp)
@@ -1516,7 +1568,7 @@ def build_clean_background(
     )
 
     if layer_dir is not None:
-        work, rem_mask = _try_layerd_base_fill(work, rem_mask, Path(layer_dir))
+        work, rem_mask = _try_layerd_base_fill(work, rem_mask, Path(layer_dir), prefixes=prefixes)
 
     if bg.mode == 'scenery_cleanplate':
         _fill_highlight_text_bands(work, rem_mask, erase_mask | global_protect_mask, scenic_text_boxes)
@@ -1537,7 +1589,8 @@ def build_clean_background(
 
     # Donor feathering and model dilation can also reach beyond erase_mask.
     preserve = ~erase_mask | untouched_scenery | global_protect_mask
-    work[preserve] = src_rgb[preserve]
+    work[preserve] = work_src[preserve]
+    work[layerd_settled_mask] = work_src[layerd_settled_mask]
     _repair_under_text_residuals(
         work,
         src_lab,

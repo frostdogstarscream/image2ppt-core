@@ -140,6 +140,20 @@ class ServiceTests(unittest.TestCase):
         self.assertIs(model.matting_model, original)
         self.assertTrue(model.fg_refine and model.bg_refine)
 
+    def test_full_hd_budget_and_environment_override(self):
+        import numpy as np
+        import os
+        alpha = np.zeros((1080, 1920), dtype=float)
+        alpha[20, 10:1210:10] = 1
+        image = Image.new('RGB', (1920, 1080), 'white')
+        model = types.SimpleNamespace(matting_model=lambda image: alpha, fg_refine=True, bg_refine=True)
+        model._decompose_step = lambda current: (None, current)
+        for env, expected in [({'LAYERD_MAX_REFINE_GIB': '2.5', 'LAYERD_MAX_REFINE_COMPONENTS': '256'}, True), ({'LAYERD_MAX_REFINE_GIB': '1'}, False), ({'LAYERD_MAX_REFINE_COMPONENTS': '100'}, False)]:
+            with patch.dict(os.environ, env):
+                _, steps = service.bounded_decompose(model, image, 1)
+                self.assertEqual(steps[0]['mask_components'], 120)
+                self.assertEqual(steps[0]['color_refinement'], expected)
+
     def test_nested_color_components_retry_without_refinement(self):
         import numpy as np
         dense = np.zeros((100, 100), dtype=bool)

@@ -6198,6 +6198,28 @@ def _finalize_layout(
                 tn.pop('paragraph_runs', None)
 
     _lock_sibling_kpis(measured, slide_size, locked_fields=lf)
+    for tn in text_nodes:
+        if _is_locked(lf, tn['id'], 'bbox'):
+            continue
+        tx, ty, tw, th = tn['bbox']
+        candidates = [sh for sh in bp.shapes
+                      if sh.role in ('card', 'subcard') and sh.geometry != 'line'
+                      and sh.id not in measured.get('suppressed_shape_ids', [])
+                      and sh.bbox[2] <= 0.75 * slide_size[0]
+                      and sh.bbox[0] < tx + min(20.0, 0.25 * tw) < sh.bbox[0] + sh.bbox[2]
+                      and sh.bbox[1] < ty + 0.5 * th < sh.bbox[1] + sh.bbox[3]]
+        if not candidates or tn.get('cross_card_spanning'):
+            continue
+        sh = min(candidates, key=lambda shape: shape.bbox[2] * shape.bbox[3])
+        _, right_limit = _container_usable_chord_x(sh, ty, ty + th, pad_x=8.0)
+        if tx + tw > right_limit + 2.0:
+            new_w = round(max(24.0, right_limit - tx), 1)
+            tn['bbox'][2] = new_w
+            txt = str(tn.get('text', ''))
+            size = tn['font']['size_pt']
+            est_w = PX_PER_PT * size * _estimate_em(txt) + 8.0
+            if not tn.get('wrap') and '\n' not in txt and est_w > new_w + 1.5 and not _is_locked(lf, tn['id'], 'font_size') and not _is_locked(lf, tn['id'], 'size_pt'):
+                _set_text_size(tn, round(max(10.5, size * new_w / est_w * 0.96), 1))
     if source_rgb is not None:
         _guard_display_backings(measured, source_rgb)
     for node in text_nodes:

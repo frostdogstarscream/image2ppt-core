@@ -85,6 +85,11 @@ class RefinementBudgetExceeded(RuntimeError):
         self.estimated_bytes = estimated_bytes
 
 
+def _refinement_limits():
+    return (int(os.getenv("LAYERD_MAX_REFINE_COMPONENTS", "256")),
+            int(float(os.getenv("LAYERD_MAX_REFINE_GIB", "2.5")) * 1024**3))
+
+
 def budgeted_components(mask):
     """Check every nested color mask before the upstream allocates its list."""
     import cv2
@@ -93,7 +98,8 @@ def budgeted_components(mask):
     count, labels = cv2.connectedComponents(mask.astype(np.uint8))
     count -= 1
     estimated = count * mask.size * 8
-    if count > 128 or estimated > 1024**3:
+    max_components, max_bytes = _refinement_limits()
+    if count > max_components or estimated > max_bytes:
         raise RefinementBudgetExceeded(count, estimated)
     return [labels == label for label in range(1, count + 1)]
 
@@ -118,7 +124,8 @@ def bounded_decompose(model, image: Image.Image, max_iterations: int):
             components, _ = cv2.connectedComponents((alpha > 0.005).astype("uint8"))
             components -= 1
             estimated_masks = components * image.width * image.height * 8
-            refine = components <= 128 and estimated_masks <= 1024**3
+            max_components, max_bytes = _refinement_limits()
+            refine = components <= max_components and estimated_masks <= max_bytes
             model.fg_refine = original_flags[0] and refine
             model.bg_refine = original_flags[1] and refine
             # Reuse the already measured alpha instead of running the model twice.
