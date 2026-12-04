@@ -312,7 +312,7 @@ def _expand_footprint_and_shadow(
     length_sq = (direction * direction).sum(axis=2)
     t = ((win_rgb - bg_rgb) * direction).sum(axis=2) / np.maximum(length_sq, 1)
     bright = bg_rgb.mean(axis=2) >= 200
-    aa = (distance > 0) & (distance <= np.where(bright, 5, 2)) & (length_sq >= 144) & (t >= np.where(bright, 0.02, 0.05)) & (t <= 1.08) & ~blocked
+    aa = (distance > 0) & (distance <= np.where(bright, 7, 2)) & (length_sq >= 144) & (t >= np.where(bright, 0.02, 0.05)) & (t <= 1.08) & ~blocked
     if aa.any():
         projected = bg_rgb[aa] + np.clip(t[aa], 0, 1)[:, None] * direction[aa]
         aa[aa] = delta_e_cie2000(win_lab[aa], rgb_to_lab(projected)) <= np.where(bright[aa], 5.0, 3.5)
@@ -710,7 +710,7 @@ def _try_layerd_base_fill(work, mask, layer_dir, *, prefixes=None, excluded=None
     return out, rem
 
 
-def _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, protect, seeds):
+def _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, protect, seeds, neighbor_cores=None):
     work = src_rgb.copy()
     settled = np.zeros(src_rgb.shape[:2], bool)
     settled_ids = set()
@@ -718,9 +718,46 @@ def _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, protect
         candidate = np.zeros_like(settled)
         _mask_bbox(candidate, box, pad=pad)
         candidate &= ~protect
+        seed = np.zeros_like(settled)
+        _mask_bbox(seed, box)
+        if neighbor_cores is not None:
+            candidate &= ~neighbor_cores
         if not candidate.any():
             continue
-        filled, remaining = _try_layerd_base_fill(work, candidate, None, prefixes=prefixes, excluded=seeds)
+        ring = cv2.dilate(candidate.astype(np.uint8), np.ones((17, 17), np.uint8)).astype(bool) & ~(candidate | seeds | protect)
+        if ring.sum() < 20:
+            continue
+        gray = cv2.cvtColor(src_rgb.astype(np.float32), cv2.COLOR_RGB2GRAY)
+        hf_src = np.abs(gray - cv2.GaussianBlur(gray, (0, 0), 1.6))
+        background = np.median(src_rgb[ring], axis=0)
+        contrast = np.linalg.norm(src_rgb.astype(float) - background, axis=2)
+        accepted = []
+        for below_z, rgba in prefixes:
+            pref = rgba[..., :3].astype(np.float32)
+            unchanged = (np.linalg.norm(pref - src_rgb, axis=2) < 10) & (contrast >= 18)
+            _, components = cv2.connectedComponents(unchanged.astype(np.uint8), 8)
+            crossing = np.unique(components[ring & unchanged])
+            continuous_line = unchanged & np.isin(components, crossing[crossing != 0])
+            # Reconstruct line continuity on the prefix: foreground text can
+            # interrupt the source line and its blur affects neighboring pixels.
+            pref_line = np.linalg.norm(pref - background, axis=2) >= 18
+            _, pref_cc = cv2.connectedComponents(pref_line.astype(np.uint8), 8)
+            ring_labels = np.unique(pref_cc[ring & pref_line])
+            line_support = pref_line & np.isin(pref_cc, ring_labels[ring_labels != 0])
+            continuous_line |= cv2.dilate(line_support.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+            old_stroke = seed & candidate & (hf_src > 10) & (contrast >= 18) & ~continuous_line
+            if old_stroke.sum() >= 6:
+                gray_pref = cv2.cvtColor(pref, cv2.COLOR_RGB2GRAY)
+                hf_pref = np.abs(gray_pref - cv2.GaussianBlur(gray_pref, (0, 0), 1.6))
+                if (hf_pref[old_stroke] > 6.5).mean() > .04 or (np.linalg.norm(pref[old_stroke] - src_rgb[old_stroke], axis=1) >= 10).mean() < .85:
+                    continue
+                ring_lab = np.median(rgb_to_lab(src_rgb[ring]), axis=0)
+                before = delta_e_cie2000(rgb_to_lab(src_rgb[old_stroke]), ring_lab)
+                after = delta_e_cie2000(rgb_to_lab(pref[old_stroke]), ring_lab)
+                if (after <= np.maximum(6.0, before * .35)).mean() < .96:
+                    continue
+            accepted.append((below_z, rgba))
+        filled, remaining = _try_layerd_base_fill(work, candidate, None, prefixes=accepted, excluded=seeds)
         if not remaining.any():
             work = filled
             settled |= candidate
@@ -1436,8 +1473,16 @@ def build_clean_background(
     for asset in blueprint.visual_assets:
         box = asset_u_boxes.get(asset.id, asset.bbox)
         if asset.asset_kind == 'logo' and (confirmed_asset_ids is None or asset.id in confirmed_asset_ids) and not any(_inter_area(box, parent) >= .85 * box[2] * box[3] for parent in opaque_boxes):
+            box = _union_box(box, expand_logo_bbox_cc(src_rgb, box))
             candidates.append((asset.id, box, 10))
-    work_src, layerd_settled_mask, settled_ids = _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, global_protect_mask, all_seed_union)
+    neighbor_cores = np.zeros_like(global_protect_mask)
+    for asset in blueprint.visual_assets:
+        if asset.asset_kind != 'logo' and (confirmed_asset_ids is None or asset.id in confirmed_asset_ids):
+            _mask_bbox(neighbor_cores, asset_u_boxes.get(asset.id, asset.bbox))
+    for shape in blueprint.shapes:
+        if shape.id not in shells and shape.id not in sup_shapes:
+            _mask_bbox(neighbor_cores, shape_u_boxes.get(shape.id, shape.bbox))
+    work_src, layerd_settled_mask, settled_ids = _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, global_protect_mask, all_seed_union, neighbor_cores)
     erase_mask &= ~layerd_settled_mask
 
     # 3. Stroke-Halo Erase for Scenic/Unparented Text (preserves >80% inter-stroke sky gradient!)
@@ -1467,6 +1512,14 @@ def build_clean_background(
                     ax, ay, aw, ah = map(round, extracted.get('bbox', box))
                     if aw > 0 and ah > 0:
                         alpha = np.asarray(png.getchannel('A').resize((aw, ah))) >= 12
+        if alpha is None:
+            ax, ay, aw, ah = map(round, extracted.get('bbox', box))
+            for key in ('alpha_mask', 'cutout_mask'):
+                stored = extracted.get(key)
+                if stored is not None and np.asarray(stored).shape == (ah, aw):
+                    stored = np.asarray(stored)
+                    alpha = stored.astype(bool) if key == 'cutout_mask' or stored.dtype == bool else stored >= 12
+                    break
         if alpha is not None and (~alpha).mean() >= .10:
             support = np.zeros_like(blocked_text)
             bx, by, ex, ey = max(0, ax), max(0, ay), min(w, ax + aw), min(h, ay + ah)

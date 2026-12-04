@@ -1203,3 +1203,44 @@ def test_v20_prefix_composite_with_crossing_line(tmp_path):
     result, settled, ids = _pre_scrub_text_and_logos_with_layerd(source, prefixes, [('title', [43, 48, 52, 20], 10)], blank, blank)
     assert ids == {'title'}
     assert np.abs(result.astype(float) - clean[..., :3]).mean() < 1.5
+
+
+def test_v20_spanning_banner_keeps_width():
+    plan = NativeSlideBlueprint(shapes=[dict(id='a', role='card', bbox=[20, 20, 160, 140]), dict(id='b', role='card', bbox=[200, 20, 160, 140])])
+    text = node('banner', 'Shared heading across columns', [40, 40, 300, 30], 18)
+    measured = dict(blueprint=plan, text_nodes=[text], shape_styles={}, parent_of={}, host_of={})
+    sm._finalize_layout(measured, (400, 200))
+    assert text['bbox'][2] >= 300
+
+
+@pytest.mark.parametrize('storage', ['alpha_mask', 'cutout_mask', 'png'])
+def test_v20_adjacent_icon_corner_does_not_protect_title(tmp_path, storage):
+    from product.native_synthesis.clean_canvas import build_clean_background
+    source = np.full((150, 240, 3), 254, np.uint8)
+    alpha = np.zeros((40, 40), np.uint8)
+    cv2.circle(alpha, (20, 20), 12, 255, -1)
+    source[50:90, 40:80][alpha > 0] = [20, 90, 180]
+    source[50:58, 78:80] = 0
+    source[50:58, 84:105] = 0
+    asset = dict(id='icon', bbox=[40, 50, 40, 40])
+    if storage == 'png':
+        rgba = np.dstack([source[50:90, 40:80], alpha])
+        Image.fromarray(rgba).save(tmp_path / 'icon.png')
+        asset['path'] = 'icon.png'
+    else:
+        asset[storage] = alpha if storage == 'alpha_mask' else alpha > 0
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'), shapes=[dict(id='shell', role='card', bbox=[20, 30, 200, 100])], visual_assets=[dict(id='icon', asset_kind='icon', bbox=[40, 50, 40, 40])], text_blocks=[dict(id='title', explicit_text='Title', bbox=[78, 50, 28, 8])])
+    build_clean_background(source, plan, {}, [], tmp_path, preserved_shell_shape_ids={'shell'}, extracted_assets=[asset], confirmed_asset_ids={'icon'})
+    result = np.asarray(Image.open(tmp_path / 'bg-clean.png'))
+    assert result[50:58, 78].min() > 240
+
+
+def test_v20_jpeg_logo_ring_is_not_sampled_inward(tmp_path):
+    from product.native_synthesis.clean_canvas import build_clean_background
+    source = np.full((140, 220, 3), 254, np.uint8)
+    source[46:84, 76:124] = [215, 232, 246]
+    source[50:80, 80:120] = [20, 100, 190]
+    plan = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'), visual_assets=[dict(id='logo', asset_kind='logo', bbox=[80, 50, 40, 30])])
+    build_clean_background(source, plan, {}, [], tmp_path, confirmed_asset_ids={'logo'})
+    result = np.asarray(Image.open(tmp_path / 'bg-clean.png'))
+    assert result[46:84, 76:124].min() >= 248
