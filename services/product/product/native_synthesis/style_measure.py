@@ -6233,21 +6233,30 @@ def _finalize_layout(
             continue
         sh = min(owned, key=lambda shape: shape.bbox[2] * shape.bbox[3])
         _, right_limit = _container_usable_chord_x(sh, ty, ty + th, pad_x=8.0)
-        if tn.get('align') == 'center' and parent_id == sh.id and tw <= sh.bbox[2] - 4.0:
-            tx = round(sh.bbox[0] + .5 * (sh.bbox[2] - tw), 2)
-            tn['bbox'][0] = tx
-        if tx + tw > sh.bbox[0] + sh.bbox[2] - 2.0 or tx < sh.bbox[0] + 2.0:
+        cx = sh.bbox[0] + 0.5 * sh.bbox[2]
+        centered_on_sh = (
+            tn.get('align') == 'center'
+            and parent_id == sh.id
+            and abs((tx + 0.5 * tw) - cx) <= 6.0
+        )
+        if centered_on_sh:
+            left_lim2, right_lim2 = _container_usable_chord_x(sh, ty, ty + th, pad_x=2.0)
+            if tx < left_lim2 - 0.5 or tx + tw > right_lim2 + 0.5:
+                new_w = round(max(24.0, 2.0 * min(cx - left_lim2, right_lim2 - cx)), 1)
+                tn['bbox'][0] = round(cx - new_w / 2.0, 2)
+                tn['bbox'][2] = new_w
+            else:
+                continue
+        elif tx + tw > right_limit + 2.0:
             new_w = round(max(24.0, right_limit - tx), 1)
-            if tn.get('align') == 'center' and parent_id == sh.id:
-                cx = sh.bbox[0] + .5 * sh.bbox[2]
-                new_w = round(max(24.0, min(new_w, 2 * (right_limit - cx))), 1)
-                tn['bbox'][0] = round(cx - new_w / 2, 2)
             tn['bbox'][2] = new_w
-            txt = str(tn.get('text', ''))
-            size = tn['font']['size_pt']
-            est_w = PX_PER_PT * size * _estimate_em(txt) + 8.0
-            if not tn.get('wrap') and '\n' not in txt and est_w > new_w + 1.5 and not _is_locked(lf, tn['id'], 'font_size') and not _is_locked(lf, tn['id'], 'size_pt'):
-                _set_text_size(tn, round(max(10.5, size * new_w / est_w * 0.96), 1))
+        else:
+            continue
+        txt = str(tn.get('text', ''))
+        size = tn['font']['size_pt']
+        est_w = PX_PER_PT * size * _estimate_em(txt) + 8.0
+        if not tn.get('wrap') and '\n' not in txt and est_w > new_w + 1.5 and not _is_locked(lf, tn['id'], 'font_size') and not _is_locked(lf, tn['id'], 'size_pt'):
+            _set_text_size(tn, round(max(10.5, size * new_w / est_w * 0.96), 1))
     if source_rgb is not None:
         _guard_display_backings(measured, source_rgb)
     for node in text_nodes:

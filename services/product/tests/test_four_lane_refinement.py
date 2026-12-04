@@ -1265,12 +1265,16 @@ def test_v20_suppressed_backing_never_settled(tmp_path, monkeypatch, prefix):
 
 
 @pytest.mark.parametrize('role', ['card', 'header_pill'])
-def test_v20_centered_owned_label_keeps_symmetry(role):
+def test_v20_centered_owned_label_keeps_symmetry(role, monkeypatch):
+    # Isolate the final overflow guard from the earlier grid-placement pass.
+    monkeypatch.setattr(sm, '_align_text_grid', lambda *args, **kwargs: None)
     shapes = [dict(id='card', role='card', bbox=[79, 60, 160, 100])]
     if role == 'header_pill':
         shapes.append(dict(id='pill', role='header_pill', bbox=[150, 70, 160, 40]))
     parent = 'card' if role == 'card' else 'pill'
-    box = [81, 80, 156, 30] if role == 'card' else [152, 75, 156, 30]
+    # Exercise symmetric overflow correction; ordinary compact labels are
+    # covered by test_compact_multiline_labels_share_symmetric_container_height.
+    box = [77, 80, 164, 30] if role == 'card' else [152, 75, 156, 30]
     text = node('label', 'Label', box, 18)
     text['align'] = 'center'
     measured = dict(blueprint=NativeSlideBlueprint(shapes=shapes, text_blocks=[dict(id='label', explicit_text='Label', parent_id=parent, bbox=box, align='center')]), text_nodes=[text], shape_styles={}, parent_of={'label': parent}, host_of={'label': parent})
@@ -1278,3 +1282,19 @@ def test_v20_centered_owned_label_keeps_symmetry(role):
     expected_center = 159 if role == 'card' else 230
     assert abs(text['bbox'][0] + text['bbox'][2] / 2 - expected_center) < .01
     assert '_cross_card_spanning' not in text
+
+
+def test_v20_side_by_side_center_aligned_captions_keep_distinct_positions():
+    boxes = [[198, 990, 151, 28], [882, 990, 149, 28]]
+    identifiers = ['t_cap_src', 't_cap_dbg']
+    blocks = [dict(id=ident, explicit_text='Caption', parent_id='s_card_left', bbox=box, align='center') for ident, box in zip(identifiers, boxes)]
+    plan = NativeSlideBlueprint(shapes=[dict(id='s_card_left', role='card', bbox=[78, 280, 1058, 760])], text_blocks=blocks)
+    texts = [node(ident, 'Caption', list(box), 18) for ident, box in zip(identifiers, boxes)]
+    for text in texts:
+        text['align'] = 'center'
+    parents = {ident: 's_card_left' for ident in identifiers}
+    measured = dict(blueprint=plan, text_nodes=texts, shape_styles={}, parent_of=parents, host_of=parents.copy())
+    sm._finalize_layout(measured, (1920, 1080))
+    assert texts[0]['bbox'][0] == pytest.approx(198)
+    assert texts[1]['bbox'][0] == pytest.approx(882)
+    assert texts[0]['bbox'][0] + texts[0]['bbox'][2] < texts[1]['bbox'][0]
