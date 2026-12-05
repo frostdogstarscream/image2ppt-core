@@ -273,17 +273,64 @@ def propose_text_calibration(source_rgb, office_rgb, ir, office_lines):
         if scale > 1 and rows[0][2] * scale > frame[2] - 2:
             continue
         x, y = round(frame[0] + float(dx), 2), round(frame[1] + float(dy), 2)
+        fx, fy, fw, fh = frame
+        def overlap(box):
+            hx, hy, hw, hh = box
+            return max(0, min(fx + fw, hx + hw) - max(fx, hx)) * max(0, min(fy + fh, hy + hh) - max(fy, hy))
+        shapes = {n['id']: n for n in ir.get('nodes', []) if n.get('type') == 'shape'}
+        host_box = None
+        for group in ir.get('groups', []):
+            members = group.get('member_ids', [])
+            if node['id'] not in members:
+                continue
+            host = next((shapes[key] for key in members if key in shapes), None)
+            if host and min(host['bbox'][2:]) >= 20 and overlap(host['bbox']) >= .5 * fw * fh:
+                host_box = host['bbox']
+                break
+        if host_box is None:
+            carriers = []
+            for host in shapes.values():
+                hx, hy, hw, hh = host['bbox']
+                if (host.get('z', 0) < node.get('z', 0) and min(hw, hh) >= 24
+                        and hw * hh > 1.2 * fw * fh and overlap(host['bbox']) >= .75 * fw * fh
+                        and max(hx - fx, hy - fy, fx + fw - hx - hw, fy + fh - hy - hh) <= 4):
+                    carriers.append(host['bbox'])
+            if carriers:
+                host_box = min(carriers, key=lambda box: box[2] * box[3])
+        new_w, new_h = fw, fh
+        if host_box is not None:
+            hx, hy, hw, hh = host_box
+            if y < hy or y + fh > hy + hh:
+                if vertical == .5:
+                    cy = y + .5 * fh
+                    span_h = (max(r[1] + r[3] for r in rows) - min(r[1] for r in rows)) * float(scale)
+                    min_h = min(fh, max(16.0, span_h + 4.0))
+                    sym_h = 2 * min(cy - hy, hy + hh - cy)
+                    if sym_h >= min_h:
+                        new_h = round(min(fh, sym_h), 2)
+                        y = round(cy - .5 * new_h, 2)
+                elif vertical == 0 and y >= hy:
+                    min_h = min(fh, max(16.0, (max(r[1] + r[3] for r in rows) - fy) * float(scale) + 4))
+                    if hy + hh - y >= min_h:
+                        new_h = round(min(fh, hy + hh - y), 2)
+            if align == .5 and (x < hx or x + fw > hx + hw):
+                cx = x + .5 * fw
+                min_w = min(fw, max(16.0, (max(r[0] + r[2] for r in rows) - min(r[0] for r in rows)) * float(scale) + 4))
+                sym_w = 2 * min(cx - hx, hx + hw - cx)
+                if sym_w >= min_w:
+                    new_w = round(min(fw, sym_w), 2)
+                    x = round(cx - .5 * new_w, 2)
         if (
             x < 0
             or y < 0
-            or x + frame[2] > source_rgb.shape[1] + 0.5
-            or y + frame[3] > source_rgb.shape[0] + 0.5
+            or x + new_w > source_rgb.shape[1] + 0.5
+            or y + new_h > source_rgb.shape[0] + 0.5
         ):
             continue
-        if scale == 1 and (x, y) == (frame[0], frame[1]):
+        if scale == 1 and [x, y, new_w, new_h] == list(frame):
             continue
         update = deepcopy(node)
-        update['bbox'] = [x, y, *frame[2:]]
+        update['bbox'] = [x, y, new_w, new_h]
         if scale != 1:
             update['font']['size_pt'] = round(font_size * float(scale), 1)
         proposed[node['id']] = update

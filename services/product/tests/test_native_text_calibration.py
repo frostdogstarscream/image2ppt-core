@@ -10,6 +10,49 @@ from product.native_synthesis.text_calibration import propose_text_calibration
 from product.native_synthesis.text_spacing import propose_text_spacing
 
 
+def test_b03_parent_bottom_after_sibling_push():
+    from product.native_synthesis.style_measure import _deoverlap_sibling_texts
+    from product.native_synthesis.contracts import NativeSlideBlueprint
+    from product.native_synthesis.regional_gate import _native_layout_conflicts
+    plan = NativeSlideBlueprint(shapes=[dict(id='host', role='subcard', bbox=[297, 832, 1565, 74])],
+        text_blocks=[dict(id='caption', parent_id='host', bbox=[698, 855, 624, 28])])
+    upper = dict(id='upper', text='Upper', bbox=[303, 803, 1553, 43.52], font={'size_pt': 28})
+    caption = dict(id='caption', type='text', text='Caption', bbox=[303, 833, 1553, 72],
+        source_text_bbox=[698, 855, 624, 28], vertical_anchor='middle', font={'size_pt': 20})
+    nodes = [upper, caption]
+    _deoverlap_sibling_texts(nodes, (1920, 1080), bp=plan, parent_of={'caption': 'host'}, locked_fields={'upper': {'bbox'}})
+    assert caption['bbox'][1] == 849.52 and sum(caption['bbox'][1::2]) <= 905
+    measured = dict(blueprint=plan, text_nodes=[caption], parent_of={'caption': 'host'})
+    assert not _native_layout_conflicts(measured, {'nodes': [caption]}, None)['severe_card_overflow_names']
+    external = deepcopy(caption)
+    external['bbox'] = [303, 920, 1553, 72]
+    upper['bbox'] = [303, 890, 1553, 43.52]
+    _deoverlap_sibling_texts([upper, external], (1920, 1080), bp=plan, parent_of={'caption': 'host'}, locked_fields={'upper': {'bbox'}})
+    assert external['bbox'][1] > 920 and external['bbox'][3] == 72
+
+
+def test_middle_calibration_trims_frame_and_stateless_guard(monkeypatch):
+    from product.native_synthesis import text_calibration, pipeline
+    from product.native_synthesis.contracts import NativeSlideBlueprint
+    node = dict(id='caption', type='text', text='Caption', bbox=[30, 31, 250, 72],
+        source_text_bbox=[90, 50, 100, 28], vertical_anchor='middle', color='000000', font={'size_pt': 20})
+    host = dict(id='host', type='shape', bbox=[20, 30, 270, 74])
+    ir = dict(nodes=[host, node], groups=[dict(id='group', member_ids=['host', 'caption'])])
+    source = np.full((150, 320, 3), 255, np.uint8)
+    monkeypatch.setattr(text_calibration, '_match_line', lambda *a: (1, 0, 16))
+    lines = {'caption': [[90, 66, 100, 28]]}
+    updated = propose_text_calibration(source, source, ir, lines)['caption']
+    assert updated['bbox'][1] + updated['bbox'][3] <= 104
+    assert abs(updated['bbox'][1] + updated['bbox'][3] / 2 - 83) <= .01
+    plan = NativeSlideBlueprint(shapes=[dict(id='host', role='subcard', bbox=host['bbox'])],
+        text_blocks=[dict(id='caption', parent_id='host', bbox=node['source_text_bbox'])])
+    measured = dict(blueprint=plan, text_nodes=[node], parent_of={'caption': 'host'})
+    bad = {**node, 'bbox': [30, 47, 250, 72]}
+    page = dict(ir=ir, measured=measured, source_rgb=source)
+    rejected = pipeline._verify_calibrated_text(page, np.zeros_like(source), source, {'caption': bad}, lines, lines)
+    assert 'caption' in rejected
+
+
 def test_single_line_height_and_advance_are_fitted_separately_only_for_owned_real_text():
     text = 'LABEL'
     original = np.full((90, 145, 3), 255, np.uint8)

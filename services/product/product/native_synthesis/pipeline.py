@@ -1125,11 +1125,15 @@ def _verify_calibrated_text(page, original, candidate, changes, before_lines, af
     before_error = np.abs(original.astype(np.int16) - source)
     after_error = np.abs(candidate.astype(np.int16) - source)
     previous_layout = _native_layout_conflicts(page['measured'], page['ir'], before_lines)
-    next_ir = {'nodes': list(proposed_nodes.values())}
+    next_ir = {**page['ir'], 'nodes': list(proposed_nodes.values())}
     actual_layout = _native_layout_conflicts(page['measured'], next_ir, after_lines)
     rejected = (
         set(actual_layout['severe_card_overflow_names']) - set(previous_layout['severe_card_overflow_names'])
     ) & changes.keys()
+    prev_stateless = _native_layout_conflicts(page['measured'], page['ir'], None)
+    next_stateless = _native_layout_conflicts(page['measured'], next_ir, None)
+    rejected.update((set(next_stateless['severe_card_overflow_names'])
+                     - set(prev_stateless['severe_card_overflow_names'])) & changes.keys())
     for pair in actual_layout['text_on_text_overlap_pairs']:
         if pair not in previous_layout['text_on_text_overlap_pairs']:
             rejected.update(changes.keys() & set(pair))

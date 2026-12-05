@@ -5579,6 +5579,21 @@ def _deoverlap_sibling_texts(
     shape_map = {s.id: s for s in bp.shapes} if bp is not None else {}
 
     row_peers: dict[str, list[str]] = {}
+    def clamp_parent_bottom(tn, old_y, old_h, collision_bottom=None):
+        host = shape_map.get((parent_of or {}).get(tn['id']))
+        if host is None or host.geometry == 'ellipse':
+            return
+        top, bottom = float(host.bbox[1]), float(host.bbox[1] + host.bbox[3])
+        if old_y < top - 6.0 or old_y + old_h > bottom + 4.0:
+            return
+        max_y1 = bottom - 1.0
+        n_lines = max(1, len(str(tn.get('text') or '').splitlines()))
+        min_h = min(float(tn['bbox'][3]), max(16.0, float(tn['font']['size_pt']) * 1.42 * n_lines + 4.0))
+        if tn['bbox'][1] + tn['bbox'][3] > max_y1:
+            if max_y1 - tn['bbox'][1] >= min_h:
+                tn['bbox'][3] = round(max_y1 - tn['bbox'][1], 2)
+            elif collision_bottom is not None and max_y1 - min_h >= collision_bottom:
+                tn['bbox'][1], tn['bbox'][3] = round(max_y1 - min_h, 2), round(min_h, 2)
     if bp is not None and parent_of is not None:
         by_role: dict[str, list[NativeShapeSpec]] = {}
         for s in bp.shapes:
@@ -5683,7 +5698,10 @@ def _deoverlap_sibling_texts(
                                 if p_tn is b or _is_locked(locked_fields, p_tn['id'], 'bbox'):
                                     continue
                                 if parent_of.get(p_tn['id']) in row_peers[b_pid] and abs(p_tn['bbox'][1] - by) <= 4.0:
+                                    old_y, old_h = p_tn['bbox'][1], p_tn['bbox'][3]
                                     p_tn['bbox'][1] = round(min(float(h_img) - p_tn['bbox'][3], p_tn['bbox'][1] + delta_y), 2)
+                                    clamp_parent_bottom(p_tn, old_y, old_h)
+                        clamp_parent_bottom(b, by, bh, ay + ah + 1.0)
 
 
 def _enforce_ellipse_chord_bounds(
