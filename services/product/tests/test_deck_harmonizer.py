@@ -367,7 +367,7 @@ def test_svg_negative_cache_only_for_deterministic_attempts(monkeypatch, tmp_pat
             calls.append(kwargs)
             return response
     monkeypatch.setattr(svg, 'UnlimitedSvgClient', Client)
-    monkeypatch.setenv('IMAGE2PPT_SVG_MAX_SINGLE_RETRIES', '3')
+    monkeypatch.setenv('IMAGE2PPT_MAX_SVG_SINGLE_RETRIES', '3')
     pool = DeckIconVectorPool()
     crop = np.full((40, 40, 3), 200, np.uint8)
     candidates = [dict(id='icon', kind='icon', bbox=[0, 0, 40, 40])]
@@ -460,6 +460,21 @@ def test_table_and_character_spacing_survive_resynthesis(monkeypatch, tmp_path):
     page['ir']['nodes'][1].update(bbox=[12, 101, 110, 55], column_tracks=[110], row_heights=[55], cell_styles=[{'font_size_pt': 18}])
     pipeline._sync_calibrated_ir_to_measured(page)
     assert page['pass1_state']['measured']['_calibrated_tables']['table'] == page['ir']['nodes'][1]
+    from product.native_synthesis import one_shot_review
+    from product.native_synthesis.contracts import ShapePatch
+    measured['blueprint'].shapes.append(harmonizer.NativeSlideBlueprint(shapes=[dict(
+        id='card', role='card', bbox=[200, 100, 100, 100], fill_color='FFFFFF')]).shapes[0])
+    measured['source_panel_ids'] = ['card']
+    def solve(source, blueprint, *args, **kwargs):
+        return dict(blueprint=blueprint, text_nodes=copy.deepcopy(measured['text_nodes']),
+            shape_styles={'card': {'fill': 'FFFFFF'}}, parent_of={})
+    monkeypatch.setattr(one_shot_review, '_call_stage2_solver', solve)
+    updated, changed = one_shot_review.apply_refinement_patch(np.full((300, 400, 3), 255, np.uint8),
+        measured, CropRefinementPatch(verdict='REVISE', shape_patches=[ShapePatch(id='card', fill_color='FF0000')]), [], {})
+    assert changed and updated['_calibrated_tables'] == measured['_calibrated_tables']
+    assert updated['_calibrated_tables'] is not measured['_calibrated_tables']
+    assert updated['source_panel_ids'] == ['card']
+    measured = updated
     def promote(ir, *args):
         ir['nodes'].append(copy.deepcopy(table))
     monkeypatch.setattr('product.native_synthesis.data_graphics.promote_data_graphics', promote)
@@ -468,3 +483,18 @@ def test_table_and_character_spacing_survive_resynthesis(monkeypatch, tmp_path):
     nodes = {n['id']: n for n in ir['nodes']}
     assert nodes['text']['character_spacing_pt'] == 1.5 and nodes['text']['line_spacing_pt'] == 26
     assert nodes['table'] == page['ir']['nodes'][1]
+
+
+def test_sprite_failure_then_transient_single_retry_is_not_cached(monkeypatch, tmp_path):
+    from product.native_synthesis.layerd_surface import DeckIconVectorPool
+    class Client:
+        def __init__(self, *args): pass
+        def generate_svg(self, *args, **kwargs):
+            return None if kwargs['trim_padding'] else '<svg viewBox="0 0 2048 2048"/>'
+    monkeypatch.setattr(svg, 'UnlimitedSvgClient', Client)
+    monkeypatch.setenv('IMAGE2PPT_MAX_SVG_SINGLE_RETRIES', '4')
+    pool = DeckIconVectorPool()
+    crop = np.full((40, 40, 3), 200, np.uint8)
+    result = svg.try_vectorize_assets(crop, [dict(id='icon', kind='icon', bbox=[0, 0, 40, 40])],
+        [], tmp_path, service_url='mock', icon_pool=pool)
+    assert result == {} and not pool.is_rejected(crop, 40, 40, 'icon')

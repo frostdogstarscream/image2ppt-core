@@ -1020,7 +1020,9 @@ def synthesize_slide_ir(
             if tn.get('line_spacing_pt'):
                 t_node['line_spacing_pt'] = round(max(1.0, float(tn['line_spacing_pt'])), 1)
 
-        if 'character_spacing_pt' in tn:
+        if (tn.get('character_spacing_pt') is not None
+                and not t_node.get('runs') and not t_node.get('paragraphs')
+                and '\n' not in t_node['text']):
             t_node['character_spacing_pt'] = tn['character_spacing_pt']
         for paragraph in t_node.get('paragraphs', []):
             if paragraph.get('bullet'):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import copy
 import math
 from pathlib import Path
 import re
@@ -1075,6 +1076,10 @@ def apply_refinement_patch(
                 tn['text'] = new_txt
 
     updated['locked_fields'] = locked_fields
+    if base_state.get('_calibrated_tables'):
+        updated['_calibrated_tables'] = copy.deepcopy(base_state['_calibrated_tables'])
+    if 'source_panel_ids' in base_state:
+        updated['source_panel_ids'] = copy.deepcopy(base_state['source_panel_ids'])
     updated['rejected_patch_items'] = rejected_patch_items
     if accepted_asset_patches:
         updated['asset_patches'] = accepted_asset_patches

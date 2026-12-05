@@ -339,9 +339,10 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
             try: generated.update(split_sprite_svg(svg,cells))
             except Exception: pass
     result={}
-    sprite_attempted = set(generated)
     single_attempted = set()
     deterministic_rejections = set()
+    if _max_svg_single_retries() == 0:
+        deterministic_rejections.update(generated)
     # Second pass retries only rejected or missing sprite candidates individually.
     retry_order = sorted(ordered, key=lambda c: 0 if c.get('kind') in ('icon', 'illustration') else 1)
     for attempt, c in [(False, c) for c in ordered] + [(True, c) for c in retry_order]:
@@ -383,9 +384,7 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
         except (ValueError,IndexError,ET.ParseError,RuntimeError,OSError): continue
     if icon_pool is not None:
         for candidate in ordered:
-            attempted = candidate['id'] in deterministic_rejections or (
-                candidate['id'] in sprite_attempted and candidate['id'] in single_attempted
-            )
+            attempted = candidate['id'] in deterministic_rejections
             if attempted and candidate['id'] not in result:
                 x, y, w, h = map(int, candidate['bbox'])
                 icon_pool.mark_rejected(feed_rgb[y:y+h, x:x+w], w, h, candidate['kind'])

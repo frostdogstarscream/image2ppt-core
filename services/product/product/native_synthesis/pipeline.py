@@ -1718,9 +1718,10 @@ def reconstruct_deck_native(
     pre_calibrated = {}
     from ..scorecard import fidelity
     pre_step5_scores = {}
-    for idx, (page, picture) in enumerate(zip(page_results, draft_renders), 1):
-        with Image.open(picture) as image:
-            pre_step5_scores[idx] = fidelity(page['source_rgb'], np.asarray(image.convert('RGB')))
+    if draft_render_backend == 'office_com':
+        for idx, (page, picture) in enumerate(zip(page_results, draft_renders), 1):
+            with Image.open(picture) as image:
+                pre_step5_scores[idx] = fidelity(page['source_rgb'], np.asarray(image.convert('RGB')))
     if draft_render_backend == 'office_com' and total_budget >= 1:
         try:
             calibrated_package = _calibrate_office_text(
