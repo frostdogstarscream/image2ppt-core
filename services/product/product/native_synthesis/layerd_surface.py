@@ -249,7 +249,7 @@ class DeckIconVectorPool:
         with self._lock:
             self._entries[self._key(crop, w, h, kind)] = (crop.copy(), svg, w, h)
 
-    def lookup(self, crop, w, h, kind, src_crop=None, erase_text_bboxes=()):
+    def lookup(self, crop, w, h, kind, src_crop=None, erase_text_bboxes=(), settled_crop=None):
         from .svg_vectorizer import rasterize_svg, _strip_border_bg_rgba
         with self._lock:
             entry = self._entries.get(self._key(crop, w, h, kind))
@@ -276,7 +276,10 @@ class DeckIconVectorPool:
                 mask &= ~excluded
             if (alpha == 0).mean() >= .94 or (alpha >= 200).mean() < .03 or not mask.any():
                 return None
-            if np.abs(rgba[..., :3].astype(float) - (src_crop if src_crop is not None else crop))[mask].mean() > 24:
+            if np.abs(rgba[..., :3].astype(float) - crop)[mask].mean() > 24:
+                return None
+            unsettled_mask = mask & ~settled_crop.astype(bool) if settled_crop is not None else mask
+            if unsettled_mask.any() and np.abs(rgba[..., :3].astype(float) - (src_crop if src_crop is not None else crop))[unsettled_mask].mean() > 24:
                 return None
             return svg
         except (ValueError, ET.ParseError, RuntimeError, OSError):

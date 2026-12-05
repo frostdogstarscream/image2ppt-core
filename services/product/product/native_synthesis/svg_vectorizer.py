@@ -248,7 +248,7 @@ def _max_svg_candidates() -> int:
         return 12
 
 
-def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache_dir=None, service_url=None, clean_rgb=None, icon_pool=None):
+def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache_dir=None, service_url=None, clean_rgb=None, icon_pool=None, settled_mask=None):
     if not candidates or _require_fitz() is None: return {}
     url=service_url or default_unlimited_svg_url(Path(__file__).resolve().parents[4])
     if not url: return {}
@@ -261,7 +261,7 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
         for candidate in ordered:
             x, y, w, h = map(int, candidate['bbox'])
             text_boxes = [(a-x, b-y, cw, ch) for a, b, cw, ch in candidate.get('erase_text_bboxes', [])]
-            hit = icon_pool.lookup(feed_rgb[y:y+h, x:x+w], w, h, candidate['kind'], src_crop=src_rgb[y:y+h, x:x+w], erase_text_bboxes=text_boxes)
+            hit = icon_pool.lookup(feed_rgb[y:y+h, x:x+w], w, h, candidate['kind'], src_crop=src_rgb[y:y+h, x:x+w], erase_text_bboxes=text_boxes, settled_crop=settled_mask[y:y+h, x:x+w] if settled_mask is not None else None)
             if hit:
                 generated[candidate['id']] = hit
     for sheet,cells in pack_sprite_sheet(feed_rgb,[c for c in ordered if max(c['bbox'][2:])<=520 and c['id'] not in generated]):
@@ -295,7 +295,10 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
             for a,b,cw,ch in boxes:
                 mask[max(0,int(b-y)):min(h,int(b+ch-y)),max(0,int(a-x)):min(w,int(a+cw-x))]=False
             if not mask.any(): continue
-            mae=float(np.abs(rgba[:,:,:3].astype(float)-src_rgb[y:y+h,x:x+w])[mask].mean())
+            mae=float(np.abs(rgba[:,:,:3].astype(float)-feed_rgb[y:y+h,x:x+w])[mask].mean())
+            unsettled_mask = mask & ~settled_mask[y:y+h,x:x+w].astype(bool) if settled_mask is not None else mask
+            if unsettled_mask.any() and np.abs(rgba[:,:,:3].astype(float)-src_rgb[y:y+h,x:x+w])[unsettled_mask].mean() > 24:
+                continue
             if mae>24: continue
             if Path(c['id']).name!=c['id']: continue
             out_dir.mkdir(parents=True,exist_ok=True); png=out_dir/f"{c['id']}.png"; vector=png.with_suffix('.svg')

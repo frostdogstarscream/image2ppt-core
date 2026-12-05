@@ -10,6 +10,61 @@ from product.native_synthesis.layerd_surface import (
 from product.native_synthesis import style_measure as sm, svg_vectorizer as svg, asset_cutout as assets
 
 
+@pytest.mark.parametrize('settled', [False, True])
+def test_photo_icon_cleanup_survives_surface(settled,tmp_path,monkeypatch):
+    source = np.full((100,160,3),180,np.uint8)
+    source[20:40,20:40] = [200,20,20]
+    bp = NativeSlideBlueprint(visual_assets=[
+        dict(id='icon',asset_kind='icon',bbox=[15,15,30,30]),
+        dict(id='photo',asset_kind='photo',bbox=[0,0,160,100],photo_clip='rect',clean_overlay_text=True)],
+        text_blocks=[dict(id='t',text='TEST',bbox=[80,60,30,15])] if settled else [])
+    surface = build_text_free_plate(source,bp,[],None)
+    if settled:
+        surface.settled_ids.add('t')
+        surface.settled_mask[55:80,75:115] = True
+    monkeypatch.setattr(svg,'try_vectorize_assets',lambda *a,**kw: {})
+    monkeypatch.setattr(assets,'try_vectorize_monochrome_icon',lambda *a,**kw: None)
+    rgba = np.zeros((30,30,4),np.uint8)
+    rgba[5:25,5:25] = [200,20,20,255]
+    monkeypatch.setattr(assets,'_extract_icon_zero_clip',lambda *a,**kw: (rgba,[15,15,30,30],0))
+    calls=[]
+    def clean(crop,box,plan,**kwargs):
+        calls.append(kwargs['extra_icon_boxes'])
+        result=crop.copy()
+        for x,y,w,h in kwargs['extra_icon_boxes']:
+            result[int(y):int(y+h),int(x):int(x+w)] = 180
+        return result
+    monkeypatch.setattr(assets,'_clean_photo_overlays',clean)
+    output,_=assets.extract_visual_assets(source,bp,{}, {},[],tmp_path,use_matting=False,text_free_surface=surface)
+    assert calls and calls[0]
+    with Image.open(tmp_path/next(a['path'] for a in output if a['id']=='photo')) as image:
+        assert np.all(np.array(image)[20:40,20:40,:3] == 180)
+
+
+def test_settled_badge_svg_and_pool_preserve_solid_interior(tmp_path,monkeypatch):
+    clean=np.full((60,100,3),[20,40,100],np.uint8)
+    clean[:5]=255
+    clean[-5:]=255
+    clean[:,:5]=255
+    clean[:,-5:]=255
+    source=clean.copy()
+    mask=np.zeros((60,100),bool)
+    mask[10:50,20:80]=True
+    source[mask]=255
+    vector='<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60"><rect x="5" y="5" width="90" height="50" fill="#142864"/></svg>'
+    monkeypatch.setattr(svg,'pack_sprite_sheet',lambda *a: [])
+    monkeypatch.setattr(svg.UnlimitedSvgClient,'generate_svg',lambda *a,**kw: vector)
+    pool=DeckIconVectorPool()
+    candidates=[dict(id='shell_header',kind='badge',bbox=[0,0,100,60],erase_text_bboxes=[])]
+    result=svg.try_vectorize_assets(source,candidates,[],tmp_path,service_url='http://mock',clean_rgb=clean,settled_mask=mask,icon_pool=pool)
+    assert 'shell_header' in result
+    assert np.all(result['shell_header']['rgba'][10:50,20:80,3] == 255)
+    assert pool.lookup(clean,100,60,'badge',src_crop=source,settled_crop=mask)
+    corrupted=source.copy()
+    corrupted[~mask]=255
+    assert pool.lookup(clean,100,60,'badge',src_crop=corrupted,settled_crop=mask) is None
+
+
 def test_grounded_icon_and_sibling_badge_survive_glued_ocr():
     clean = np.full((100, 180, 3), 240, np.uint8)
     source = clean.copy()

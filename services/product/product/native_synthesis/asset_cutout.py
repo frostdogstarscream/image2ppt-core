@@ -3575,7 +3575,7 @@ def extract_visual_assets(
             candidates.append(dict(id='shell_' + shape.id, bbox=box, kind='badge',
                                    erase_text_bboxes=[b for b in editable_boxes if _inter_area_box(b, box) > 0]))
     try:
-        vec_results = svg_vectorizer.try_vectorize_assets(source_rgb, candidates, vector_ocr, save_dir / 'vectorized', cache_dir=out_root / 'cache', clean_rgb=text_free_surface.plate_rgb if clean_surface_active else None, icon_pool=icon_vector_pool)
+        vec_results = svg_vectorizer.try_vectorize_assets(source_rgb, candidates, vector_ocr, save_dir / 'vectorized', cache_dir=out_root / 'cache', clean_rgb=text_free_surface.plate_rgb if clean_surface_active else None, icon_pool=icon_vector_pool, settled_mask=text_free_surface.settled_mask if clean_surface_active else None)
     except Exception:
         # Optional inference must never interrupt the established bitmap path.
         vec_results = {}
@@ -3808,7 +3808,7 @@ def extract_visual_assets(
             should_clean_photo = bool(va.clean_overlay_text or merged_erase_ids or has_hosted_ui or re_mode == 'clean_photo')
             photo_bp = work_bp
             photo_ocr = cleaned_ocr
-            if should_clean_photo and text_free_surface is not None:
+            if should_clean_photo and text_free_surface is not None and (text_free_surface.settled_ids or bool(text_free_surface.settled_mask.any())):
                 allowed_scrub_regions = np.zeros((bh, bw), bool)
                 scrub_boxes = {}
                 for text in work_bp.text_blocks:
@@ -3844,6 +3844,8 @@ def extract_visual_assets(
                 merged_erase_ids = [ident for ident in merged_erase_ids if ident not in removed_ids]
                 photo_ocr = [line for line in cleaned_ocr if not applied_covers(line.clean_bbox)]
                 should_clean_photo = bool(merged_erase_ids or has_hosted_ui
+                    or any(_inter_area_box(box, [x0, y0, bw, bh]) >= .35 * max(1.0, box[2] * box[3]) and box[2] * box[3] < .48 * bw * bh for box in extracted_icon_boxes)
+                    or any((getattr(shape, 'host_id', None) == va.id or host_of.get(shape.id) == va.id or shape.role in ('subcard', 'header_pill', 'banner', 'section_tag', 'circle_badge', 'dropdown_box')) and shape.bbox[2] * shape.bbox[3] < .48 * bw * bh and _inter_area_box(shape.bbox, [x0, y0, bw, bh]) >= .25 * max(1.0, shape.bbox[2] * shape.bbox[3]) for shape in photo_bp.shapes)
                     or any(not item.intrinsic and _inter_area_box(item.bbox, [x0, y0, bw, bh]) > 0 for item in photo_bp.text_blocks)
                     or any(not line.intrinsic_hint and _inter_area_box(line.clean_bbox, [x0, y0, bw, bh]) > 0 for line in photo_ocr))
             if should_clean_photo:

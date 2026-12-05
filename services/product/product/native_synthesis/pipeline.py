@@ -1637,7 +1637,7 @@ def reconstruct_deck_native(
                 'vlm_called': False,
             }
             if gate['verdict'] == 'PASS':
-                res['text_free_surface'].prefixes = []
+                res['text_free_surface'].prefixes = None
                 review_records.append(page_rev)
                 continue
 
@@ -1962,7 +1962,7 @@ def reconstruct_deck_native(
         surface = page.get('text_free_surface')
         if surface is not None:
             surface.stack = None
-            surface.prefixes = []
+            surface.prefixes = None
 
     calibrated = {}
     spacing_changes = {}
