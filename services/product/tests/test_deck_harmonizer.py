@@ -498,3 +498,34 @@ def test_sprite_failure_then_transient_single_retry_is_not_cached(monkeypatch, t
     result = svg.try_vectorize_assets(crop, [dict(id='icon', kind='icon', bbox=[0, 0, 40, 40])],
         [], tmp_path, service_url='mock', icon_pool=pool)
     assert result == {} and not pool.is_rejected(crop, 40, 40, 'icon')
+
+
+def test_b03_caption_clamp_and_stateless_overflow_rejection(monkeypatch):
+    from product.native_synthesis import one_shot_review, regional_gate as gate
+    from product.native_synthesis.contracts import TextPatch
+    tid, sid = 't_r4_caption', 's_r4_caption'
+    host_box = [297, 832, 1565, 74]
+    patched_box = [303, 849.52, 1553, 72]
+    node = dict(id=tid, type='text', text='Caption', bbox=[303, 834, 1553, 72],
+        source_text_bbox=[698, 855, 624, 28], vertical_anchor='middle', wrap=False,
+        font={'size_pt': 20, 'latin': 'Arial', 'ea': 'Arial'}, color='000000')
+    plan = NativeSlideBlueprint(shapes=[dict(id=sid, role='card', bbox=host_box)],
+        text_blocks=[dict(id=tid, parent_id=sid, bbox=node['source_text_bbox'])])
+    measured = dict(blueprint=plan, text_nodes=[node], parent_of={tid: sid}, shape_styles={})
+    def solve(source, blueprint, *args, **kwargs):
+        return {**copy.deepcopy(measured), 'blueprint': blueprint}
+    monkeypatch.setattr(one_shot_review, '_call_stage2_solver', solve)
+    source = np.full((1080, 1920, 3), 255, np.uint8)
+    updated, changed = one_shot_review.apply_refinement_patch(source, measured,
+        CropRefinementPatch(verdict='REVISE', text_patches=[TextPatch(id=tid, bbox=patched_box, anchor_id='caption_anchor')]), [], {})
+    assert changed and updated['text_nodes'][0]['bbox'] == [303, 834, 1553, 72]
+    first = dict(measured=measured, asset_bundle=AssetBundle(), ir={'nodes': [copy.deepcopy(node)]},
+        office_text_lines={tid: [[698, 855, 624, 28]]})
+    second = copy.deepcopy(first)
+    second['measured']['text_nodes'][0]['bbox'] = patched_box
+    second['ir']['nodes'][0]['bbox'] = patched_box
+    assert tid not in gate._native_layout_conflicts(second['measured'], second['ir'], second['office_text_lines'])['severe_card_overflow_names']
+    assert tid in gate._native_layout_conflicts(second['measured'], second['ir'], None)['severe_card_overflow_names']
+    result = gate.verify_and_merge_patch_groups(source, source, source, first, second)
+    assert not result['any_accepted'] and result['rejected_groups']
+    assert 'severe_card_overflow' in str(result['rejected_groups'])

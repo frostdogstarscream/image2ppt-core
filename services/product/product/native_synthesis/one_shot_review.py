@@ -987,6 +987,23 @@ def apply_refinement_patch(
             continue
         if 'bbox' in ef_t and ef_t['bbox'] is not None:
             tn['bbox'] = list(ef_t['bbox'])
+            host = sp_by_id_up.get(parent_of_up.get(tid) or '')
+            src_bb = tn.get('source_text_bbox') or tn['bbox']
+            if (
+                host is not None
+                and host.role in ('card', 'subcard', 'header_pill', 'section_tag', 'banner', 'arrow_tag', 'dropdown_box')
+                and not tn.get('wrap')
+                and '\n' not in str(tn.get('text', ''))
+                and tn.get('vertical_anchor') == 'middle'
+                and host.bbox[0] - 4 <= src_bb[0]
+                and src_bb[0] + src_bb[2] <= host.bbox[0] + host.bbox[2] + 4
+                and host.bbox[1] - 4 <= src_bb[1]
+                and src_bb[1] + src_bb[3] <= host.bbox[1] + host.bbox[3] + 4
+            ):
+                hx, hy, hw, hh = host.bbox
+                tx, ty, tw, th = tn['bbox'][0], tn['bbox'][1], min(tn['bbox'][2], hw), min(tn['bbox'][3], hh)
+                tn['bbox'] = [round(min(max(hx, tx), hx + hw - tw), 2),
+                              round(min(max(hy, ty), hy + hh - th), 2), round(tw, 2), round(th, 2)]
         if 'size_pt' in ef_t:
             tn['font']['size_pt'] = ef_t['size_pt']
             for p in tn.get('paragraphs', []):

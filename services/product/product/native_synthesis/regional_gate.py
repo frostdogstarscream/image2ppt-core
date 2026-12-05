@@ -1796,7 +1796,11 @@ def verify_and_merge_patch_groups(
         if pair not in before_layout['text_on_text_overlap_pairs']:
             for tid in pair:
                 layout_regressions[tid] = 'text_on_text_overlap'
-    for tid in set(after_layout['severe_card_overflow_names']) - set(before_layout['severe_card_overflow_names']):
+    frame_overflow_delta = (
+        set(_native_layout_conflicts(m2, ir2, None)['severe_card_overflow_names'])
+        - set(_native_layout_conflicts(m1, ir1, None)['severe_card_overflow_names'])
+    )
+    for tid in (set(after_layout['severe_card_overflow_names']) - set(before_layout['severe_card_overflow_names'])) | frame_overflow_delta:
         layout_regressions[tid] = 'severe_card_overflow'
     previous_spill = _office_card_overflows(m1, layout1, m1.get('anchor_pack'))
     for tid, spill in _office_card_overflows(m2, layout2, m2.get('anchor_pack')).items():
