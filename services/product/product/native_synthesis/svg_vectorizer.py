@@ -248,6 +248,20 @@ def _max_svg_candidates() -> int:
         return 12
 
 
+def _max_svg_single_retries():
+    try:
+        return max(0, int(os.environ.get('IMAGE2PPT_MAX_SVG_SINGLE_RETRIES', '4')))
+    except ValueError:
+        return 4
+
+
+def _single_svg_max_tokens():
+    try:
+        return max(256, min(3072, int(os.environ.get('IMAGE2PPT_SVG_SINGLE_MAX_TOKENS', '3072'))))
+    except ValueError:
+        return 3072
+
+
 def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache_dir=None, service_url=None, clean_rgb=None, icon_pool=None, settled_mask=None):
     if not candidates or _require_fitz() is None: return {}
     url=service_url or default_unlimited_svg_url(Path(__file__).resolve().parents[4])
@@ -272,17 +286,18 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
     result={}
     single_attempted = set()
     # Second pass retries only rejected or missing sprite candidates individually.
-    for c in ordered + ordered:
+    retry_order = sorted(ordered, key=lambda c: 0 if c.get('kind') in ('icon', 'illustration') else 1)
+    for attempt, c in [(False, c) for c in ordered] + [(True, c) for c in retry_order]:
         if c['id'] in result:
             continue
         try:
             x,y,w,h=map(int,c['bbox'])
             svg=generated.pop(c['id'], None)
             if not svg:
-                if c['id'] in single_attempted:
+                if not attempt or c['id'] in single_attempted or len(single_attempted) >= _max_svg_single_retries():
                     continue
                 single_attempted.add(c['id'])
-                svg=client.generate_svg(feed_rgb[y:y+h,x:x+w],max_new_tokens=3072,trim_padding=True)
+                svg=client.generate_svg(feed_rgb[y:y+h,x:x+w],max_new_tokens=_single_svg_max_tokens(),trim_padding=True)
             if not svg: continue
             x,y,w,h=map(int,c['bbox']); boxes=list(c.get('erase_text_bboxes',[]))
             if c['kind'] in ('badge','connector'):

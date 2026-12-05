@@ -29,6 +29,7 @@ from .layerd_surface import build_text_free_plate, DeckIconVectorPool
 from . import style_measure as _style_measure_mod
 from . import synthesizer as _synthesizer_mod
 from .blueprint import extract_blueprint
+from .deck_harmonizer import run_pipelined_perception_and_blueprints, harmonize_deck_blueprints
 from .compiler_bridge import compile_slide_irs, render_pptx_slides_once
 from .contracts import AssetBundle, CVAnchorPack, NativeSlideBlueprint
 from .crop_review import (
@@ -836,25 +837,9 @@ def _office_text_layouts(renders, backend, pptx_path, pages, *, require_png=Fals
     return layouts
 
 
-def reconstruct_page_native(
-    source_path: str | Path,
-    work_dir: str | Path,
-    *,
-    donor_paths: tuple[str | Path, ...] = (),
-    fonts_data: dict | None = None,
-    ocr_data: dict | None = None,
-    layer_dir: str | Path | None = None,
-    layout_data: dict | None = None,
-    anchor_pack: CVAnchorPack | None = None,
-    masks: dict[str, np.ndarray] | None = None,
-    lama_client=None,
-    deck_style: dict | None = None,
-    deck_master: dict | None = None,
-    job=None,
-    use_matting: bool = True,
-    icon_vector_pool=None,
-) -> dict:
-    """Run Stages 0–4 & 6 on one slide image with immutable `pass1/` snapshots."""
+def _prepare_page_perception(source_path, work_dir, *, fonts_data=None, ocr_data=None,
+                             layer_dir=None, layout_data=None, anchor_pack=None, masks=None,
+                             lama_client=None, deck_master=None, deck_style=None, precomputed=False):
     src_p = Path(source_path).resolve()
     wdir = Path(work_dir).resolve()
     wdir.mkdir(parents=True, exist_ok=True)
@@ -883,20 +868,20 @@ def reconstruct_page_native(
     if fonts_data is None:
         fonts_data = font_manifest([str(ln.get('text', '')) for ln in ocr_lines])
 
-    if layer_dir is None and (ROOT / '.runtime/parallel-services.json').is_file():
+    if not precomputed and layer_dir is None and (ROOT / '.runtime/parallel-services.json').is_file():
         try:
             layer_dir, _ = layer_evidence(snap, cache_dir)
         except Exception:
             layer_dir = None
 
-    if layout_data is None:
+    if not precomputed and layout_data is None:
         try:
             if layout_evidence.available():
                 layout_data = layout_evidence.detect(snap, cache_dir)
         except Exception:
             layout_data = None
 
-    if lama_client is None:
+    if not precomputed and lama_client is None:
         lama_client = _default_lama_client(cache_dir)
 
     if anchor_pack is None or masks is None:
@@ -910,18 +895,61 @@ def reconstruct_page_native(
             deck_master=deck_master or deck_style,
         )
 
-    blueprint, bp_receipt = extract_blueprint(
-        page_src_path,
-        ocr_data,
-        layout_data,
-        cache_dir,
-        deck_style=deck_style,
-        anchor_pack=anchor_pack,
-        masks=masks,
-        layer_dir=layer_dir,
-        deck_master=deck_master,
-        job=job,
+    return dict(snap=snap, page_src_path=page_src_path, src_rgb=src_rgb, ocr_data=ocr_data,
+                fonts_data=fonts_data, layer_dir=layer_dir, layout_data=layout_data,
+                lama_client=lama_client, anchor_pack=anchor_pack, masks=masks, cache_dir=cache_dir)
+
+
+def reconstruct_page_native(
+    source_path: str | Path,
+    work_dir: str | Path,
+    *,
+    donor_paths: tuple[str | Path, ...] = (),
+    fonts_data: dict | None = None,
+    ocr_data: dict | None = None,
+    layer_dir: str | Path | None = None,
+    layout_data: dict | None = None,
+    anchor_pack: CVAnchorPack | None = None,
+    masks: dict[str, np.ndarray] | None = None,
+    lama_client=None,
+    deck_style: dict | None = None,
+    deck_master: dict | None = None,
+    job=None,
+    use_matting: bool = True,
+    icon_vector_pool=None,
+    pre_blueprint: NativeSlideBlueprint | None = None,
+    pre_blueprint_receipt: dict | None = None,
+) -> dict:
+    """Run Stages 0–4 & 6 on one slide image with immutable `pass1/` snapshots."""
+    prep = _prepare_page_perception(
+        source_path, work_dir, fonts_data=fonts_data, ocr_data=ocr_data, layer_dir=layer_dir,
+        layout_data=layout_data, anchor_pack=anchor_pack, masks=masks, lama_client=lama_client,
+        deck_master=deck_master, deck_style=deck_style, precomputed=pre_blueprint is not None,
     )
+    snap, page_src_path, src_rgb = prep['snap'], prep['page_src_path'], prep['src_rgb']
+    ocr_data, fonts_data = prep['ocr_data'], prep['fonts_data']
+    layer_dir, layout_data, lama_client = prep['layer_dir'], prep['layout_data'], prep['lama_client']
+    anchor_pack, masks, cache_dir = prep['anchor_pack'], prep['masks'], prep['cache_dir']
+    ocr_lines = ocr_data.get('lines', [])
+    h, w = src_rgb.shape[:2]
+    wdir = Path(work_dir).resolve()
+    pass1_dir = wdir / 'pass1'
+
+    if pre_blueprint is not None:
+        blueprint, bp_receipt = pre_blueprint, pre_blueprint_receipt or {}
+    else:
+        blueprint, bp_receipt = extract_blueprint(
+            page_src_path,
+            ocr_data,
+            layout_data,
+            cache_dir,
+            deck_style=deck_style,
+            anchor_pack=anchor_pack,
+            masks=masks,
+            layer_dir=layer_dir,
+            deck_master=deck_master,
+            job=job,
+        )
 
     text_free_surface = build_text_free_plate(src_rgb, blueprint, ocr_lines, layer_dir, anchor_pack=anchor_pack, masks=masks)
     measured = _run_stage2_solver(
@@ -939,6 +967,8 @@ def reconstruct_page_native(
     raw_plan = (bp_receipt or {}).get('blueprint')
     if raw_plan and bp_receipt.get('source_sha256') == snap['source_sha256']:
         context = source_scene_context(NativeSlideBlueprint.model_validate(raw_plan), snap['source_sha256'])
+    elif not raw_plan:
+        context = source_scene_context(blueprint, snap['source_sha256'])
     else:
         context = {'source_sha256': snap['source_sha256'], 'panel_ids': [], 'embedded_ui': [], 'scenery': []}
     write(wdir / 'native-source-context.json', context)
@@ -1271,7 +1301,8 @@ class CalibrationVerificationError(RuntimeError):
 
 
 def _calibrate_office_text(
-    pages, compiled, renders, backend, directory, *, fit_spacing=False, max_office_renders=None, report=None
+    pages, compiled, renders, backend, directory, *, fit_spacing=False, max_office_renders=None, report=None,
+    max_rounds=None, eligible_pages=None,
 ):
     from .text_calibration import center_locked_text_ids, propose_text_calibration
     from .text_calibration import lock_office_peer_sizes
@@ -1369,6 +1400,10 @@ def _calibrate_office_text(
     remember(initial, best)
     fallback, second_spacing, proposals, peer_groups = {}, {}, {}, {}
     for i, page in zip(indexes, pages):
+        if eligible_pages is not None and i not in eligible_pages:
+            proposals[i] = {}
+            fallback[i], second_spacing[i], peer_groups[i] = {}, set(), []
+            continue
         ir = best[i]['ir']
         image, layout, _ = frames[i]
         args = page['source_rgb'], image, ir, layout
@@ -1400,7 +1435,7 @@ def _calibrate_office_text(
         proposals[i].update({k: (n, 'spacing') for k, n in spacing.items() if k not in severe})
 
     last = None
-    for round_no in range(1, min(2, budget) + 1):
+    for round_no in range(1, min(2, budget, max_rounds if max_rounds is not None else 2) + 1):
         if not any(proposals.values()):
             if round_no == 1 or last or not any(s['font'] or s['spacing'] for s in best.values()):
                 break
@@ -1533,6 +1568,29 @@ def _calibrate_office_text(
     return *chosen, (ledger['office_calibrated_spacing'] if fit_spacing else font_changes)
 
 
+def _sync_calibrated_ir_to_measured(page: dict) -> None:
+    measured = page['measured']
+    previous = {node['id']: node for node in page['pass1_state']['ir']['nodes']}
+    text_nodes = {node['id']: node for node in measured.get('text_nodes', [])}
+    for node in page['ir']['nodes']:
+        if node.get('type') != 'text' or node['id'] not in text_nodes or node == previous.get(node['id']):
+            continue
+        target = text_nodes[node['id']]
+        target['bbox'] = copy.deepcopy(node['bbox'])
+        if 'font' in node:
+            target.setdefault('font', {}).update(copy.deepcopy(node['font']))
+        for field in ('paragraphs', 'runs'):
+            if field in node:
+                target[field] = copy.deepcopy(node[field])
+        measured.setdefault('_locked_fields', {}).setdefault(node['id'], set()).update({'bbox', 'size_pt'})
+    measured['text_styles'] = _style_measure_mod._sync_text_styles_dict(measured.get('text_nodes', []))
+    page['pass1_state']['ir'] = copy.deepcopy(page['ir'])
+    page['pass1_state']['measured'] = clone_measured_state(measured)
+    page['ir_path'] = page['work_dir'] / 'slideir.json'
+    write(page['ir_path'], page['ir'])
+    write(page['work_dir'] / 'pass1' / 'slideir.json', page['ir'])
+
+
 def reconstruct_deck_native(
     image_paths: list[str | Path],
     output_dir: str | Path,
@@ -1581,21 +1639,47 @@ def reconstruct_deck_native(
         ocr_per_page=ocr_per_donor,
     )
 
+    prepared = []
+    harmonizer_report = dict(clusters=0, harmonized_shapes=0, harmonized_logos=0)
+    signature = inspect.signature(reconstruct_page_native)
+    supports_pre = 'pre_blueprint' in signature.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
+    if norm_sources and supports_pre:
+        def prepare(idx, source):
+            return _prepare_page_perception(source, out_root / f'page-{idx:02d}',
+                ocr_data=pre_ocr_by_src.get(source), deck_master=deck_master)
+
+        def plan(prep):
+            return extract_blueprint(prep['page_src_path'], prep['ocr_data'], prep['layout_data'], prep['cache_dir'],
+                anchor_pack=prep['anchor_pack'], masks=prep['masks'], layer_dir=prep['layer_dir'],
+                deck_master=deck_master, job=job)
+
+        prepared = run_pipelined_perception_and_blueprints(norm_sources,
+            prepare_page_perception_fn=prepare, extract_blueprint_fn=plan)
+        harmonized, harmonizer_report = harmonize_deck_blueprints([row[1] for row in prepared],
+            image_sizes=[(row[0]['src_rgb'].shape[1], row[0]['src_rgb'].shape[0]) for row in prepared],
+            anchor_packs=[row[0]['anchor_pack'] for row in prepared], deck_master=deck_master)
+
     icon_vector_pool = DeckIconVectorPool()
     page_results: list[dict] = []
     for idx, src in enumerate(norm_sources, 1):
         siblings = tuple(d for d in all_donors if d != src)
+        pre_args = {'ocr_data': pre_ocr_by_src.get(src)}
+        if prepared:
+            prep, _, receipt = prepared[idx-1]
+            pre_args = {key: prep[key] for key in ('ocr_data', 'fonts_data', 'layer_dir', 'layout_data', 'lama_client', 'anchor_pack', 'masks')}
+            pre_args.update(pre_blueprint=harmonized[idx-1], pre_blueprint_receipt=receipt)
         res = reconstruct_page_native(
             src,
             out_root / f'page-{idx:02d}',
             donor_paths=siblings,
             icon_vector_pool=icon_vector_pool,
-            ocr_data=pre_ocr_by_src.get(src),
+            **pre_args,
             deck_master=deck_master,
             job=job,
             use_matting=use_matting,
         )
-        res['text_free_surface'].stack = None
+        if res.get('text_free_surface') is not None:
+            res['text_free_surface'].stack = None
         page_results.append(res)
 
     pass1_ir_paths = [r['ir_path'] for r in page_results]
@@ -1607,6 +1691,29 @@ def reconstruct_deck_native(
         fallback_previews=draft_comp['previews'],
     )
     draft_lines = _office_text_layouts(draft_renders, draft_render_backend, draft_comp['pptx'], page_results)
+
+    total_budget = 3 if max_office_renders is None else max_office_renders
+    if not isinstance(total_budget, int) or total_budget < 0:
+        raise ValueError('max_office_renders must be a nonnegative integer')
+    pre_ledger = {'candidate_renders': 0, 'final_verify_renders': 0}
+    pre_cal_ran = False
+    pre_calibrated = {}
+    if draft_render_backend == 'office_com' and total_budget >= 1:
+        try:
+            calibrated_package = _calibrate_office_text(
+                page_results, draft_comp, draft_renders, draft_render_backend, out_root / 'pre_stage5_cal',
+                report=pre_ledger, fit_spacing=fit_spacing, max_office_renders=None, max_rounds=1,
+            )
+            pre_cal_ran = True
+            pre_calibrated = pre_ledger.get('office_calibrated_text', calibrated_package[3])
+            changed_pages = set(pre_calibrated) | set(pre_ledger.get('office_calibrated_spacing', {}))
+            if changed_pages:
+                draft_comp, draft_renders, draft_render_backend = calibrated_package[:3]
+                draft_lines = _office_text_layouts(draft_renders, draft_render_backend, draft_comp['pptx'], page_results)
+                for idx in changed_pages:
+                    _sync_calibrated_ir_to_measured(page_results[idx-1])
+        except (OSError, RuntimeError, ValueError) as error:
+            pre_ledger['pre_stage5_calibration_error'] = str(error)
 
     # Stage 5 Closed-Loop: Phase 5A Regional Gate -> Phase 5B Auto-Repair + 1:1 Crop-VLM -> `pass2_cand/` Staging
     review_records: list[dict] = []
@@ -1637,7 +1744,8 @@ def reconstruct_deck_native(
                 'vlm_called': False,
             }
             if gate['verdict'] == 'PASS':
-                res['text_free_surface'].prefixes = None
+                if res.get('text_free_surface') is not None:
+                    res['text_free_surface'].prefixes = None
                 review_records.append(page_rev)
                 continue
 
@@ -1970,7 +2078,10 @@ def reconstruct_deck_native(
     ledger = {'candidate_renders': 0, 'final_verify_renders': 0}
     if final_render_backend != 'office_com' and max_office_renders is not None:
         raise CalibrationVerificationError('A hard render budget requires a verified Office baseline')
-    if final_render_backend == 'office_com':
+    revised_page_idxs = {idx for idx, page in enumerate(page_results, 1)
+                         if page['ir'] != page['pass1_state']['ir']}
+    rem_budget = max(0, total_budget - pre_ledger.get('candidate_renders', 0) - pre_ledger.get('final_verify_renders', 0)) if max_office_renders is not None else max(1, 3 - pre_ledger.get('candidate_renders', 0))
+    if final_render_backend == 'office_com' and (revised_page_idxs or max_office_renders is not None or not pre_cal_ran):
         try:
             final_comp, final_renders, final_render_backend, calibrated = _calibrate_office_text(
                 page_results,
@@ -1980,7 +2091,9 @@ def reconstruct_deck_native(
                 out_root,
                 report=ledger,
                 fit_spacing=fit_spacing,
-                max_office_renders=max_office_renders,
+                max_office_renders=rem_budget if max_office_renders is not None else None,
+                max_rounds=None if not pre_cal_ran else min(2, rem_budget),
+                eligible_pages=revised_page_idxs if pre_cal_ran else None,
             )
             calibrated = ledger.get('office_calibrated_text', calibrated)
             spacing_changes = ledger.get('office_calibrated_spacing', {})
@@ -1992,6 +2105,13 @@ def reconstruct_deck_native(
             if max_office_renders is not None:
                 raise
             calibration_error = str(error)
+    for key in ('candidate_renders', 'final_verify_renders'):
+        ledger[key] = ledger.get(key, 0) + pre_ledger.get(key, 0)
+    for idx, ids in pre_calibrated.items():
+        calibrated[idx] = sorted(set(ids) | set(calibrated.get(idx, [])))
+    for idx, ids in pre_ledger.get('office_calibrated_spacing', {}).items():
+        spacing_changes[idx] = sorted(set(ids) | set(spacing_changes.get(idx, [])))
+    ledger['pre_stage5_calibration'] = pre_ledger
     for idx in calibrated.keys() | spacing_changes.keys():
         page = page_results[idx-1]
         page['ir_path'] = page['work_dir'] / 'slideir.json'
@@ -1999,6 +2119,7 @@ def reconstruct_deck_native(
     final_pptx = out_root / 'result.pptx'
     shutil.copy2(final_comp['pptx'], final_pptx)
     summary = {
+        'deck_harmonizer': harmonizer_report,
         'pptx': str(final_pptx),
         'pptx_sha256': digest(final_pptx),
         'revised': revised_any or bool(calibrated) or bool(spacing_changes),
