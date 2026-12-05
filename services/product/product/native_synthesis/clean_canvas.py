@@ -1484,7 +1484,12 @@ def build_clean_background(
     erase_mask |= non_logo_erase_mask
     global_protect_mask |= residual_protect & ~erase_mask
 
-    prefixes = layerd_prefixes if layerd_prefixes is not None else _load_layerd_prefix_composites(layer_dir, src_rgb)
+    valid_prefixes = isinstance(layerd_prefixes, list) and all(
+        isinstance(entry, (tuple, list)) and len(entry) == 2
+        and isinstance(entry[1], np.ndarray) and entry[1].shape == (*src_rgb.shape[:2], 4)
+        for entry in layerd_prefixes
+    )
+    prefixes = layerd_prefixes if valid_prefixes else _load_layerd_prefix_composites(layer_dir, src_rgb)
     candidates = []
     for tb in blueprint.text_blocks:
         box = _get_source_union_box(tb.id, tb.bbox)
@@ -1648,8 +1653,8 @@ def build_clean_background(
         forbidden_donor_mask=excluded_owners,
     )
 
-    if layer_dir is not None:
-        work, rem_mask = _try_layerd_base_fill(work, rem_mask, Path(layer_dir), prefixes=prefixes)
+    if layer_dir is not None or prefixes:
+        work, rem_mask = _try_layerd_base_fill(work, rem_mask, Path(layer_dir) if layer_dir is not None else None, prefixes=prefixes)
 
     if bg.mode == 'scenery_cleanplate':
         _fill_highlight_text_bands(work, rem_mask, erase_mask | global_protect_mask, scenic_text_boxes)

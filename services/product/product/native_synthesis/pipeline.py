@@ -737,6 +737,8 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
     state['extracted_assets'] = copy.deepcopy(state['asset_bundle'].assets)
     refresh = set(measured.pop('_refresh_decorations', ()))
     surface = page.get('text_free_surface')
+    valid_surface = surface is not None and isinstance(surface.plate_rgb, np.ndarray) and surface.plate_rgb.shape == page['source_rgb'].shape
+    settled = surface.settled_mask.astype(bool) if valid_surface and isinstance(surface.settled_mask, np.ndarray) and surface.settled_mask.shape == page['source_rgb'].shape[:2] else np.zeros(page['source_rgb'].shape[:2], dtype=bool)
     if refresh:
         source = page['source_rgb']
         ink = _style_measure_mod._build_fg_ink_mask(
@@ -748,9 +750,9 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
             page.get('masks'),
         )
         measured['masks'] = {**(measured.get('masks') or {}), 'fg_ink_mask': ink}
-        if surface is not None:
+        if valid_surface:
             source = surface.plate_rgb
-            ink = ink & ~surface.settled_mask
+            ink = ink.astype(bool) & ~settled
         for shape in measured['blueprint'].shapes:
             if shape.id in refresh:
                 measured['decorations'][shape.id] = _style_measure_mod.measure_decoration(
@@ -759,15 +761,16 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
     # Individually accepted groups can combine two separately budgeted selections.
     bundle = state['asset_bundle']
     if bundle.preserved_shell_shape_ids:
-        source = surface.plate_rgb if surface is not None else page['source_rgb']
+        source = surface.plate_rgb if valid_surface else page['source_rgb']
         shell_ink = (measured.get('masks') or {}).get('fg_ink_mask')
-        if surface is not None and shell_ink is not None:
-            shell_ink = shell_ink & ~surface.settled_mask
+        if shell_ink is not None:
+            shell_ink = shell_ink.astype(bool) & ~settled
         bundle.preserved_shell_shape_ids = _style_measure_mod._preserved_scenery_shells(
             source, rgb_to_lab(source), measured['blueprint'], measured['parent_of'],
             measured['shape_styles'], measured.get('decorations', {}),
             shell_ink,
             eligible_ids=set(bundle.preserved_shell_shape_ids),
+            content_source=page['source_rgb'],
         )
         measured['preserved_shell_shape_ids'] = list(bundle.preserved_shell_shape_ids)
     bg, _ = refresh_clean_background_incremental(
@@ -1008,7 +1011,6 @@ def reconstruct_page_native(
         'layout_data': layout_data,
         'layer_dir': layer_dir,
         'text_free_surface': text_free_surface,
-        'icon_vector_pool': icon_vector_pool,
         'anchor_pack': anchor_pack,
         'masks': masks,
         'deck_master': deck_master,
@@ -1593,6 +1595,7 @@ def reconstruct_deck_native(
             job=job,
             use_matting=use_matting,
         )
+        res['text_free_surface'].stack = None
         page_results.append(res)
 
     pass1_ir_paths = [r['ir_path'] for r in page_results]
@@ -1634,6 +1637,7 @@ def reconstruct_deck_native(
                 'vlm_called': False,
             }
             if gate['verdict'] == 'PASS':
+                res['text_free_surface'].prefixes = []
                 review_records.append(page_rev)
                 continue
 
@@ -1953,6 +1957,12 @@ def reconstruct_deck_native(
         final_comp = draft_comp
         final_renders = draft_renders
         final_render_backend = draft_render_backend
+
+    for page in page_results:
+        surface = page.get('text_free_surface')
+        if surface is not None:
+            surface.stack = None
+            surface.prefixes = []
 
     calibrated = {}
     spacing_changes = {}

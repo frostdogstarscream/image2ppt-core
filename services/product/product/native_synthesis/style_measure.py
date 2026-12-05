@@ -4213,7 +4213,7 @@ def _calibrate_text_block(
     return out
 
 
-def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink, *, eligible_ids=None):
+def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink, *, eligible_ids=None, content_source: np.ndarray | None = None):
     """Keep difficult text-bearing scenery surfaces only within the page plate budget."""
     if bp.background.mode != 'scenery_cleanplate':
         return []
@@ -4229,7 +4229,7 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
         ]
 
     excluded = np.zeros((height, width), bool) if ink is None else ink.copy()
-    content = content_mask(source)
+    content = content_mask(content_source if content_source is not None else source)
     for box in bp.background.scenery_keep_bboxes:
         content[roi(box)] = False
     owners = np.zeros(content.shape, np.int16)
@@ -6087,7 +6087,7 @@ def _deduplicate_source_substrings(measured, locked_fields=None):
             measured.get(key, {}).pop(sid, None)
 
 
-def _guard_section_columns(bp, source_rgb, shape_styles, locked_fields=None, *, measured=None):
+def _guard_section_columns(bp, source_rgb, shape_styles, locked_fields=None, *, measured=None, surface_ink_mask=None):
     measured = measured or {}
     parent_of = measured.get('parent_of') or {}
     tags = [shape for shape in bp.shapes if shape.role in ('section_tag', 'header_pill')]
@@ -6113,7 +6113,7 @@ def _guard_section_columns(bp, source_rgb, shape_styles, locked_fields=None, *, 
                         if mapping.get(node['id']) == shape.id:
                             mapping.pop(node['id'])
             if source_rgb is not None:
-                exclusion = (measured.get('masks') or {}).get('fg_ink_mask')
+                exclusion = surface_ink_mask if surface_ink_mask is not None else (measured.get('masks') or {}).get('fg_ink_mask')
                 if exclusion is None:
                     exclusion = np.zeros(source_rgb.shape[:2], dtype=bool)
                 style, _ = _sample_shape_style(source_rgb, shape, exclusion)
@@ -6125,6 +6125,8 @@ def _finalize_layout(
     slide_size: tuple[int, int],
     *,
     source_rgb: np.ndarray | None = None,
+    surface_rgb: np.ndarray | None = None,
+    surface_ink_mask: np.ndarray | None = None,
     extracted_assets: list[dict] | None = None,
     locked_fields: dict[str, set[str]] | None = None,
 ) -> dict:
@@ -6145,7 +6147,7 @@ def _finalize_layout(
         cards = [shape for shape in bp.shapes if shape.role in ('card', 'subcard') and _inter(source_box, shape.bbox) >= .20 * area]
         if parent_of.get(text_node['id']) not in {shape.id for shape in cards} and any(a.id != b.id and a.parent_id == b.parent_id and abs(a.bbox[0] - b.bbox[0]) >= min(a.bbox[2], b.bbox[2]) * .5 for a in cards for b in cards):
             text_node['_cross_card_spanning'] = True
-    _guard_section_columns(bp, source_rgb, shape_styles, lf, measured=measured)
+    _guard_section_columns(bp, surface_rgb if surface_rgb is not None else source_rgb, shape_styles, lf, measured=measured, surface_ink_mask=surface_ink_mask)
     _deduplicate_source_substrings(measured, lf)
 
     shell_ids = set(measured.get('preserved_shell_shape_ids', ()))
@@ -6950,7 +6952,7 @@ def solve_style_and_layout(
     shape_by_id = {s.id: s for s in bp.shapes}
     parent_of = _resolve_shape_children(bp.shapes, bp.visual_assets, bp.text_blocks)
     host_of = _resolve_unified_host_dag(bp.shapes, bp.visual_assets, bp.text_blocks, parent_of=parent_of)
-    shells = _preserved_scenery_shells(surf_rgb, surf_lab, bp, parent_of, shape_styles, decorations, surf_ink_mask)
+    shells = _preserved_scenery_shells(surf_rgb, surf_lab, bp, parent_of, shape_styles, decorations, surf_ink_mask, content_source=src_rgb)
     shell_shapes = [s for s in bp.shapes if s.id in shells]
     for block in bp.text_blocks:
         if block.parent_id in shells:
@@ -7065,7 +7067,7 @@ def solve_style_and_layout(
         'anchor_pack': pack,
         '_locked_fields': lf,
     }
-    return _finalize_layout(measured, (w_img, h_img), source_rgb=src_rgb, locked_fields=lf)
+    return _finalize_layout(measured, (w_img, h_img), source_rgb=src_rgb, surface_rgb=surf_rgb, surface_ink_mask=surf_ink_mask, locked_fields=lf)
 
 
 def refine_and_measure(

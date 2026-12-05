@@ -260,7 +260,8 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
     if icon_pool is not None:
         for candidate in ordered:
             x, y, w, h = map(int, candidate['bbox'])
-            hit = icon_pool.lookup(feed_rgb[y:y+h, x:x+w], w, h, candidate['kind'])
+            text_boxes = [(a-x, b-y, cw, ch) for a, b, cw, ch in candidate.get('erase_text_bboxes', [])]
+            hit = icon_pool.lookup(feed_rgb[y:y+h, x:x+w], w, h, candidate['kind'], src_crop=src_rgb[y:y+h, x:x+w], erase_text_bboxes=text_boxes)
             if hit:
                 generated[candidate['id']] = hit
     for sheet,cells in pack_sprite_sheet(feed_rgb,[c for c in ordered if max(c['bbox'][2:])<=520 and c['id'] not in generated]):
@@ -294,7 +295,7 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
             for a,b,cw,ch in boxes:
                 mask[max(0,int(b-y)):min(h,int(b+ch-y)),max(0,int(a-x)):min(w,int(a+cw-x))]=False
             if not mask.any(): continue
-            mae=float(np.abs(rgba[:,:,:3].astype(float)-feed_rgb[y:y+h,x:x+w])[mask].mean())
+            mae=float(np.abs(rgba[:,:,:3].astype(float)-src_rgb[y:y+h,x:x+w])[mask].mean())
             if mae>24: continue
             if Path(c['id']).name!=c['id']: continue
             out_dir.mkdir(parents=True,exist_ok=True); png=out_dir/f"{c['id']}.png"; vector=png.with_suffix('.svg')

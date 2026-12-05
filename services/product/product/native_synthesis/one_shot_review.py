@@ -844,6 +844,10 @@ def apply_refinement_patch(
         source_rgb, updated['blueprint'], ocr_lines, anchor_pack=pack, masks=eff_masks, src_lab=src_lab,
     )
     sp_by_id_up = {s.id: s for s in updated['blueprint'].shapes}
+    surf_rgb = surface_rgb if isinstance(surface_rgb, np.ndarray) and surface_rgb.shape == source_rgb.shape else source_rgb
+    surf_lab = rgb_to_lab(surf_rgb)
+    settled = surface_settled_mask.astype(bool) if isinstance(surface_settled_mask, np.ndarray) and surface_settled_mask.shape == fg_ink_up.shape else np.zeros_like(fg_ink_up, dtype=bool)
+    surf_ink_mask = fg_ink_up.astype(bool) & ~settled
     parent_of_up = updated.get('parent_of') or {}
     tn_by_id = {str(t['id']): t for t in updated['text_nodes']}
 
@@ -890,9 +894,9 @@ def apply_refinement_patch(
         sh_obj = sp_by_id_up.get(sh_id)
         if not st or sh_obj is None:
             return False
-        sh_excl = build_shape_surface_excl_mask(sh_obj, sh_obj.bbox, fg_ink_up, updated['blueprint'])
+        sh_excl = build_shape_surface_excl_mask(sh_obj, sh_obj.bbox, surf_ink_mask, updated['blueprint'])
         med_rgb, med_lab, clean_cnt = sample_clean_surface_rgb_lab(
-            source_rgb, src_lab, sh_obj.bbox, sh_excl, is_ellipse=(sh_obj.geometry == 'ellipse'),
+            surf_rgb, surf_lab, sh_obj.bbox, sh_excl, is_ellipse=(sh_obj.geometry == 'ellipse'),
         )
         req_rgb_t = hex_to_rgb(fill_hex)
         req_rgb = np.array(req_rgb_t, dtype=np.float32)
@@ -1087,7 +1091,6 @@ def apply_refinement_patch(
                                  or record.get('measurement_bbox') != shape.bbox
                                  or record.get('fill_gradient') != style.get('fill_gradient')):
             updated['decorations'][shape.id] = _style_measure.measure_decoration(
-                surface_rgb if surface_rgb is not None else source_rgb, shape, updated['blueprint'],
-                fg_ink_up & ~surface_settled_mask if surface_settled_mask is not None else fg_ink_up, style, locks=locked_fields)
+                surf_rgb, shape, updated['blueprint'], surf_ink_mask, style, locks=locked_fields)
     updated['text_styles'] = _style_measure._sync_text_styles_dict(updated['text_nodes'])
     return updated, True
