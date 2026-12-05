@@ -3288,13 +3288,15 @@ def extract_visual_assets(
     masks: dict[str, np.ndarray] | None = None,
     assets_subdir: str = '',
     asset_patches: Sequence[AssetPatch | dict] | None = None,
+    layer_dir=None,
+    text_free_surface=None,
+    icon_vector_pool=None,
 ) -> tuple[list[dict], dict]:
     """Read-only Stage 4 asset extraction with quantitative pixel reconstruction error gate
     and solid-core transparent PNG `<p:pic>` fallback.
 
     Strictly immutable: NEVER mutates `blueprint`, `parent_of`, `shape_styles`, `ocr_lines`,
-    or `measured['blueprint']` in place. Emits `AssetBundle` into `meta['asset_bundle']` and
-    `measured['_asset_bundle']` (when `measured` is a dict), returning `(extracted_assets, meta)`.
+    or `measured['blueprint']` in place. Returns the `AssetBundle` in `meta['asset_bundle']`.
     """
     h_img, w_img = source_rgb.shape[:2]
     source_lab = rgb_to_lab(source_rgb)
@@ -3562,7 +3564,7 @@ def extract_visual_assets(
             candidates.append(dict(id='shell_' + shape.id, bbox=box, kind='badge',
                                    erase_text_bboxes=[b for b in editable_boxes if _inter_area_box(b, box) > 0]))
     try:
-        vec_results = svg_vectorizer.try_vectorize_assets(source_rgb, candidates, ocr_lines, save_dir / 'vectorized', cache_dir=out_root / 'cache')
+        vec_results = svg_vectorizer.try_vectorize_assets(source_rgb, candidates, ocr_lines, save_dir / 'vectorized', cache_dir=out_root / 'cache', clean_rgb=text_free_surface.plate_rgb if text_free_surface is not None else None, icon_pool=icon_vector_pool)
     except Exception:
         # Optional inference must never interrupt the established bitmap path.
         vec_results = {}
@@ -3769,6 +3771,33 @@ def extract_visual_assets(
         # A previous accepted SVG must not accompany a newly rejected bitmap.
         png_path.with_suffix('.svg').unlink(missing_ok=True)
 
+        if va.asset_kind in ('icon', 'hero_cutout') and re_mode in (None, '', 'auto') and (text_free_surface is not None or layer_dir is not None):
+            from .layerd_surface import extract_verified_layerd_rgba
+            recovered = extract_verified_layerd_rgba(
+                source_rgb, [x0, y0, bw, bh],
+                stack=text_free_surface.stack if text_free_surface is not None else None,
+                layer_dir=None if text_free_surface is not None else layer_dir,
+                backing_rgb=text_free_surface.plate_rgb if text_free_surface is not None else bg_clean_rgb,
+                text_excl_mask=text_excl, asset_kind=va.asset_kind,
+            )
+            if recovered is not None:
+                rgba, box, quality = recovered
+                vector = None
+                if va.asset_kind == 'icon':
+                    backing = _render_actual_parent_backing((x0, y0, bw, bh), source_rgb, work_bp, work_styles, bg_clean_rgb=bg_clean_rgb)
+                    vector = try_vectorize_monochrome_icon(rgba, crop, np.clip(backing, 0, 255).astype('uint8'), box, shape_id=f'svec-{va.id}', z=1)
+                    extracted_icon_boxes.append(box)
+                else:
+                    hero_fg_mask[y0:y1, x0:x1] |= rgba[..., 3] >= 96
+                quality_by_id[va.id] = quality
+                if vector is not None:
+                    vector_shapes.append(vector)
+                    extracted_assets.append(dict(id=va.id, asset_kind='vector_icon', bbox=box, raw_bbox=box, raw_cut_edge_px=0, shape=vector))
+                else:
+                    Image.fromarray(rgba).save(png_path)
+                    extracted_assets.append(dict(id=va.id, asset_kind=va.asset_kind, bbox=box, raw_bbox=box, path=rel_asset_path, sha256=digest(png_path), purpose='module', raw_cut_edge_px=0))
+                continue
+
         if va.asset_kind == 'embedded_ui':
             rgba = _extract_embedded_ui(crop)
             Image.fromarray(rgba).save(png_path)
@@ -3793,15 +3822,39 @@ def extract_visual_assets(
                 for s in work_bp.shapes
             )
             should_clean_photo = bool(va.clean_overlay_text or merged_erase_ids or has_hosted_ui or re_mode == 'clean_photo')
+            photo_bp = work_bp
+            photo_ocr = cleaned_ocr
+            if should_clean_photo and text_free_surface is not None and text_free_surface.stack is not None:
+                settled = text_free_surface.settled_mask[y0:y1, x0:x1].copy()
+                text_regions = np.zeros_like(settled)
+                for text in work_bp.text_blocks:
+                    if text.id in text_free_surface.settled_ids and not text.intrinsic:
+                        tx, ty, tw, th = text.bbox
+                        pad = max(8, round(.24 * th))
+                        text_regions[max(0, int(ty)-pad-y0):max(0, int(ty+th)+pad-y0), max(0, int(tx)-pad-x0):max(0, int(tx+tw)+pad-x0)] = True
+                settled &= text_regions
+                for kx, ky, kw, kh in merged_keep_boxes:
+                    settled[max(0, int(ky)-y0):max(0, int(ky+kh)-y0), max(0, int(kx)-x0):max(0, int(kx+kw)-x0)] = False
+                crop[settled] = text_free_surface.plate_rgb[y0:y1, x0:x1][settled]
+                photo_bp = work_bp.model_copy(deep=True)
+                photo_bp.text_blocks = [t for t in photo_bp.text_blocks if t.id not in text_free_surface.settled_ids]
+                merged_erase_ids = [ident for ident in merged_erase_ids if ident not in text_free_surface.settled_ids]
+                def unsettled_line(line):
+                    lx, ly, lw, lh = line.clean_bbox
+                    region = text_free_surface.settled_mask[max(0, int(ly)):max(0, int(ly+lh)), max(0, int(lx)):max(0, int(lx+lw))]
+                    return not region.size or region.mean() < .9
+                photo_ocr = [line for line in cleaned_ocr if unsettled_line(line)]
+                remaining = [*photo_bp.text_blocks, *photo_bp.shapes, *[a for a in photo_bp.visual_assets if a.id != va.id]]
+                should_clean_photo = bool(merged_erase_ids or any(_inter_area_box(item.bbox, [x0, y0, bw, bh]) > 0 for item in remaining) or any(_inter_area_box(line.clean_bbox, [x0, y0, bw, bh]) > 0 for line in photo_ocr))
             if should_clean_photo:
                 crop = _clean_photo_overlays(
                     crop,
                     [x0, y0, bw, bh],
-                    work_bp,
+                    photo_bp,
                     photo_id=va.id,
                     overlay_erase_ids=merged_erase_ids,
                     intrinsic_keep_bboxes=merged_keep_boxes,
-                    cleaned_ocr_lines=cleaned_ocr,
+                    cleaned_ocr_lines=photo_ocr,
                     source_bboxes=source_bboxes,
                     host_of=host_of,
                     extra_icon_boxes=extracted_icon_boxes,
@@ -4581,8 +4634,6 @@ def extract_visual_assets(
             for text in (measured or {}).get('text_nodes', []):
                 if _is_text_in_asset_cavity(text, asset) and text['id'] in suppressed_text_ids:
                     suppressed_text_ids.remove(text['id'])
-    if isinstance(measured, dict):
-        measured['suppressed_text_ids'] = list(suppressed_text_ids)
     bundle = AssetBundle(
         assets=extracted_assets,
         preserved_shell_shape_ids=sorted(shells),
@@ -4590,8 +4641,6 @@ def extract_visual_assets(
         suppressed_text_ids=list(dict.fromkeys(suppressed_text_ids)),
         discovered_dividers=divider_specs,
     )
-    if isinstance(measured, dict):
-        measured['_asset_bundle'] = bundle
 
     meta = {
         'asset_bundle': bundle,

@@ -6298,6 +6298,8 @@ def solve_style_and_layout(
     *,
     masks: dict[str, np.ndarray] | None = None,
     ink_masks: dict[str, np.ndarray] | None = None,
+    surface_rgb: np.ndarray | None = None,
+    surface_settled_mask: np.ndarray | None = None,
     previous_decorations: dict | None = None,
     locked_fields: dict[str, set[str]] | None = None,
 ) -> dict:
@@ -6506,6 +6508,11 @@ def solve_style_and_layout(
 
     # 2. Pixel-accurate `fg_ink_mask` (NEVER full rectangular text/emoji/icon boxes!)
     fg_ink_mask = _build_fg_ink_mask(src_rgb, src_lab, bp, pack, local_masks, ink_masks)
+    surf_rgb = surface_rgb if isinstance(surface_rgb, np.ndarray) and surface_rgb.shape == src_rgb.shape else src_rgb
+    surf_lab = rgb_to_lab(surf_rgb) if surf_rgb is not src_rgb else src_lab
+    settled = surface_settled_mask if isinstance(surface_settled_mask, np.ndarray) and surface_settled_mask.shape == fg_ink_mask.shape else np.zeros_like(fg_ink_mask)
+    surf_ink_mask = fg_ink_mask & ~settled.astype(bool)
+
     local_masks['fg_ink_mask'] = fg_ink_mask
     local_masks.setdefault('fg_ink_union', fg_ink_mask)
 
@@ -6765,7 +6772,7 @@ def solve_style_and_layout(
         sw_i, sh_i = sx1 - sx0, sy1 - sy0
         if sw_i < 120 or sh_i < 160:
             continue
-        excl_card = fg_ink_mask[sy0:sy1, sx0:sx1].copy()
+        excl_card = surf_ink_mask[sy0:sy1, sx0:sx1].copy()
         for mb in media_boxes:
             mx0 = max(0, int(math.floor(mb[0])) - sx0)
             my0 = max(0, int(math.floor(mb[1])) - sy0)
@@ -6773,7 +6780,7 @@ def solve_style_and_layout(
             my1 = min(sh_i, int(math.ceil(mb[1] + mb[3])) - sy0)
             if mx1 > mx0 and my1 > my0:
                 excl_card[my0:my1, mx0:mx1] = True
-        sub_lab_c = src_lab[sy0:sy1, sx0:sx1]
+        sub_lab_c = surf_lab[sy0:sy1, sx0:sx1]
         y_b0, y_b1 = int(round(0.32 * sh_i)), int(round(0.94 * sh_i))
         body_clean = ~excl_card[y_b0:y_b1, 8:max(9, sw_i - 8)]
         if int(body_clean.sum()) < 80:
@@ -6787,6 +6794,9 @@ def solve_style_and_layout(
         hdr_h_det = 0
         for tb in bp.text_blocks:
             tx, ty, tw, th = tb.bbox
+            local_settled = settled[max(0, int(ty)):max(0, int(ty+th)), max(0, int(tx)):max(0, int(tx+tw))]
+            if local_settled.size and local_settled.mean() >= .9:
+                continue
             if _inter(tb.bbox, [sx0, sy0, sw_i, max_top_h]) > 0:
                 excl_card[max(0, math.floor(ty) - sy0):max(0, math.ceil(ty + th) - sy0),
                           max(0, math.floor(tx) - sx0):max(0, math.ceil(tx + tw) - sx0)] = True
@@ -6904,17 +6914,17 @@ def solve_style_and_layout(
                 if c_area <= 0.65 * s_area_c and _inter(c_sh.bbox, s_samp_bb) >= 0.65 * c_area:
                     s_media_boxes.append(list(c_sh.bbox))
         st_dict, suspect = _sample_shape_style(
-            src_rgb,
+            surf_rgb,
             s,
-            fg_ink_mask,
+            surf_ink_mask,
             sample_bbox=s_samp_bb,
             measure_outline=s.role not in ('card','subcard'),
-            src_lab=src_lab,
+            src_lab=surf_lab,
             icons=icon_specs,
             media_boxes=s_media_boxes,
             locked_fields=lf,
         )
-        decorations[s.id] = measure_decoration(src_rgb, s, bp, fg_ink_mask, st_dict,
+        decorations[s.id] = measure_decoration(surf_rgb, s, bp, surf_ink_mask, st_dict,
                                                (previous_decorations or {}).get(s.id), lf)
         shape_styles[s.id] = st_dict
         if suspect is not None:
@@ -6926,7 +6936,7 @@ def solve_style_and_layout(
         record = decorations[shape.id]
         removed_shadow = bool(record.get('shadow')) and not style.get('shadow')
         if record['fill'] != style.get('fill') or record.get('fill_gradient') != style.get('fill_gradient'):
-            decorations[shape.id] = measure_decoration(src_rgb, shape, bp, fg_ink_mask, style, locks=lf)
+            decorations[shape.id] = measure_decoration(surf_rgb, shape, bp, surf_ink_mask, style, locks=lf)
         if removed_shadow:
             style.pop('shadow', None)
             decorations[shape.id].pop('shadow', None)
@@ -6940,7 +6950,7 @@ def solve_style_and_layout(
     shape_by_id = {s.id: s for s in bp.shapes}
     parent_of = _resolve_shape_children(bp.shapes, bp.visual_assets, bp.text_blocks)
     host_of = _resolve_unified_host_dag(bp.shapes, bp.visual_assets, bp.text_blocks, parent_of=parent_of)
-    shells = _preserved_scenery_shells(src_rgb, src_lab, bp, parent_of, shape_styles, decorations, fg_ink_mask)
+    shells = _preserved_scenery_shells(surf_rgb, surf_lab, bp, parent_of, shape_styles, decorations, surf_ink_mask)
     shell_shapes = [s for s in bp.shapes if s.id in shells]
     for block in bp.text_blocks:
         if block.parent_id in shells:
@@ -7067,6 +7077,8 @@ def refine_and_measure(
     anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
     ink_masks: dict[str, np.ndarray] | None = None,
+    surface_rgb: np.ndarray | None = None,
+    surface_settled_mask: np.ndarray | None = None,
     previous_decorations: dict | None = None,
     locked_fields: dict[str, set[str]] | None = None,
     fonts_manifest: dict | None = None,
@@ -7083,5 +7095,7 @@ def refine_and_measure(
         masks=masks,
         ink_masks=ink_masks,
         previous_decorations=previous_decorations,
+        surface_rgb=surface_rgb,
+        surface_settled_mask=surface_settled_mask,
         locked_fields=locked_fields,
     )

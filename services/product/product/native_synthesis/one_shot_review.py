@@ -369,6 +369,8 @@ def _call_stage2_solver(
     *,
     anchor_pack: CVAnchorPack | None,
     masks: dict[str, np.ndarray] | None,
+    surface_rgb=None,
+    surface_settled_mask=None,
     previous_decorations: dict | None = None,
     locked_fields: dict[str, set[str]],
 ) -> dict:
@@ -376,7 +378,7 @@ def _call_stage2_solver(
     if callable(solve_fn) and anchor_pack is not None:
         sig = inspect.signature(solve_fn)
         kw = {}
-        for k, v in (('masks', masks), ('ink_masks', masks), ('previous_decorations', previous_decorations), ('locked_fields', locked_fields)):
+        for k, v in (('surface_rgb', surface_rgb), ('surface_settled_mask', surface_settled_mask), ('masks', masks), ('ink_masks', masks), ('previous_decorations', previous_decorations), ('locked_fields', locked_fields)):
             if k in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
                 kw[k] = v
         return solve_fn(source_rgb, anchor_pack, bp, ocr_lines, fonts_manifest, **kw)
@@ -384,7 +386,7 @@ def _call_stage2_solver(
     ref_fn = _style_measure.refine_and_measure
     sig = inspect.signature(ref_fn)
     kw = {}
-    for k, v in (('anchor_pack', anchor_pack), ('masks', masks), ('ink_masks', masks), ('previous_decorations', previous_decorations), ('locked_fields', locked_fields)):
+    for k, v in (('surface_rgb', surface_rgb), ('surface_settled_mask', surface_settled_mask), ('anchor_pack', anchor_pack), ('masks', masks), ('ink_masks', masks), ('previous_decorations', previous_decorations), ('locked_fields', locked_fields)):
         if k in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
             kw[k] = v
     return ref_fn(source_rgb, bp, ocr_lines, fonts_manifest, **kw)
@@ -418,6 +420,8 @@ def apply_refinement_patch(
     fonts_manifest: dict,
     *,
     ir: dict | None = None,
+    surface_rgb=None,
+    surface_settled_mask=None,
     anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
 ) -> tuple[dict, bool]:
@@ -814,6 +818,8 @@ def apply_refinement_patch(
         ocr_lines,
         fonts_manifest,
         anchor_pack=pack,
+        surface_rgb=surface_rgb,
+        surface_settled_mask=surface_settled_mask,
         masks=eff_masks,
         previous_decorations=base_state.get('decorations'),
         locked_fields=locked_fields,
@@ -1081,6 +1087,7 @@ def apply_refinement_patch(
                                  or record.get('measurement_bbox') != shape.bbox
                                  or record.get('fill_gradient') != style.get('fill_gradient')):
             updated['decorations'][shape.id] = _style_measure.measure_decoration(
-                source_rgb, shape, updated['blueprint'], fg_ink_up, style, locks=locked_fields)
+                surface_rgb if surface_rgb is not None else source_rgb, shape, updated['blueprint'],
+                fg_ink_up & ~surface_settled_mask if surface_settled_mask is not None else fg_ink_up, style, locks=locked_fields)
     updated['text_styles'] = _style_measure._sync_text_styles_dict(updated['text_nodes'])
     return updated, True

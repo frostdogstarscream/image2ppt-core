@@ -1152,6 +1152,7 @@ def build_clean_background(
     *,
     donor_paths: tuple[str | Path, ...] = (),
     layer_dir: str | Path | None = None,
+    layerd_prefixes: list[tuple[int, np.ndarray]] | None = None,
     lama_client=None,
     anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
@@ -1483,7 +1484,7 @@ def build_clean_background(
     erase_mask |= non_logo_erase_mask
     global_protect_mask |= residual_protect & ~erase_mask
 
-    prefixes = _load_layerd_prefix_composites(layer_dir, src_rgb)
+    prefixes = layerd_prefixes if layerd_prefixes is not None else _load_layerd_prefix_composites(layer_dir, src_rgb)
     candidates = []
     for tb in blueprint.text_blocks:
         box = _get_source_union_box(tb.id, tb.bbox)

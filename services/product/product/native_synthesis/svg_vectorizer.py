@@ -2,6 +2,7 @@
 from pathlib import Path
 from copy import deepcopy
 import re
+import os
 import xml.etree.ElementTree as ET
 import numpy as np
 from PIL import Image
@@ -239,15 +240,30 @@ def rasterize_svg(svg, width, height):
         return np.array(Image.fromarray(rgba).resize((width,height),Image.Resampling.LANCZOS))
 
 
-def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache_dir=None, service_url=None):
+def _max_svg_candidates() -> int:
+    """Bound optional vectorization without changing the two-icon request size."""
+    try:
+        return max(0, int(os.environ.get('IMAGE2PPT_MAX_SVG_CANDIDATES', '12')))
+    except ValueError:
+        return 12
+
+
+def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache_dir=None, service_url=None, clean_rgb=None, icon_pool=None):
     if not candidates or _require_fitz() is None: return {}
     url=service_url or default_unlimited_svg_url(Path(__file__).resolve().parents[4])
     if not url: return {}
     out_dir=Path(out_dir); client=UnlimitedSvgClient(url,cache_dir or out_dir/'svg-cache'); generated={}
     valid=[c for c in candidates if len(c['bbox'])==4 and min(c['bbox'][2:])>=14 and c['bbox'][0]>=0 and c['bbox'][1]>=0 and c['bbox'][0]+c['bbox'][2]<=src_rgb.shape[1] and c['bbox'][1]+c['bbox'][3]<=src_rgb.shape[0]]
     # Two icons per request keep generation within the server token budget.
-    ordered=sorted(valid,key=lambda c:(0 if c.get('kind')=='badge' else 1, c['bbox'][2]*c['bbox'][3]))[:4]
-    for sheet,cells in pack_sprite_sheet(src_rgb,[c for c in ordered if max(c['bbox'][2:])<=520]):
+    ordered=sorted(valid,key=lambda c:(0 if c.get('kind')=='badge' else 1, c['bbox'][2]*c['bbox'][3]))[:_max_svg_candidates()]
+    feed_rgb = clean_rgb if isinstance(clean_rgb, np.ndarray) and clean_rgb.shape == src_rgb.shape else src_rgb
+    if icon_pool is not None:
+        for candidate in ordered:
+            x, y, w, h = map(int, candidate['bbox'])
+            hit = icon_pool.lookup(feed_rgb[y:y+h, x:x+w], w, h, candidate['kind'])
+            if hit:
+                generated[candidate['id']] = hit
+    for sheet,cells in pack_sprite_sheet(feed_rgb,[c for c in ordered if max(c['bbox'][2:])<=520 and c['id'] not in generated]):
         svg=client.generate_svg(sheet,max_new_tokens=3072,trim_padding=False)
         if svg:
             try: generated.update(split_sprite_svg(svg,cells))
@@ -265,24 +281,26 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
                 if c['id'] in single_attempted:
                     continue
                 single_attempted.add(c['id'])
-                svg=client.generate_svg(src_rgb[y:y+h,x:x+w],max_new_tokens=3072,trim_padding=True)
+                svg=client.generate_svg(feed_rgb[y:y+h,x:x+w],max_new_tokens=3072,trim_padding=True)
             if not svg: continue
             x,y,w,h=map(int,c['bbox']); boxes=list(c.get('erase_text_bboxes',[]))
             if c['kind'] in ('badge','connector'):
                 boxes.extend(line['bbox'] for line in ocr_lines if 'bbox' in line and _overlap((x,y,x+w,y+h),(line['bbox'][0],line['bbox'][1],line['bbox'][0]+line['bbox'][2],line['bbox'][1]+line['bbox'][3]))>0)
             vx,vy,vw,vh=_view(ET.fromstring(svg))
-            svg=clean_and_deletter_svg(svg,[(vx+(a-x)*vw/w,vy+(b-y)*vh/h,cw*vw/w,ch*vh/h) for a,b,cw,ch in boxes], source_crop=src_rgb[y:y+h,x:x+w])
-            rgba=_strip_border_bg_rgba(rasterize_svg(svg,w,h), src_rgb[y:y+h,x:x+w]); alpha=rgba[:,:,3]
+            svg=clean_and_deletter_svg(svg,[(vx+(a-x)*vw/w,vy+(b-y)*vh/h,cw*vw/w,ch*vh/h) for a,b,cw,ch in boxes], source_crop=feed_rgb[y:y+h,x:x+w])
+            rgba=_strip_border_bg_rgba(rasterize_svg(svg,w,h), feed_rgb[y:y+h,x:x+w]); alpha=rgba[:,:,3]
             if np.mean(alpha==0)>=.94 or np.mean(alpha>=200)<.03: continue
             mask=alpha>=180
             for a,b,cw,ch in boxes:
                 mask[max(0,int(b-y)):min(h,int(b+ch-y)),max(0,int(a-x)):min(w,int(a+cw-x))]=False
             if not mask.any(): continue
-            mae=float(np.abs(rgba[:,:,:3].astype(float)-src_rgb[y:y+h,x:x+w])[mask].mean())
+            mae=float(np.abs(rgba[:,:,:3].astype(float)-feed_rgb[y:y+h,x:x+w])[mask].mean())
             if mae>24: continue
             if Path(c['id']).name!=c['id']: continue
             out_dir.mkdir(parents=True,exist_ok=True); png=out_dir/f"{c['id']}.png"; vector=png.with_suffix('.svg')
             Image.fromarray(rgba).save(png); vector.write_text(svg,encoding='utf-8')
+            if icon_pool is not None:
+                icon_pool.store(feed_rgb[y:y+h, x:x+w], svg, w, h, c['kind'])
             result[c['id']]=dict(id=c['id'],png_path=png,svg_path=vector,bbox=[x,y,w,h],rgba=rgba,mae=mae,custom_paths=None)
         except (ValueError,IndexError,ET.ParseError,RuntimeError,OSError): continue
     return result

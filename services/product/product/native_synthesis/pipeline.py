@@ -25,6 +25,7 @@ from ..parallel_config import ROOT
 from ..recovery.lama_adapter import LamaClient
 from . import asset_cutout as _asset_cutout_mod
 from . import clean_canvas as _clean_canvas_mod
+from .layerd_surface import build_text_free_plate, DeckIconVectorPool
 from . import style_measure as _style_measure_mod
 from . import synthesizer as _synthesizer_mod
 from .blueprint import extract_blueprint
@@ -162,6 +163,8 @@ def _run_stage2_solver(
     fonts_data: dict,
     *,
     masks: dict[str, np.ndarray] | None = None,
+    surface_rgb=None,
+    surface_settled_mask=None,
     previous_decorations: dict | None = None,
     locked_fields: dict[str, set[str]] | None = None,
 ) -> dict:
@@ -176,6 +179,8 @@ def _run_stage2_solver(
             ocr_lines,
             fonts_data,
             masks=masks,
+            surface_rgb=surface_rgb,
+            surface_settled_mask=surface_settled_mask,
             ink_masks=masks,
             locked_fields=locked_fields,
             previous_decorations=previous_decorations,
@@ -189,6 +194,8 @@ def _run_stage2_solver(
             fonts_data,
             anchor_pack=anchor_pack,
             masks=masks,
+            surface_rgb=surface_rgb,
+            surface_settled_mask=surface_settled_mask,
             ink_masks=masks,
             locked_fields=locked_fields,
             previous_decorations=previous_decorations,
@@ -230,6 +237,7 @@ def _run_stage3_clean_canvas(
     rel_out_path: str,
     donor_paths: tuple[str | Path, ...] = (),
     layer_dir: str | Path | None = None,
+    layerd_prefixes=None,
     lama_client=None,
     anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
@@ -271,6 +279,7 @@ def _run_stage3_clean_canvas(
             target_dir,
             donor_paths=donor_paths,
             layer_dir=layer_dir,
+            layerd_prefixes=layerd_prefixes,
             lama_client=lama_client,
             anchor_pack=anchor_pack,
             masks={**(masks or {}), **(measured.get('masks') or {})},
@@ -301,6 +310,7 @@ def _run_stage3_clean_canvas(
             target_dir,
             donor_paths=donor_paths,
             layer_dir=layer_dir,
+            layerd_prefixes=layerd_prefixes,
             lama_client=None,
             anchor_pack=anchor_pack,
             masks={**(masks or {}), **(measured.get('masks') or {})},
@@ -346,6 +356,9 @@ def _run_stage4_extract_assets(
     anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
     asset_patches=None,
+    layer_dir=None,
+    text_free_surface=None,
+    icon_vector_pool=None,
 ) -> tuple[list[dict], AssetBundle]:
     """Run Stage 4 asset extraction without mutating caller `measured`, normalizing relative POSIX paths."""
     fn = _asset_cutout_mod.extract_visual_assets
@@ -373,6 +386,9 @@ def _run_stage4_extract_assets(
         masks=masks,
         assets_subdir=assets_subdir,
         asset_patches=asset_patches,
+        layer_dir=layer_dir,
+        text_free_surface=text_free_surface,
+        icon_vector_pool=icon_vector_pool,
     )
 
     subdir_posix = Path(assets_subdir).as_posix().strip('/')
@@ -579,6 +595,7 @@ def refresh_clean_background_incremental(
     *,
     donor_paths: tuple[str | Path, ...] = (),
     layer_dir: str | Path | None = None,
+    layerd_prefixes=None,
     lama_client=None,
     anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
@@ -655,6 +672,7 @@ def refresh_clean_background_incremental(
         rel_out_path=rel_out_path,
         donor_paths=donor_paths,
         layer_dir=layer_dir,
+        layerd_prefixes=layerd_prefixes,
         lama_client=lama_client,
         anchor_pack=anchor_pack,
         masks=masks,
@@ -718,6 +736,7 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
             state['asset_bundle'].assets[index] = copy.deepcopy(original)
     state['extracted_assets'] = copy.deepcopy(state['asset_bundle'].assets)
     refresh = set(measured.pop('_refresh_decorations', ()))
+    surface = page.get('text_free_surface')
     if refresh:
         source = page['source_rgb']
         ink = _style_measure_mod._build_fg_ink_mask(
@@ -729,6 +748,9 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
             page.get('masks'),
         )
         measured['masks'] = {**(measured.get('masks') or {}), 'fg_ink_mask': ink}
+        if surface is not None:
+            source = surface.plate_rgb
+            ink = ink & ~surface.settled_mask
         for shape in measured['blueprint'].shapes:
             if shape.id in refresh:
                 measured['decorations'][shape.id] = _style_measure_mod.measure_decoration(
@@ -737,11 +759,14 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
     # Individually accepted groups can combine two separately budgeted selections.
     bundle = state['asset_bundle']
     if bundle.preserved_shell_shape_ids:
-        source = page['source_rgb']
+        source = surface.plate_rgb if surface is not None else page['source_rgb']
+        shell_ink = (measured.get('masks') or {}).get('fg_ink_mask')
+        if surface is not None and shell_ink is not None:
+            shell_ink = shell_ink & ~surface.settled_mask
         bundle.preserved_shell_shape_ids = _style_measure_mod._preserved_scenery_shells(
             source, rgb_to_lab(source), measured['blueprint'], measured['parent_of'],
             measured['shape_styles'], measured.get('decorations', {}),
-            (measured.get('masks') or {}).get('fg_ink_mask'),
+            shell_ink,
             eligible_ids=set(bundle.preserved_shell_shape_ids),
         )
         measured['preserved_shell_shape_ids'] = list(bundle.preserved_shell_shape_ids)
@@ -749,6 +774,7 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
         page['source_rgb'], base['measured'], base['asset_bundle'], base['bg_result'],
         state['measured'], state['asset_bundle'], ocr_lines, wdir,
         donor_paths=page['donor_paths'], layer_dir=page['layer_dir'], lama_client=page['lama_client'],
+        layerd_prefixes=page['text_free_surface'].prefixes if page.get('text_free_surface') else None,
         anchor_pack=page['anchor_pack'], masks=page['masks'],
         rel_out_path=f'pass2_hybrid/{iteration}/bg-clean.png',
     )
@@ -823,6 +849,7 @@ def reconstruct_page_native(
     deck_master: dict | None = None,
     job=None,
     use_matting: bool = True,
+    icon_vector_pool=None,
 ) -> dict:
     """Run Stages 0–4 & 6 on one slide image with immutable `pass1/` snapshots."""
     src_p = Path(source_path).resolve()
@@ -893,12 +920,15 @@ def reconstruct_page_native(
         job=job,
     )
 
+    text_free_surface = build_text_free_plate(src_rgb, blueprint, ocr_lines, layer_dir, anchor_pack=anchor_pack, masks=masks)
     measured = _run_stage2_solver(
         src_rgb,
         anchor_pack,
         blueprint,
         ocr_lines,
         fonts_data,
+        surface_rgb=text_free_surface.plate_rgb,
+        surface_settled_mask=text_free_surface.settled_mask,
         masks=masks,
     )
     # Source roles are captured before anchor fitting. An oversized output picture
@@ -918,6 +948,9 @@ def reconstruct_page_native(
         ocr_lines,
         wdir,
         assets_subdir='pass1/assets',
+        layer_dir=layer_dir,
+        text_free_surface=text_free_surface,
+        icon_vector_pool=icon_vector_pool,
         lama_client=lama_client,
         use_matting=use_matting,
         anchor_pack=anchor_pack,
@@ -931,6 +964,7 @@ def reconstruct_page_native(
         ocr_lines,
         wdir,
         rel_out_path='pass1/bg-clean.png',
+        layerd_prefixes=text_free_surface.prefixes,
         donor_paths=donor_paths,
         layer_dir=layer_dir,
         lama_client=lama_client,
@@ -973,6 +1007,8 @@ def reconstruct_page_native(
         'ocr_data': ocr_data,
         'layout_data': layout_data,
         'layer_dir': layer_dir,
+        'text_free_surface': text_free_surface,
+        'icon_vector_pool': icon_vector_pool,
         'anchor_pack': anchor_pack,
         'masks': masks,
         'deck_master': deck_master,
@@ -1543,6 +1579,7 @@ def reconstruct_deck_native(
         ocr_per_page=ocr_per_donor,
     )
 
+    icon_vector_pool = DeckIconVectorPool()
     page_results: list[dict] = []
     for idx, src in enumerate(norm_sources, 1):
         siblings = tuple(d for d in all_donors if d != src)
@@ -1550,6 +1587,7 @@ def reconstruct_deck_native(
             src,
             out_root / f'page-{idx:02d}',
             donor_paths=siblings,
+            icon_vector_pool=icon_vector_pool,
             ocr_data=pre_ocr_by_src.get(src),
             deck_master=deck_master,
             job=job,
@@ -1639,6 +1677,8 @@ def reconstruct_deck_native(
                 anchor_pack=res['anchor_pack'],
                 masks=res['masks'],
                 ir=res['ir'],
+                surface_rgb=res['text_free_surface'].plate_rgb,
+                surface_settled_mask=res['text_free_surface'].settled_mask,
             )
             if not changed and not (combined_patch.asset_patches or combined_patch.added_assets):
                 page_rev['staged_pass2'] = False
@@ -1656,6 +1696,9 @@ def reconstruct_deck_native(
                 ocr_lines_p,
                 wdir,
                 assets_subdir='pass2_cand/assets',
+                layer_dir=res['layer_dir'],
+                text_free_surface=res['text_free_surface'],
+                icon_vector_pool=icon_vector_pool,
                 lama_client=res['lama_client'],
                 use_matting=use_matting,
                 anchor_pack=res['anchor_pack'],
@@ -1675,6 +1718,7 @@ def reconstruct_deck_native(
                 wdir,
                 donor_paths=res['donor_paths'],
                 layer_dir=res['layer_dir'],
+                layerd_prefixes=res['text_free_surface'].prefixes,
                 lama_client=res['lama_client'],
                 anchor_pack=res['anchor_pack'],
                 masks=res['masks'],
