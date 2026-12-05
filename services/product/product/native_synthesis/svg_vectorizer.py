@@ -78,8 +78,10 @@ def _bounds(element, ids, seen=()):
                 if kind == 'M':
                     start = current.copy(); command = 'l' if relative else 'L'
     elif tag not in ('defs','linearGradient','radialGradient'):
+        eid = element.get('id')
+        next_seen = seen + ((eid,) if eid else ())
         for child in element:
-            box = _bounds(child, ids, seen)
+            box = _bounds(child, ids, next_seen)
             if box:
                 points.extend([(box[0],box[1]),(box[2],box[1]),(box[0],box[3]),(box[2],box[3])])
     if not points:
@@ -116,6 +118,52 @@ def _overlap(a,b):
 def clean_and_deletter_svg(svg: str, erase_text_bboxes=(), source_crop=None) -> str:
     root = ET.fromstring(svg); vx,vy,vw,vh = _view(root)
     ids = {e.get('id'):e for e in root.iter() if e.get('id')}
+    parents = {child: parent for parent in root.iter() for child in parent}
+    invalid_uses = []
+    for element in root.iter():
+        if _tag(element) != 'use':
+            continue
+        href = element.get('href', element.get('{http://www.w3.org/1999/xlink}href', ''))
+        target = ids.get(href[1:]) if href.startswith('#') else None
+        forbidden = {element}
+        ancestor = parents.get(element)
+        while ancestor is not None:
+            if ancestor.get('id'):
+                forbidden.add(ancestor)
+            ancestor = parents.get(ancestor)
+        pending = [target] if target is not None else []
+        visited = set()
+        cyclic = False
+        while pending:
+            current = pending.pop()
+            if current in forbidden:
+                cyclic = True
+                break
+            if current in visited:
+                continue
+            visited.add(current)
+            pending.extend(current)
+            if _tag(current) == 'use':
+                reference = current.get('href', current.get('{http://www.w3.org/1999/xlink}href', ''))
+                if reference.startswith('#') and reference[1:] in ids:
+                    pending.append(ids[reference[1:]])
+        if target is None or cyclic:
+            invalid_uses.append(element)
+    for element in invalid_uses:
+        parents[element].remove(element)
+    # Removing an invalid use can also invalidate references to that use's id.
+    while invalid_uses:
+        ids = {e.get('id'): e for e in root.iter() if e.get('id')}
+        invalid_uses = []
+        for parent in root.iter():
+            for element in list(parent):
+                if _tag(element) != 'use':
+                    continue
+                href = element.get('href', element.get('{http://www.w3.org/1999/xlink}href', ''))
+                if not href.startswith('#') or href[1:] not in ids:
+                    parent.remove(element)
+                    invalid_uses.append(element)
+    ids = {e.get('id'): e for e in root.iter() if e.get('id')}
     boxes = [(x-6,y-6,x+w+6,y+h+6) for x,y,w,h in erase_text_bboxes]
     seen_fg = False
     backdrop = None
@@ -272,6 +320,13 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
     ordered=sorted(valid,key=lambda c:(0 if c.get('kind')=='badge' else 1, c['bbox'][2]*c['bbox'][3]))[:_max_svg_candidates()]
     feed_rgb = clean_rgb if isinstance(clean_rgb, np.ndarray) and clean_rgb.shape == src_rgb.shape else src_rgb
     if icon_pool is not None:
+        allowed = []
+        for candidate in ordered:
+            x, y, w, h = map(int, candidate['bbox'])
+            if not icon_pool.is_rejected(feed_rgb[y:y+h, x:x+w], w, h, candidate['kind']):
+                allowed.append(candidate)
+        ordered = allowed
+    if icon_pool is not None:
         for candidate in ordered:
             x, y, w, h = map(int, candidate['bbox'])
             text_boxes = [(a-x, b-y, cw, ch) for a, b, cw, ch in candidate.get('erase_text_bboxes', [])]
@@ -284,7 +339,9 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
             try: generated.update(split_sprite_svg(svg,cells))
             except Exception: pass
     result={}
+    sprite_attempted = set(generated)
     single_attempted = set()
+    deterministic_rejections = set()
     # Second pass retries only rejected or missing sprite candidates individually.
     retry_order = sorted(ordered, key=lambda c: 0 if c.get('kind') in ('icon', 'illustration') else 1)
     for attempt, c in [(False, c) for c in ordered] + [(True, c) for c in retry_order]:
@@ -298,6 +355,8 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
                     continue
                 single_attempted.add(c['id'])
                 svg=client.generate_svg(feed_rgb[y:y+h,x:x+w],max_new_tokens=_single_svg_max_tokens(),trim_padding=True)
+                if svg is not None:
+                    deterministic_rejections.add(c['id'])
             if not svg: continue
             x,y,w,h=map(int,c['bbox']); boxes=list(c.get('erase_text_bboxes',[]))
             if c['kind'] in ('badge','connector'):
@@ -322,4 +381,12 @@ def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache
                 icon_pool.store(feed_rgb[y:y+h, x:x+w], svg, w, h, c['kind'])
             result[c['id']]=dict(id=c['id'],png_path=png,svg_path=vector,bbox=[x,y,w,h],rgba=rgba,mae=mae,custom_paths=None)
         except (ValueError,IndexError,ET.ParseError,RuntimeError,OSError): continue
+    if icon_pool is not None:
+        for candidate in ordered:
+            attempted = candidate['id'] in deterministic_rejections or (
+                candidate['id'] in sprite_attempted and candidate['id'] in single_attempted
+            )
+            if attempted and candidate['id'] not in result:
+                x, y, w, h = map(int, candidate['bbox'])
+                icon_pool.mark_rejected(feed_rgb[y:y+h, x:x+w], w, h, candidate['kind'])
     return result

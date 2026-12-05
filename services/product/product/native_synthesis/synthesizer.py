@@ -1020,6 +1020,8 @@ def synthesize_slide_ir(
             if tn.get('line_spacing_pt'):
                 t_node['line_spacing_pt'] = round(max(1.0, float(tn['line_spacing_pt'])), 1)
 
+        if 'character_spacing_pt' in tn:
+            t_node['character_spacing_pt'] = tn['character_spacing_pt']
         for paragraph in t_node.get('paragraphs', []):
             if paragraph.get('bullet'):
                 prefix = re.match(r'^\s*(?:(?:[\u25aa\u2022\u25cf\u25c6]\s*)|(?:-\s+))+', paragraph.get('text', ''))
@@ -1097,6 +1099,16 @@ def synthesize_slide_ir(
             ir['review_notes'].append(f"{sid}: raster card with integral glow; native text retained")
     from .data_graphics import promote_data_graphics
     promote_data_graphics(ir, bp, layout_data, ocr_lines, staged_source, promotion_report)
+    for node in ir['nodes']:
+        calibrated = measured.get('_calibrated_tables', {}).get(node['id'])
+        if node.get('type') != 'table' or calibrated is None:
+            continue
+        if (node.get('rows'), len(node.get('column_tracks', ())), len(node.get('row_heights', ()))) == (
+            calibrated.get('rows'), len(calibrated.get('column_tracks', ())), len(calibrated.get('row_heights', ()))
+        ):
+            for field in ('bbox', 'column_tracks', 'row_heights', 'cell_styles'):
+                if field in calibrated:
+                    node[field] = copy.deepcopy(calibrated[field])
     ir_path = out_root / 'slideir.json'
     write(ir_path, ir)
     return ir, ir_path

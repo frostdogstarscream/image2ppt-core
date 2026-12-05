@@ -1000,8 +1000,10 @@ def _guard_lama_bright_band_smudge(
         residual = np.abs(out[ry, rx] - pred[ry - y0, rx - x0]).max(axis=1)
         if np.percentile(residual, 85) <= 5.5:
             smooth = np.percentile(grad_full[ry, rx], 85) <= 3.5 and np.percentile(residual, 85) <= 4.0
-            repair = hole & (np.abs(out[area] - pred).max(axis=2) > (3.0 if smooth else 9.0))
+            diff = np.abs(out[area] - pred).max(axis=2)
+            repair = hole & (diff > (3.0 if smooth else 9.0))
             weight = cv2.GaussianBlur(hole.astype(np.float32), (5, 5), 0) if smooth else hole.astype(np.float32)
+            weight[hole & (diff > 9.0)] = 1.0
             blended = out[area] * (1 - weight[..., None]) + pred * weight[..., None]
             out[area][repair] = blended[repair]
 

@@ -2,6 +2,8 @@ import copy
 import json
 import threading
 import time
+import contextvars
+import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 
 import numpy as np
@@ -167,13 +169,18 @@ def test_deck_calibrates_before_gate_and_preserves_rollback(monkeypatch,tmp_path
     monkeypatch.setattr(pipeline,'reconstruct_page_native',reconstruct)
     if pre_support:
         def prepare(*a,**kw):
+            mask = np.zeros((30, 40), bool)
+            mask[4:8, 6:10] = True
             return dict(page_src_path=source,src_rgb=np.full((30,40,3),255,np.uint8),
                 ocr_data={},fonts_data={},layer_dir=None,layout_data={},lama_client=None,
-                anchor_pack=CVAnchorPack(image_size=(40,30)),masks={},cache_dir=tmp_path)
+                anchor_pack=CVAnchorPack(image_size=(40,30)),masks={'a': mask, 'anchor:a': mask},cache_dir=tmp_path)
         monkeypatch.setattr(pipeline,'_prepare_page_perception',prepare)
         raw = NativeSlideBlueprint().model_dump()
         monkeypatch.setattr(pipeline,'extract_blueprint',lambda *a,**kw:(NativeSlideBlueprint(),{'blueprint':raw}))
         def wrapper(*args,**kwargs):
+            masks = kwargs['masks']
+            assert masks['a'] is masks['anchor:a']
+            assert masks['a'].shape == (30, 40) and masks['a'].sum() == 16
             assert kwargs.pop('pre_blueprint_receipt')['blueprint'] == raw
             assert isinstance(kwargs.pop('pre_blueprint'),NativeSlideBlueprint)
             for key in ('fonts_data','layer_dir','layout_data','lama_client','anchor_pack','masks'):
@@ -279,3 +286,185 @@ def test_calibration_zero_rounds_and_frozen_pages(tmp_path,monkeypatch,eligible)
 def test_svg_token_bound(monkeypatch,value,expected):
     monkeypatch.setenv('IMAGE2PPT_SVG_SINGLE_MAX_TOKENS',value)
     assert svg._single_svg_max_tokens()==expected
+
+
+def test_worker_context_and_compacted_mask_aliases(monkeypatch):
+    from product.native_worker.key_pool_adapter import KeyPool, active_pool, render_preference
+    monkeypatch.setenv('IMAGE2PPT_VLM_CONCURRENCY', '3')
+    active = contextvars.ContextVar('audit_active_pool')
+    active.set('pool')
+    barrier = threading.Barrier(3)
+    plate = np.zeros((100, 120, 3), np.uint8)
+    pool = KeyPool({})
+    def prepare(idx, source):
+        mask = np.zeros((100, 120), bool)
+        mask[10:14, 20:26] = True
+        return {'src_rgb': plate, 'masks': {'a': mask, 'anchor:a': mask, 'master_plate': plate}}
+    def plan(prep):
+        assert active_pool.get() is pool
+        assert render_preference.get() == 'office_com'
+        assert active.get() == 'pool'
+        active.set(threading.get_ident())
+        barrier.wait(timeout=5)
+        assert active.get() == threading.get_ident()
+        return NativeSlideBlueprint(), {}
+    token = render_preference.set('office_com')
+    try:
+        with pool.scope():
+            rows = harmonizer.run_pipelined_perception_and_blueprints(range(3),
+                prepare_page_perception_fn=prepare, extract_blueprint_fn=plan)
+    finally:
+        render_preference.reset(token)
+    for prep, _, _ in rows:
+        assert 'src_rgb' not in prep and prep['image_size'] == (120, 100)
+        packed = prep['masks']['a']
+        assert packed is prep['masks']['anchor:a']
+        assert packed[:5] == ((100, 120), 10, 14, 20, 26)
+        assert packed[5].shape == (4, 6) and packed[5].all()
+        assert prep['masks']['master_plate'] is plate
+    assert active.get() == 'pool'
+
+
+def test_mixed_resolution_logo_and_active_tab_geometry():
+    sizes = [(1000, 600), (1920, 1080), (1000, 600)]
+    plans = [NativeSlideBlueprint(visual_assets=[dict(id='icon', asset_kind='icon', bbox=[800, 10, 100, 40])]) for _ in sizes]
+    result, _ = harmonizer.harmonize_deck_blueprints(plans, image_sizes=sizes,
+        deck_master={'master_logo_bbox': [800, 10, 100, 40], 'per_page': [
+            {'master_logo_bbox': [800, 10, 100, 40], 'image_size': [1000, 600]},
+            {'master_logo_bbox': [800, 10, 100, 40], 'image_size': [1000, 600]}]})
+    assert [p.visual_assets[0].asset_kind for p in result] == ['logo', 'icon', 'icon']
+    tabs = [NativeSlideBlueprint(shapes=[dict(id='tab', role='section_tag',
+        geometry='roundRect' if i == 4 else 'rect', bbox=[20, 24 if i == 4 else 20, 200, 40],
+        fill_color='FFCC00' if i == 4 else '203F80')]) for i in range(5)]
+    result, _ = harmonizer.harmonize_deck_blueprints(tabs, image_sizes=[(1000, 600)] * 5)
+    assert result[4].shapes[0].model_dump() == tabs[4].shapes[0].model_dump()
+
+
+@pytest.mark.parametrize('references', [
+    '<g id="self"><use href="#self"/></g>',
+    '<defs><g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g></defs><use href="#a"/>',
+    '<defs><use href="#missing"/></defs>',
+    '<defs><use id="dangling" href="#missing"/></defs><use href="#dangling"/>',
+])
+def test_svg_removes_cycles_and_dangling_references(references):
+    cleaned = svg.clean_and_deletter_svg(f'<svg xmlns="{svg.SVG}" viewBox="0 0 40 40">{references}<rect x="5" y="5" width="30" height="30" fill="red"/></svg>')
+    root = ET.fromstring(cleaned)
+    ids = {e.get('id'): e for e in root.iter() if e.get('id')}
+    for element in root.iter():
+        if svg._tag(element) == 'use':
+            assert element.get('href')[1:] in ids
+            assert not any(svg._tag(child) == 'use' for child in ids[element.get('href')[1:]].iter())
+    assert svg.rasterize_svg(cleaned, 40, 40)[20, 20, 3] == 255
+
+
+@pytest.mark.parametrize('response', ['', '<bad', '<svg viewBox="0 0 40 40"/>', None])
+def test_svg_negative_cache_only_for_deterministic_attempts(monkeypatch, tmp_path, response):
+    from product.native_synthesis.layerd_surface import DeckIconVectorPool
+    calls = []
+    class Client:
+        def __init__(self, *args): pass
+        def generate_svg(self, *args, **kwargs):
+            calls.append(kwargs)
+            return response
+    monkeypatch.setattr(svg, 'UnlimitedSvgClient', Client)
+    monkeypatch.setenv('IMAGE2PPT_SVG_MAX_SINGLE_RETRIES', '3')
+    pool = DeckIconVectorPool()
+    crop = np.full((40, 40, 3), 200, np.uint8)
+    candidates = [dict(id='icon', kind='icon', bbox=[0, 0, 40, 40])]
+    for phase in ('pass1', 'pass2'):
+        assert svg.try_vectorize_assets(crop, candidates, [], tmp_path / phase, service_url='mock', icon_pool=pool) == {}
+    assert len(calls) == (4 if response is None else 2)
+    assert pool.is_rejected(crop, 40, 40, 'icon') is (response is not None)
+    changed = crop.copy(); changed[0, 0] = 201
+    assert not pool.is_rejected(changed, 40, 40, 'icon')
+
+
+def _audit_deck(monkeypatch, tmp_path, node_groups, outside_limits=False):
+    source = tmp_path / 'source.png'
+    Image.new('RGB', (40, 30), 'white').save(source)
+    pages = []
+    def reconstruct(src, work_dir, donor_paths, icon_vector_pool, ocr_data, deck_master, job, use_matting):
+        work_dir.mkdir(parents=True, exist_ok=True)
+        nodes = [dict(id=key, type='text', text=key, bbox=[1, 1, 20, 10], font={'size_pt': 20}) for key in node_groups[len(pages)]]
+        ir = {'nodes': nodes, 'groups': []}
+        measured = {'text_nodes': copy.deepcopy(nodes), 'shape_styles': {}, 'parent_of': {}}
+        page = dict(work_dir=work_dir, source_path=src, source_rgb=np.full((30, 40, 3), 255, np.uint8),
+            ir=ir, ir_path=work_dir / 'slideir.json', measured=measured, asset_bundle=AssetBundle(),
+            bg_result={}, anchor_pack=None, masks={'ink': np.ones((30, 40), bool)})
+        page['pass1_state'] = copy.deepcopy({k: page[k] for k in ('ir', 'measured', 'asset_bundle', 'bg_result')})
+        pipeline.write(page['ir_path'], ir)
+        pages.append(page)
+        return page
+    def compile_(paths, directory):
+        directory.mkdir(parents=True, exist_ok=True)
+        pptx = directory / 'fake.pptx'
+        pptx.write_text(json.dumps([json.loads(path.read_text()) for path in paths]))
+        return {'pptx': pptx, 'previews': []}
+    def render_(pptx, paths, directory, *args, **kwargs):
+        directory.mkdir(parents=True, exist_ok=True)
+        pictures = []
+        for idx, ir in enumerate(json.loads(pptx.read_text())):
+            improved = any(node['font']['size_pt'] == 18 for node in ir['nodes'])
+            picture = directory / f'{idx}.png'
+            Image.new('RGB', (40, 30), (220 if improved else 200,) * 3).save(picture)
+            pictures.append(picture)
+        return pictures, 'office_com'
+    monkeypatch.setattr(pipeline, 'reconstruct_page_native', reconstruct)
+    monkeypatch.setattr(pipeline, '_default_ocr_manifest', lambda: None)
+    monkeypatch.setattr(pipeline, 'extract_deck_master_and_theme', lambda *a, **kw: {'theme': SimpleNamespace(theme_polarity='light')})
+    monkeypatch.setattr(pipeline, 'compile_slide_irs', compile_)
+    monkeypatch.setattr(pipeline, '_render_deck_with_provenance', render_)
+    monkeypatch.setattr(pipeline, '_office_text_layouts', lambda *a, **kw: {i: {} for i in range(1, len(pages) + 1)})
+    monkeypatch.setattr(pipeline, 'evaluate_regional_gate', lambda *a, **kw: dict(verdict='PASS', global_mae=0, failing_regions=[], checks={}))
+    monkeypatch.setattr('product.scorecard.fidelity', lambda src, image: dict(mae_rgb=255 - float(image.mean()), ssim=.99,
+        delta_e2000_p95=(29 if image.mean() == 220 else 32) if outside_limits else 1))
+    monkeypatch.setattr('product.native_synthesis.text_calibration.propose_text_calibration',
+        lambda src, image, ir, lines: {n['id']: {**n, 'font': {'size_pt': 18}} for n in ir['nodes'] if n['font']['size_pt'] != 18})
+    monkeypatch.setattr('product.native_synthesis.table_calibration.propose_table_calibration', lambda *a, **kw: {})
+    monkeypatch.setattr(pipeline, '_verify_calibrated_text', lambda page, before, after, updates, *a: {'bad'} & updates.keys())
+    return source, pages
+
+
+@pytest.mark.parametrize('node_groups', [[['good'], ['bad']], [['good', 'bad']]])
+def test_partial_calibration_survives_post_stage5(monkeypatch, tmp_path, node_groups):
+    source, pages = _audit_deck(monkeypatch, tmp_path, node_groups)
+    summary = pipeline.reconstruct_deck_native([source] * len(node_groups), tmp_path / 'out', canonical_16_9=None)
+    assert pages[0]['ir']['nodes'][0]['font']['size_pt'] == 18
+    assert summary['pre_stage5_calibration']['unapplied_pages'] or summary['pre_stage5_calibration']['pending_pages']
+    assert summary['candidate_renders'] + summary['final_verify_renders'] <= 3
+    assert summary['office_calibrated_text'][1] == ['good']
+    assert all(page['masks'] == {} for page in pages)
+
+
+@pytest.mark.parametrize('budget', [None, 1, 2])
+def test_hard_budget_accepts_original_baseline_improvement(monkeypatch, tmp_path, budget):
+    source, pages = _audit_deck(monkeypatch, tmp_path, [['good']], outside_limits=True)
+    summary = pipeline.reconstruct_deck_native([source], tmp_path / 'out', canonical_16_9=None, max_office_renders=budget)
+    assert pages[0]['ir']['nodes'][0]['font']['size_pt'] == 18
+    assert summary['office_pages_outside_absolute_fidelity_limits'] == [1]
+    assert summary['candidate_renders'] + summary['final_verify_renders'] <= (3 if budget is None else budget)
+    assert 'office_calibration_rounds' in summary and 'unapplied_pages' in summary
+
+
+def test_table_and_character_spacing_survive_resynthesis(monkeypatch, tmp_path):
+    from product.native_synthesis.synthesizer import synthesize_slide_ir
+    source = tmp_path / 'source.png'
+    Image.new('RGB', (400, 300), 'white').save(source)
+    text = dict(id='text', type='text', text='Title', bbox=[10, 10, 100, 30], color='000000', align='left', font={'size_pt': 20, 'latin': 'Arial', 'ea': 'Arial'})
+    table = dict(id='table', type='table', rows=[['A']], bbox=[10, 100, 100, 50], column_tracks=[100], row_heights=[50], cell_styles=[])
+    measured = dict(blueprint=NativeSlideBlueprint(text_blocks=[dict(id='text', bbox=text['bbox'])]),
+        text_nodes=[copy.deepcopy(text)], shape_styles={}, parent_of={})
+    page = dict(measured=measured, ir={'nodes': [copy.deepcopy(text), copy.deepcopy(table)]}, work_dir=tmp_path,
+        pass1_state={'ir': {'nodes': [text, table]}})
+    page['ir']['nodes'][0].update(character_spacing_pt=1.5, line_spacing_pt=26)
+    page['ir']['nodes'][1].update(bbox=[12, 101, 110, 55], column_tracks=[110], row_heights=[55], cell_styles=[{'font_size_pt': 18}])
+    pipeline._sync_calibrated_ir_to_measured(page)
+    assert page['pass1_state']['measured']['_calibrated_tables']['table'] == page['ir']['nodes'][1]
+    def promote(ir, *args):
+        ir['nodes'].append(copy.deepcopy(table))
+    monkeypatch.setattr('product.native_synthesis.data_graphics.promote_data_graphics', promote)
+    ir, _ = synthesize_slide_ir(source, pipeline.digest(source), (400, 300), (400, 300), measured,
+        {'mode': 'solid', 'color': 'FFFFFF'}, out_dir=tmp_path / 'synth')
+    nodes = {n['id']: n for n in ir['nodes']}
+    assert nodes['text']['character_spacing_pt'] == 1.5 and nodes['text']['line_spacing_pt'] == 26
+    assert nodes['table'] == page['ir']['nodes'][1]

@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import hashlib
 import threading
 import xml.etree.ElementTree as ET
 
@@ -236,6 +237,17 @@ class DeckIconVectorPool:
     def __init__(self):
         self._lock = threading.Lock()
         self._entries = {}
+        self._rejected: set[tuple] = set()
+
+    def is_rejected(self, crop, w, h, kind) -> bool:
+        key = (hashlib.sha256(crop.tobytes()).digest(), tuple(crop.shape), str(crop.dtype), w, h, kind)
+        with self._lock:
+            return key in self._rejected
+
+    def mark_rejected(self, crop, w, h, kind) -> None:
+        key = (hashlib.sha256(crop.tobytes()).digest(), tuple(crop.shape), str(crop.dtype), w, h, kind)
+        with self._lock:
+            self._rejected.add(key)
 
     def __deepcopy__(self, memo):
         return self

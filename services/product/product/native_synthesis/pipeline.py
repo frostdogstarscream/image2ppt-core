@@ -1302,7 +1302,8 @@ class CalibrationVerificationError(RuntimeError):
 
 def _calibrate_office_text(
     pages, compiled, renders, backend, directory, *, fit_spacing=False, max_office_renders=None, report=None,
-    max_rounds=None, eligible_pages=None,
+    max_rounds=None, eligible_pages=None, baseline_scores: dict[int, dict] | None = None,
+    render_budget: int | None = None,
 ):
     from .text_calibration import center_locked_text_ids, propose_text_calibration
     from .text_calibration import lock_office_peer_sizes
@@ -1313,7 +1314,7 @@ def _calibrate_office_text(
 
     ledger = report if report is not None else {}
     ledger.update(candidate_renders=0, final_verify_renders=0, office_calibrated_spacing={})
-    budget = 3 if max_office_renders is None else max_office_renders
+    budget = (3 if max_office_renders is None else max_office_renders) if render_budget is None else render_budget
     if not isinstance(budget, int) or budget < 0:
         raise ValueError('max_office_renders must be a nonnegative integer')
     thresholds = load_tolerance_config()['fidelity']
@@ -1366,7 +1367,7 @@ def _calibrate_office_text(
     def remember(package, states):
         for idx, state in states.items():
             score = state['frame'][2]
-            baseline = frames[idx][2]
+            baseline = (baseline_scores or {}).get(idx, frames[idx][2])
             if not (within_hard_limits(score) or improves(score, baseline)
                     or max_office_renders is None and state['path'] == pages[idx - 1]['ir_path']):
                 return False
@@ -1435,6 +1436,7 @@ def _calibrate_office_text(
         proposals[i].update({k: (n, 'spacing') for k, n in spacing.items() if k not in severe})
 
     last = None
+    pending = {}
     for round_no in range(1, min(2, budget, max_rounds if max_rounds is not None else 2) + 1):
         if not any(proposals.values()):
             if round_no == 1 or last or not any(s['font'] or s['spacing'] for s in best.values()):
@@ -1553,6 +1555,7 @@ def _calibrate_office_text(
         ledger['office_calibration_error'] = 'No candidate satisfied all page fidelity gates'
         return *initial, {}
     ledger['unapplied_pages'] = [i for i in indexes if states[i]['path'] != best[i]['path']]
+    ledger['pending_pages'] = sorted(i for i, updates in pending.items() if updates)
     ledger['office_pages_outside_absolute_fidelity_limits'] = [
         i for i in indexes if not within_hard_limits(states[i]['frame'][2])
     ]
@@ -1573,13 +1576,15 @@ def _sync_calibrated_ir_to_measured(page: dict) -> None:
     previous = {node['id']: node for node in page['pass1_state']['ir']['nodes']}
     text_nodes = {node['id']: node for node in measured.get('text_nodes', [])}
     for node in page['ir']['nodes']:
+        if node.get('type') == 'table' and node != previous.get(node['id']):
+            measured.setdefault('_calibrated_tables', {})[node['id']] = copy.deepcopy(node)
         if node.get('type') != 'text' or node['id'] not in text_nodes or node == previous.get(node['id']):
             continue
         target = text_nodes[node['id']]
         target['bbox'] = copy.deepcopy(node['bbox'])
         if 'font' in node:
             target.setdefault('font', {}).update(copy.deepcopy(node['font']))
-        for field in ('paragraphs', 'runs'):
+        for field in ('paragraphs', 'runs', 'character_spacing_pt', 'line_spacing_pt'):
             if field in node:
                 target[field] = copy.deepcopy(node[field])
         measured.setdefault('_locked_fields', {}).setdefault(node['id'], set()).update({'bbox', 'size_pt'})
@@ -1656,7 +1661,7 @@ def reconstruct_deck_native(
         prepared = run_pipelined_perception_and_blueprints(norm_sources,
             prepare_page_perception_fn=prepare, extract_blueprint_fn=plan)
         harmonized, harmonizer_report = harmonize_deck_blueprints([row[1] for row in prepared],
-            image_sizes=[(row[0]['src_rgb'].shape[1], row[0]['src_rgb'].shape[0]) for row in prepared],
+            image_sizes=[row[0]['image_size'] for row in prepared],
             anchor_packs=[row[0]['anchor_pack'] for row in prepared], deck_master=deck_master)
 
     icon_vector_pool = DeckIconVectorPool()
@@ -1666,6 +1671,16 @@ def reconstruct_deck_native(
         pre_args = {'ocr_data': pre_ocr_by_src.get(src)}
         if prepared:
             prep, _, receipt = prepared[idx-1]
+            aliases = {}
+            for key, mask in prep['masks'].items():
+                if isinstance(mask, tuple) and len(mask) == 6:
+                    identity = id(mask)
+                    if identity not in aliases:
+                        shape, y0, y1, x0, x1, cropped = mask
+                        restored = np.zeros(shape, dtype=bool)
+                        restored[y0:y1, x0:x1] = cropped
+                        aliases[identity] = restored
+                    prep['masks'][key] = aliases[identity]
             pre_args = {key: prep[key] for key in ('ocr_data', 'fonts_data', 'layer_dir', 'layout_data', 'lama_client', 'anchor_pack', 'masks')}
             pre_args.update(pre_blueprint=harmonized[idx-1], pre_blueprint_receipt=receipt)
         res = reconstruct_page_native(
@@ -1681,6 +1696,9 @@ def reconstruct_deck_native(
         if res.get('text_free_surface') is not None:
             res['text_free_surface'].stack = None
         page_results.append(res)
+        if prepared:
+            prepared[idx-1] = None
+            del prep, pre_args, aliases
 
     pass1_ir_paths = [r['ir_path'] for r in page_results]
     draft_comp = compile_slide_irs(pass1_ir_paths, out_root / 'draft_compile')
@@ -1698,11 +1716,17 @@ def reconstruct_deck_native(
     pre_ledger = {'candidate_renders': 0, 'final_verify_renders': 0}
     pre_cal_ran = False
     pre_calibrated = {}
+    from ..scorecard import fidelity
+    pre_step5_scores = {}
+    for idx, (page, picture) in enumerate(zip(page_results, draft_renders), 1):
+        with Image.open(picture) as image:
+            pre_step5_scores[idx] = fidelity(page['source_rgb'], np.asarray(image.convert('RGB')))
     if draft_render_backend == 'office_com' and total_budget >= 1:
         try:
             calibrated_package = _calibrate_office_text(
                 page_results, draft_comp, draft_renders, draft_render_backend, out_root / 'pre_stage5_cal',
                 report=pre_ledger, fit_spacing=fit_spacing, max_office_renders=None, max_rounds=1,
+                render_budget=min(1, total_budget),
             )
             pre_cal_ran = True
             pre_calibrated = pre_ledger.get('office_calibrated_text', calibrated_package[3])
@@ -2067,6 +2091,7 @@ def reconstruct_deck_native(
         final_render_backend = draft_render_backend
 
     for page in page_results:
+        page['masks'] = {}
         surface = page.get('text_free_surface')
         if surface is not None:
             surface.stack = None
@@ -2080,8 +2105,10 @@ def reconstruct_deck_native(
         raise CalibrationVerificationError('A hard render budget requires a verified Office baseline')
     revised_page_idxs = {idx for idx, page in enumerate(page_results, 1)
                          if page['ir'] != page['pass1_state']['ir']}
-    rem_budget = max(0, total_budget - pre_ledger.get('candidate_renders', 0) - pre_ledger.get('final_verify_renders', 0)) if max_office_renders is not None else max(1, 3 - pre_ledger.get('candidate_renders', 0))
-    if final_render_backend == 'office_com' and (revised_page_idxs or max_office_renders is not None or not pre_cal_ran):
+    rem_budget = max(0, total_budget - pre_ledger.get('candidate_renders', 0) - pre_ledger.get('final_verify_renders', 0))
+    unfinished_cal_pages = set(pre_ledger.get('unapplied_pages', ())) | set(pre_ledger.get('pending_pages', ()))
+    post_eligible_pages = (revised_page_idxs | unfinished_cal_pages) if pre_cal_ran else None
+    if final_render_backend == 'office_com' and ((bool(post_eligible_pages) and rem_budget > 0) or max_office_renders is not None or not pre_cal_ran):
         try:
             final_comp, final_renders, final_render_backend, calibrated = _calibrate_office_text(
                 page_results,
@@ -2091,9 +2118,11 @@ def reconstruct_deck_native(
                 out_root,
                 report=ledger,
                 fit_spacing=fit_spacing,
-                max_office_renders=rem_budget if max_office_renders is not None else None,
+                max_office_renders=max_office_renders,
+                render_budget=rem_budget,
+                baseline_scores={idx: score for idx, score in pre_step5_scores.items() if idx not in revised_page_idxs},
                 max_rounds=None if not pre_cal_ran else min(2, rem_budget),
-                eligible_pages=revised_page_idxs if pre_cal_ran else None,
+                eligible_pages=post_eligible_pages,
             )
             calibrated = ledger.get('office_calibrated_text', calibrated)
             spacing_changes = ledger.get('office_calibrated_spacing', {})
@@ -2105,12 +2134,22 @@ def reconstruct_deck_native(
             if max_office_renders is not None:
                 raise
             calibration_error = str(error)
+    elif pre_cal_ran:
+        for key in ('office_calibration_rounds', 'unapplied_pages', 'pending_pages', 'office_pages_outside_absolute_fidelity_limits'):
+            if key in pre_ledger:
+                ledger[key] = copy.deepcopy(pre_ledger[key])
     for key in ('candidate_renders', 'final_verify_renders'):
         ledger[key] = ledger.get(key, 0) + pre_ledger.get(key, 0)
     for idx, ids in pre_calibrated.items():
         calibrated[idx] = sorted(set(ids) | set(calibrated.get(idx, [])))
     for idx, ids in pre_ledger.get('office_calibrated_spacing', {}).items():
         spacing_changes[idx] = sorted(set(ids) | set(spacing_changes.get(idx, [])))
+    for changes in (calibrated, spacing_changes):
+        for idx in list(changes):
+            surviving = {node['id'] for node in page_results[idx-1]['ir']['nodes']}
+            changes[idx] = sorted(set(changes[idx]) & surviving)
+            if not changes[idx]:
+                del changes[idx]
     ledger['pre_stage5_calibration'] = pre_ledger
     for idx in calibrated.keys() | spacing_changes.keys():
         page = page_results[idx-1]
