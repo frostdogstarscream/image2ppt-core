@@ -10,6 +10,19 @@ from product.native_synthesis.text_calibration import propose_text_calibration
 from product.native_synthesis.text_spacing import propose_text_spacing
 
 
+def test_zero_motion_and_ornament_guard_never_propose_frame_trim(monkeypatch):
+    from product.native_synthesis import text_calibration
+    source = np.full((150, 320, 3), 255, np.uint8)
+    node = dict(id='caption', type='text', text='Caption', bbox=[19, 29, 272, 76],
+        source_text_bbox=[105, 50, 100, 28], align='center', vertical_anchor='middle',
+        color='000000', font={'size_pt': 20})
+    ir = dict(nodes=[dict(id='host', type='shape', bbox=[20, 30, 270, 74]), node],
+        groups=[dict(id='group', member_ids=['host', 'caption'])])
+    for dx in (0, 3):
+        monkeypatch.setattr(text_calibration, '_match_line', lambda *a: (1, dx, 0))
+        assert propose_text_calibration(source, source, ir, {'caption': [[105, 50, 100, 28]]}) == {}
+
+
 def test_b03_parent_bottom_after_sibling_push():
     from product.native_synthesis.style_measure import _deoverlap_sibling_texts
     from product.native_synthesis.contracts import NativeSlideBlueprint

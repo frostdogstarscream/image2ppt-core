@@ -273,6 +273,8 @@ def propose_text_calibration(source_rgb, office_rgb, ir, office_lines):
         if scale > 1 and rows[0][2] * scale > frame[2] - 2:
             continue
         x, y = round(frame[0] + float(dx), 2), round(frame[1] + float(dy), 2)
+        if scale == 1 and (x, y) == (frame[0], frame[1]):
+            continue
         fx, fy, fw, fh = frame
         def overlap(box):
             hx, hy, hw, hh = box
@@ -300,7 +302,7 @@ def propose_text_calibration(source_rgb, office_rgb, ir, office_lines):
         new_w, new_h = fw, fh
         if host_box is not None:
             hx, hy, hw, hh = host_box
-            if y < hy or y + fh > hy + hh:
+            if (y != fy or scale != 1) and (y < hy or y + fh > hy + hh):
                 if vertical == .5:
                     cy = y + .5 * fh
                     span_h = (max(r[1] + r[3] for r in rows) - min(r[1] for r in rows)) * float(scale)
@@ -313,7 +315,7 @@ def propose_text_calibration(source_rgb, office_rgb, ir, office_lines):
                     min_h = min(fh, max(16.0, (max(r[1] + r[3] for r in rows) - fy) * float(scale) + 4))
                     if hy + hh - y >= min_h:
                         new_h = round(min(fh, hy + hh - y), 2)
-            if align == .5 and (x < hx or x + fw > hx + hw):
+            if align == .5 and (x != fx or scale != 1) and (x < hx or x + fw > hx + hw):
                 cx = x + .5 * fw
                 min_w = min(fw, max(16.0, (max(r[0] + r[2] for r in rows) - min(r[0] for r in rows)) * float(scale) + 4))
                 sym_w = 2 * min(cx - hx, hx + hw - cx)

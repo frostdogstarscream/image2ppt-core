@@ -562,3 +562,38 @@ def test_collateral_defect_rejects_overlapping_shape_group(monkeypatch, tmp_path
     result = gate.verify_and_merge_patch_groups(source, source, source, first, second, [group],
         pass1_pptx_path=before, pass2_pptx_path=after)
     assert defect not in str(result['rejected_groups'])
+
+
+@pytest.mark.parametrize('inner_owner', ['t_cap', 's_inner'])
+def test_layout_regression_stays_with_its_explicit_group(monkeypatch, inner_owner):
+    from product.native_synthesis import regional_gate as gate
+    plan = NativeSlideBlueprint(shapes=[dict(id='s_outer', role='card', bbox=[10, 10, 280, 180]),
+        dict(id='s_inner', role='subcard', bbox=[80, 70, 140, 60])],
+        text_blocks=[dict(id='t_cap', parent_id='s_inner', bbox=[90, 80, 100, 30])])
+    text = dict(id='t_cap', type='text', text='Caption', bbox=[90, 80, 100, 30], color='000000', font={'size_pt': 20})
+    measured = dict(blueprint=plan, text_nodes=[text], parent_of={'t_cap': 's_inner'}, shape_styles={})
+    first = dict(measured=measured, asset_bundle=AssetBundle(), ir={'nodes': [text]})
+    second = copy.deepcopy(first)
+    second['measured']['text_nodes'][0]['bbox'] = [90, 110, 100, 50]
+    second['ir']['nodes'][0]['bbox'] = [90, 110, 100, 50]
+    groups = [dict(group_id='pg-01', object_ids=['s_outer'], bbox=[10, 10, 280, 180]),
+              dict(group_id='pg-02', object_ids=[inner_owner], bbox=[80, 70, 140, 90])]
+    source = np.full((200, 300, 3), 255, np.uint8)
+    result = gate.verify_and_merge_patch_groups(source, np.full_like(source, 240), source, first, second, groups)
+    assert [group['group_id'] for group in result['accepted_groups']] == ['pg-01']
+    assert [group['group_id'] for group in result['rejected_groups']] == ['pg-02']
+    assert 'severe_card_overflow' in str(result['rejected_groups'])
+
+
+def test_nonzip_pptx_baseline_falls_back_without_raising(tmp_path):
+    from product.native_synthesis import regional_gate as gate
+    plan = NativeSlideBlueprint(shapes=[dict(id='card', role='card', bbox=[10, 10, 80, 60])])
+    state = dict(measured=dict(blueprint=plan, text_nodes=[], parent_of={}, shape_styles={}),
+        asset_bundle=AssetBundle(), ir={'nodes': []})
+    before, after = tmp_path / 'p1.pptx', tmp_path / 'p2.pptx'
+    before.write_bytes(b'fixture'); after.write_bytes(b'fixture')
+    source = np.full((100, 100, 3), 255, np.uint8)
+    result = gate.verify_and_merge_patch_groups(source, np.full_like(source, 240), source, state, copy.deepcopy(state),
+        [dict(group_id='pg-01', object_ids=['card'], bbox=[10, 10, 80, 60])],
+        pass1_pptx_path=before, pass2_pptx_path=after)
+    assert result['any_accepted']

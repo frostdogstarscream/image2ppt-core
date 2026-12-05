@@ -1747,8 +1747,12 @@ def verify_and_merge_patch_groups(
     pev1 = None
     pev2 = {}
     ev1 = _inspect_ir_and_assets_exploded_view(ir1, m1['blueprint'], b1, wdir1)
-    if pass1_pptx_path is not None and pass2_pptx_path is not None:
-        pev1 = inspect_pptx(pass1_pptx_path, (w, h), slide=slide, source=src_rgb).get('exploded_view', {})
+    if (pass1_pptx_path is not None and pass2_pptx_path is not None
+            and Path(pass1_pptx_path).is_file() and Path(pass2_pptx_path).is_file()):
+        try:
+            pev1 = inspect_pptx(pass1_pptx_path, (w, h), slide=slide, source=src_rgb).get('exploded_view', {})
+        except Exception:
+            pev1 = None
     if pass2_pptx_path is not None and Path(pass2_pptx_path).is_file():
         try:
             sc2 = inspect_pptx(pass2_pptx_path, (w, h), slide=slide, source=src_rgb)
@@ -1958,7 +1962,16 @@ def verify_and_merge_patch_groups(
         ]
         polarity_inv_cnt = len(polarity_ids)
         affected_text = set(oids)
+        p_map2 = m2.get('parent_of') or {}
+        p_map1 = m1.get('parent_of') or {}
         for tid in layout_regressions:
+            if tid in all_group_oids:
+                continue
+            pid = p_map2.get(tid) or p_map1.get(tid)
+            if pid and pid in all_group_oids:
+                if pid in oids_set:
+                    affected_text.add(tid)
+                continue
             box = (tn2_by_id.get(tid) or tn1_by_id.get(tid) or {}).get('bbox')
             if box and any(_inter_area(box, rec['bbox']) > 0 for oid in oids
                            for rec in (inventory1.get(oid), inventory2.get(oid), ir2_by_id.get(oid)) if rec and rec.get('bbox')):
