@@ -1928,6 +1928,7 @@ def reconstruct_deck_native(
                 cand_info['pass2_state'],
                 cand_info['patch'],
                 pass2_pptx_path=cand_comp['pptx'],
+                pass1_pptx_path=draft_comp['pptx'],
                 slide=idx,
             )
             cand_info['review_entry']['patch_groups'] = [
@@ -2007,6 +2008,7 @@ def reconstruct_deck_native(
                         page['source_rgb'], info['pass1_render_rgb'], pixels,
                         page['pass1_state'], page, info['kept_groups'],
                         pass2_pptx_path=final_comp['pptx'], slide=idx,
+                        pass1_pptx_path=draft_comp['pptx'],
                     )
                     if not verification['any_rejected']:
                         continue

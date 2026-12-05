@@ -1701,6 +1701,7 @@ def verify_and_merge_patch_groups(
     patch_groups: list[dict] | CropRefinementPatch | RefinementPatch | None = None,
     *,
     pass2_pptx_path: str | Path | None = None,
+    pass1_pptx_path: str | Path | None = None,
     slide: int = 1,
 ) -> dict:
     """Phase 5C disjoint `PatchGroup` verification & atomic rollback to immutable `pass1_state`."""
@@ -1743,6 +1744,11 @@ def verify_and_merge_patch_groups(
     ev2.setdefault('occluded_text_count', 0)
     ev2.setdefault('occluded_text_names', [])
     sc2 = None
+    pev1 = None
+    pev2 = {}
+    ev1 = _inspect_ir_and_assets_exploded_view(ir1, m1['blueprint'], b1, wdir1)
+    if pass1_pptx_path is not None and pass2_pptx_path is not None:
+        pev1 = inspect_pptx(pass1_pptx_path, (w, h), slide=slide, source=src_rgb).get('exploded_view', {})
     if pass2_pptx_path is not None and Path(pass2_pptx_path).is_file():
         try:
             sc2 = inspect_pptx(pass2_pptx_path, (w, h), slide=slide, source=src_rgb)
@@ -1796,9 +1802,13 @@ def verify_and_merge_patch_groups(
         if pair not in before_layout['text_on_text_overlap_pairs']:
             for tid in pair:
                 layout_regressions[tid] = 'text_on_text_overlap'
+    before_frame_overflow = set(_native_layout_conflicts(m1, ir1, None)['severe_card_overflow_names'])
     frame_overflow_delta = (
         set(_native_layout_conflicts(m2, ir2, None)['severe_card_overflow_names'])
-        - set(_native_layout_conflicts(m1, ir1, None)['severe_card_overflow_names'])
+        - before_frame_overflow
+    )
+    frame_overflow_delta |= set(pev2.get('severe_card_overflow_names', ())) - (
+        set(pev1.get('severe_card_overflow_names', ())) if pev1 is not None else before_frame_overflow
     )
     for tid in (set(after_layout['severe_card_overflow_names']) - set(before_layout['severe_card_overflow_names'])) | frame_overflow_delta:
         layout_regressions[tid] = 'severe_card_overflow'
@@ -1861,6 +1871,11 @@ def verify_and_merge_patch_groups(
     rejected_groups: list[dict] = []
     accepted_obj_ids: set[str] = set()
     accepted_wins: list[tuple[int, int, int, int]] = []
+    all_group_oids = {str(x) for group in groups for x in (group.get('object_ids') or [])}
+    ir2_by_id = {node['id']: node for node in (ir2 or {}).get('nodes', [])}
+    new_dup_backing = set(ev2['duplicate_backing_names']) - set(
+        (pev1 if pev1 is not None else ev1).get('duplicate_backing_names', ())
+    )
 
     for g in groups:
         if 'window' in g and len(g['window']) == 4:
@@ -1886,7 +1901,15 @@ def verify_and_merge_patch_groups(
         overlap_after = len(ov_after_list)
         patched_overlap_after = sum(1 for ov in ov_after_list if any(oid in oids_set for oid in ov['ids']))
 
-        backing_cnt = sum(name in oids_set for name in ev2['duplicate_backing_names'])
+        backing_cnt = 0
+        for name in ev2['duplicate_backing_names']:
+            victim_box = (inventory2.get(name) or inventory1.get(name) or ir2_by_id.get(name) or {}).get('bbox')
+            if name in oids_set or (
+                name in new_dup_backing and name not in all_group_oids and victim_box
+                and any(_inter_area(victim_box, rec['bbox']) > 0 for oid in oids
+                        for rec in (inventory1.get(oid), inventory2.get(oid), ir2_by_id.get(oid)) if rec and rec.get('bbox'))
+            ):
+                backing_cnt += 1
         ghost_cnt = sum(1 for nm in ev2['ghost_png_names'] if nm in oids_set)
         sliver_cnt = sum(1 for nm in ev2['sliver_ids'] if nm in oids_set)
         punch_cnt = sum(1 for nm in ev2['text_punch_hole_names'] if nm in oids_set)
@@ -1935,6 +1958,11 @@ def verify_and_merge_patch_groups(
         ]
         polarity_inv_cnt = len(polarity_ids)
         affected_text = set(oids)
+        for tid in layout_regressions:
+            box = (tn2_by_id.get(tid) or tn1_by_id.get(tid) or {}).get('bbox')
+            if box and any(_inter_area(box, rec['bbox']) > 0 for oid in oids
+                           for rec in (inventory1.get(oid), inventory2.get(oid), ir2_by_id.get(oid)) if rec and rec.get('bbox')):
+                affected_text.add(tid)
         for tid in missing2:
             box = (tn1_by_id.get(tid) or tn2_by_id.get(tid) or {}).get('bbox')
             if (owners1.get(tid) in oids_set or owners2.get(tid) in oids_set

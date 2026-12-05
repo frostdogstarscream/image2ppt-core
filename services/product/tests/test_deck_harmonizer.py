@@ -529,3 +529,36 @@ def test_b03_caption_clamp_and_stateless_overflow_rejection(monkeypatch):
     result = gate.verify_and_merge_patch_groups(source, source, source, first, second)
     assert not result['any_accepted'] and result['rejected_groups']
     assert 'severe_card_overflow' in str(result['rejected_groups'])
+
+
+@pytest.mark.parametrize('defect', ['severe_card_overflow', 'duplicate_backing'])
+def test_collateral_defect_rejects_overlapping_shape_group(monkeypatch, tmp_path, defect):
+    from product.native_synthesis import regional_gate as gate
+    overflow = defect == 'severe_card_overflow'
+    owner = 's_body_b2' if overflow else 's_outer_frame'
+    victim = 't_b2_body' if overflow else 's_card_model'
+    owner_box = [714, 761, 491, 104] if overflow else [393, 366, 1447, 545]
+    victim_box = [715, 746, 507, 130] if overflow else [1331, 438, 474, 234]
+    shapes = [dict(id=owner, role='card', bbox=owner_box),
+              dict(id='s_card_b2' if overflow else victim, role='card',
+                   bbox=[680, 700, 600, 220] if overflow else victim_box)]
+    text = dict(id=victim, type='text', text='Body', bbox=victim_box, color='000000', font={'size_pt': 20})
+    measured = dict(blueprint=NativeSlideBlueprint(shapes=shapes),
+        text_nodes=[text] if overflow else [], parent_of={victim: 's_card_b2'} if overflow else {}, shape_styles={})
+    first = dict(measured=measured, asset_bundle=AssetBundle(), ir={'nodes': [text] if overflow else []})
+    second = copy.deepcopy(first)
+    before, after = tmp_path / 'before.pptx', tmp_path / 'after.pptx'
+    before.touch(); after.touch()
+    def inspect(path, *args, **kwargs):
+        return {'exploded_view': {defect + '_names': [victim] if path == after else []}}
+    monkeypatch.setattr(gate, 'inspect_pptx', inspect)
+    source = np.full((1080, 1920, 3), 255, np.uint8)
+    group = dict(group_id='pg-02', object_ids=[owner], bbox=owner_box, has_verified_text_fix=True)
+    result = gate.verify_and_merge_patch_groups(source, source, source, first, second, [group],
+        pass1_pptx_path=before, pass2_pptx_path=after)
+    assert not result['any_accepted'] and defect in str(result['rejected_groups'])
+    # A pre-existing collateral defect must not be attributed as a new regression.
+    monkeypatch.setattr(gate, 'inspect_pptx', lambda *a, **kw: {'exploded_view': {defect + '_names': [victim]}})
+    result = gate.verify_and_merge_patch_groups(source, source, source, first, second, [group],
+        pass1_pptx_path=before, pass2_pptx_path=after)
+    assert defect not in str(result['rejected_groups'])
