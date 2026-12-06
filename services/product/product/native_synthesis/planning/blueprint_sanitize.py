@@ -197,12 +197,8 @@ def sanitize_blueprint(
                 for peer_id, role, parent, group, peer in planned_shapes
             )
             # OCR component boxes can sit fully inside a colored section header.
-            shrinks_visible_header = False
-            if (src_lab is not None and s.role in ('header_pill', 'section_tag', 'banner')
-                    and cand_area < .78 * orig_area and _inter_area(cand_bb, orig_bb) >= .90 * cand_area):
-                planned_edge = measure_boundary_de2000(src_lab, orig_bb, fg_ink_mask)
-                anchor_edge = measure_boundary_de2000(src_lab, cand_bb, fg_ink_mask)
-                shrinks_visible_header = planned_edge >= 8.0 and planned_edge >= anchor_edge + 5.0
+            from .sanitize_rules import shrinks_continuous_pill_surface
+            shrinks_visible_header = shrinks_continuous_pill_surface(src_lab, s, orig_bb, cand_bb, fg_ink_mask)
             bad_fragment = orig_area >= 36.0 and (
                 cand_area < 0.42 * orig_area
                 or cand_area > 2.6 * orig_area

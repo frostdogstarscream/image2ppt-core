@@ -590,4 +590,35 @@ def _office_text_regressions(old_nodes, new_nodes, old_lines, new_lines, source_
     return regressions
 
 
+
+
+def detect_unpeeled_plate_containers(bg_clean_rgb: np.ndarray, ir: dict, *, source_rgb: np.ndarray | None = None) -> list[dict]:
+    """Find bounded raster containers whose editable text has no editable backing."""
+    from ..core.color_lab import rgb_to_lab, delta_e_cie2000
+    lab = rgb_to_lab(bg_clean_rgb)
+    height, width = lab.shape[:2]
+    outer = np.median(np.concatenate((lab[0],lab[-1],lab[:,0],lab[:,-1])),axis=0)
+    tinted = (delta_e_cie2000(lab,outer) >= 2.8).astype(np.uint8)
+    tinted = cv2.morphologyEx(tinted,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+    contours,_ = cv2.findContours(tinted,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+    nodes = ir.get('nodes',[])
+    backings = [n for n in nodes if n.get('type') in ('shape','table','chart','image')
+        and n.get('geometry') != 'line' and n.get('role') != 'divider_line'
+        and not (n.get('type') == 'image' and (n.get('purpose') in ('plate','background','background_plate','source_plate')
+            or 'plate' in n.get('id','') or n.get('id','').startswith('bg')))]
+    naked = [n for n in nodes if n.get('type') == 'text' and n.get('bbox') and not any(
+        _inter_area(n['bbox'],b.get('bbox',[0,0,0,0])) >= .5*n['bbox'][2]*n['bbox'][3] for b in backings)]
+    findings = []
+    for contour in contours:
+        x,y,w,h = cv2.boundingRect(contour)
+        if w < 40 or h < 24 or w*h > .45*width*height or cv2.contourArea(contour) < .70*w*h:
+            continue
+        box = [x,y,w,h]
+        text_ids = [n.get('id') for n in naked
+            if x <= n['bbox'][0]-2 and y <= n['bbox'][1]-2
+            and x+w >= n['bbox'][0]+n['bbox'][2]+2 and y+h >= n['bbox'][1]+n['bbox'][3]+2]
+        if text_ids:
+            findings.append(dict(bbox=box,text_ids=text_ids,reason='unpeeled_plate_container'))
+    return findings
+
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]

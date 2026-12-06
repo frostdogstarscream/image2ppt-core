@@ -1,4 +1,5 @@
 """Focused style and layout passes, with the historical helper exports."""
+from .containment_dag import _display_backing_evidence
 from .typography_primitives import (
     PX_PER_PT,
     _hex,

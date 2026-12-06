@@ -356,3 +356,28 @@ def measure_slant_adj_px(
             return 'homePlate', adj
 
     return None, None
+
+
+def _pale_container_candidates(lab, field, ink, guard, ocr):
+    """Recall low-contrast corporate surfaces independently of strong edge walls."""
+    selected = (delta_e_cie2000(lab, field) >= 3) & (np.linalg.norm(lab[...,1:],axis=2) >= 3.8) & ~ink & ~guard
+    closed = cv2.morphologyEx(selected.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9,9),np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(closed, 8)
+    result = []
+    for ident in range(1,count):
+        x,y,w,h,area = map(int,stats[ident])
+        box = [float(x),float(y),float(w),float(h)]
+        n_ocr = sum(_inter_area(box,t.clean_bbox) >= .5*t.clean_bbox[2]*t.clean_bbox[3] for t in ocr)
+        pixels = lab[y:y+h,x:x+w,0][~ink[y:y+h,x:x+w]]
+        if w >= 120 and h >= 32 and area >= .72*w*h and n_ocr and len(pixels) and np.subtract(*np.percentile(pixels,[75,25])) <= 14:
+            result.append((dict(source_kind='nested_cc',category_hint='pill_or_banner' if w > 3*h else 'container',
+                source_bbox=box,ocr_line_count=n_ocr),labels == ident))
+    return result
+
+
+def _accept_pale_boundary(lab, box, ink, ocr, category, boundary):
+    x,y,w,h = map(round,box)
+    pixels = lab[max(0,y):y+h,max(0,x):x+w,0][~ink[max(0,y):y+h,max(0,x):x+w]]
+    return (boundary >= 2.8 and category in ('container','pill_or_banner') and w >= 80 and h >= 28
+        and any(_inter_area(box,t.clean_bbox) >= .5*t.clean_bbox[2]*t.clean_bbox[3] for t in ocr)
+        and len(pixels) >= 12 and np.subtract(*np.percentile(pixels,[75,25])) <= 14)

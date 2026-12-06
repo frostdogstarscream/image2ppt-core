@@ -368,8 +368,15 @@ def _guard_display_backings(measured, source):
         partial_hero = any(a.asset_kind == 'hero_cutout' and a.bbox[2]*a.bbox[3] >= 45000
                            and 0.18 <= _inter(shape.bbox, a.bbox)/(a.bbox[2]*a.bbox[3]) <= 0.88
                            for a in bp.visual_assets)
-        sliced_stat = any(n['bbox'][3] >= 52 and re.fullmatch(r'[\d,.%+\s]+', n['text'])
-                          and 0 < _inter(shape.bbox, n['bbox']) < 0.95*n['bbox'][2]*n['bbox'][3]
+        from .containment_dag import _display_backing_evidence
+        owned, children, bde, ridge, clean, edges, scenic, sibling = _display_backing_evidence(measured, source, lab, shape)
+        if children or len(owned) >= 2 or sibling:
+            continue
+        partial_hero = partial_hero and (not owned or (bde < 3.2 and ridge is None and not clean))
+        sliced_stat = bde < 3.5 and ridge is None and any(n['bbox'][3] >= 52 and re.fullmatch(r'[\d,.%+\s]+', n['text'])
+                          and not (measured.get('parent_of', {}).get(n['id']) or n.get('parent_id')
+                                   or next((t.parent_id for t in bp.text_blocks if t.id == n['id']), None))
+                          and .15 <= _inter(shape.bbox, n.get('source_text_bbox', n['bbox'])) / max(1, np.prod(n.get('source_text_bbox', n['bbox'])[2:])) <= .78
                           for n in measured['text_nodes'])
         if (partial_hero or sliced_stat) and not (shape.role == 'banner' and light_on_dark):
             removed.add(shape.id)
@@ -378,14 +385,7 @@ def _guard_display_backings(measured, source):
             continue
         if not any(_inter(shape.bbox, n['bbox']) >= 0.9*n['bbox'][2]*n['bbox'][3] for n in titles):
             continue
-        edges = []
-        for outer, inner in ((crop[:, :3], crop[:, 7:12]), (crop[:, -3:], crop[:, -12:-7]),
-                             (crop[:3], crop[7:12]), (crop[-3:], crop[-12:-7])):
-            if outer.size and inner.size:
-                edges.append(float(delta_e_cie2000(np.median(outer.reshape(-1, 3), axis=0),
-                                                  np.median(inner.reshape(-1, 3), axis=0))))
-        chroma_span = np.linalg.norm(np.percentile(crop[..., 1:], 90, axis=(0, 1)) - np.percentile(crop[..., 1:], 10, axis=(0, 1)))
-        if sum(v < 6 for v in edges) >= 2 and (crop.std(axis=(0, 1)).max() > 11 or chroma_span > 14):
+        if bde < 3.5 and ridge is None and sum(v < 4 for v in edges) >= 3 and scenic:
             removed.add(shape.id)
     measured['suppressed_shape_ids'] = sorted(removed)
     bp.shapes = [s for s in bp.shapes if s.id not in removed]

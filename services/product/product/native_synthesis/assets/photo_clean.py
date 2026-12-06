@@ -551,3 +551,26 @@ def _discover_photo_white_icons_readonly(
                 work_bp.visual_assets.append(spec)
                 if va.id in work_parent_of:
                     work_parent_of[new_id] = work_parent_of[va.id]
+
+
+def _clean_hero_overlay_pills(crop, alpha, box, blueprint, suppressed, *, lama_client=None):
+    """Clean native overlay surfaces from hero RGB without changing alpha support."""
+    x, y, w, h = box
+    selected = []
+    for shape in blueprint.shapes:
+        area = shape.bbox[2] * shape.bbox[3]
+        if (shape.id in suppressed or shape.id.startswith('shell_') or shape.fill_mode == 'none'
+                or shape.role not in ('header_pill', 'subcard', 'section_tag', 'banner', 'circle_badge')
+                or area > .18*w*h or _inter_area_box(shape.bbox, box) < .70*area):
+            continue
+        sx, sy, sw, sh = shape.bbox
+        pixels = alpha[max(0,round(sy-y)):min(h,round(sy+sh-y)), max(0,round(sx-x)):min(w,round(sx+sw-x))]
+        if (pixels >= 32).sum() >= .25*area:
+            selected.append(shape)
+    if not selected:
+        return crop
+    ids = [s.id for s in selected]
+    ids += [t.id for t in blueprint.text_blocks if not t.intrinsic and any(
+        t.parent_id == s.id or _inter_area_box(t.bbox,s.bbox) >= .8*t.bbox[2]*t.bbox[3] for s in selected)]
+    return _clean_photo_overlays(crop, box, blueprint, overlay_erase_ids=ids,
+        clean_blueprint_icons=False, clean_all_overlays=False, lama_client=lama_client)

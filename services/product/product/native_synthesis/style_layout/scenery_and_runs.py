@@ -121,7 +121,13 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
         specular = False
         if shape.role == 'card' and min(ph, pw) >= 12:
             yy, xx = np.mgrid[:ph, :pw]
-            valid = ~excluded[area]
+            valid_global = ~excluded.copy()
+            for other in bp.shapes:
+                other_area = other.bbox[2] * other.bbox[3]
+                if other.id != shape.id and (other.parent_id == shape.id or parents.get(other.id) == shape.id
+                        or (other_area < .75 * w * h and _inter(other.bbox, box) >= .65 * other_area)):
+                    valid_global[roi(other.bbox)] = False
+            valid = valid_global[area]
             design = np.stack([np.ones_like(xx), xx/max(1, pw), yy/max(1, ph)], axis=-1)
             if valid.sum() >= 24:
                 coef = np.linalg.lstsq(design[valid], patch[valid], rcond=None)[0]
@@ -208,7 +214,7 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
             shape.fill_mode == 'semi_transparent'
             and text_area >= 0.5 * w * h
             and (w * h <= 1.65 * text_area or h <= 68)
-            and measure_boundary_de2000(lab, box, ink) < 6.5
+            and measure_boundary_de2000(lab, box, ink) < 2.2
         ):
             candidates.append((float(mae + de90), shape.id, area))
             continue

@@ -159,6 +159,15 @@ def _try_donor_fill(
             continue
         x0, y0, bw, bh, _ = [int(v) for v in stats[idx]]
         ring = (cv2.dilate(comp.astype(np.uint8), k15) > 0) & (~rem)
+        text_component = scenic_text_mask is not None and scenic_text_mask[comp].mean() >= .35
+        if text_component:
+            from ..core.color_lab import rgb_to_lab, delta_e_cie2000
+            near_ring = (cv2.dilate(comp.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & ~rem
+            if near_ring.sum() >= 12:
+                work_lab = rgb_to_lab(out)
+                local_ring = ring & (delta_e_cie2000(work_lab, np.median(work_lab[near_ring], axis=0)) <= 4.5)
+                if local_ring.sum() >= 20:
+                    ring = local_ring
         ry, rx = np.nonzero(ring)
         if len(ry) < 20:
             continue
@@ -182,6 +191,17 @@ def _try_donor_fill(
             mp_cov_ok = True
             if master_valid_mask is not None and master_valid_mask.shape == (h, w):
                 mp_cov_ok = float(master_valid_mask[comp].mean()) >= 0.90
+            if not mp_cov_ok and not text_component and area >= 1200:
+                sub_valid = comp & master_valid_mask
+                sub_ring = (cv2.dilate(sub_valid.astype(np.uint8), k15) > 0) & ~rem & master_valid_mask
+                if sub_valid.sum() >= 160 and sub_ring.sum() >= 20:
+                    observed = out[sub_ring].astype(float)
+                    predicted = master_plate[sub_ring].astype(float)
+                    off = np.clip(np.median(observed - predicted, axis=0), -16, 16)
+                    if np.abs(predicted + off - observed).mean() <= 7.5:
+                        out[sub_valid] = np.clip(master_plate[sub_valid].astype(float) + off, 0, 255).round().astype(np.uint8)
+                        rem[sub_valid] = False
+                        comp = comp & rem
             if mp_cov_ok:
                 mp_ring = master_plate[ry, rx].astype(np.float32)
                 off = np.clip(np.median(ring_src - mp_ring, axis=0), -16.0, 16.0)
@@ -352,8 +372,40 @@ def _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, protect
         if not remaining.any():
             work = filled
             settled |= candidate
-            settled_ids.add(ident)
+            if not (seed & ~candidate).any():
+                settled_ids.add(ident)
     return work, settled, settled_ids
 
+
+
+
+def _asset_alpha_support(asset, box, out_root, canvas_shape):
+    """Resolve sparse cutout support in canvas coordinates, including stored masks."""
+    ax, ay, aw, ah = map(round, asset.get('bbox', box))
+    if min(aw, ah) <= 0:
+        return None
+    alpha = None
+    for path in (out_root / (asset.get('path') or ''), out_root.parent / (asset.get('path') or '')):
+        if path.is_file():
+            with Image.open(path) as png:
+                if 'A' in png.getbands():
+                    alpha = np.asarray(png.getchannel('A').resize((aw, ah))) >= 12
+                    break
+    if alpha is None:
+        for key in ('alpha_mask', 'cutout_mask'):
+            stored = asset.get(key)
+            if stored is not None:
+                arr = np.asarray(stored)
+                alpha = arr.astype(bool) if key == 'cutout_mask' or arr.dtype == bool else arr >= 12
+                alpha = cv2.resize(alpha.astype(np.uint8), (aw, ah), interpolation=cv2.INTER_NEAREST) > 0
+                break
+    if alpha is None or (~alpha).mean() < .10:
+        return None
+    support = np.zeros(canvas_shape, bool)
+    height, width = canvas_shape
+    bx, by, ex, ey = max(0, ax), max(0, ay), min(width, ax+aw), min(height, ay+ah)
+    if bx < ex and by < ey:
+        support[by:ey,bx:ex] = alpha[by-ay:ey-ay,bx-ax:ex-ax]
+    return cv2.dilate(support.astype(np.uint8), np.ones((3,3), np.uint8)) > 0
 
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_cc_ns"]

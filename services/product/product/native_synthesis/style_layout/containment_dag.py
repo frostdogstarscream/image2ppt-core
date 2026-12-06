@@ -316,7 +316,9 @@ def _ground_source_boxes(bp, pack, src_lab, w_img, h_img, lf, local_masks):
                     for va_k in bp.visual_assets
                 )
             )
-            if cand_area < 0.42 * orig_area or iou_c < 0.38 or unsafe_geometry or shrinks_onto_inner_icon:
+            from ..planning.sanitize_rules import shrinks_continuous_pill_surface
+            shrinks_pill = shrinks_continuous_pill_surface(src_lab, s, orig_bb, cand_bb, local_masks.get('fg_ink_union'))
+            if shrinks_pill or cand_area < 0.42 * orig_area or iou_c < 0.38 or unsafe_geometry or shrinks_onto_inner_icon:
                 s.bbox = orig_bb
                 s.anchor_id = None
                 s.merge_anchor_ids = []
@@ -387,3 +389,71 @@ def _ground_source_boxes(bp, pack, src_lab, w_img, h_img, lf, local_masks):
         tb.bbox = _clip_box(tb.bbox, w_img, h_img)
         source_bboxes[tb.id] = list(tb.bbox)
     return source_bboxes
+
+
+def _display_backing_evidence(measured, source, lab, shape):
+    """Measure a card's surface independently of its owned foreground content."""
+    import cv2
+    import numpy as np
+    from ..core.color_lab import delta_e_cie2000
+    from ..planning.sanitize_rules import _is_clean_overlay_card_surface
+    from .decorations import _ridge_outline
+    bp = measured['blueprint']
+    height, width = source.shape[:2]
+    masks = measured.get('masks') or {}
+    ink = masks.get('fg_ink_union')
+    if ink is None:
+        ink = masks.get('fg_ink_mask', measured.get('fg_ink_mask'))
+    excluded = np.zeros((height, width), bool) if ink is None else ink.astype(bool).copy()
+    def roi(box):
+        x, y, w, h = map(round, box)
+        return np.s_[max(0, y):min(height, y+h), max(0, x):min(width, x+w)]
+    parents = measured.get('parent_of', {})
+    intrinsic = {t.id for t in bp.text_blocks if t.intrinsic}
+    explicit_parents = {t.id: t.parent_id for t in bp.text_blocks}
+    owned = []
+    for node in measured['text_nodes']:
+        box = node.get('source_text_bbox', node['bbox'])
+        if node['id'] not in intrinsic and (parents.get(node['id']) == shape.id
+                or node.get('parent_id') == shape.id or explicit_parents.get(node['id']) == shape.id
+                or _inter(box, shape.bbox) >= .8 * box[2] * box[3]):
+            owned.append(node)
+        sl = roi(box)
+        crop = source[sl]
+        if crop.size:
+            gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+            _, strokes = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            if .005 < (strokes > 0).mean() < .65:
+                excluded[sl] |= cv2.dilate(strokes, np.ones((3, 3), np.uint8)) > 0
+    children = []
+    for item in [*bp.shapes, *bp.visual_assets]:
+        area = item.bbox[2] * item.bbox[3]
+        if item.id != shape.id and (item.parent_id == shape.id or parents.get(item.id) == shape.id
+                or (area < .75 * shape.bbox[2] * shape.bbox[3] and _inter(item.bbox, shape.bbox) >= .8 * area)):
+            excluded[roi(item.bbox)] = True
+            if getattr(item, 'role', '') in ('accent_bar', 'subcard', 'header_pill', 'circle_badge', 'dropdown_box', 'divider_line'):
+                children.append(item)
+    boundary = measure_boundary_de2000(lab, shape.bbox, excluded)
+    ridge = _ridge_outline(source, excluded, shape)
+    clean = _is_clean_overlay_card_surface(lab, shape.bbox, excluded)
+    x, y, w, h = shape.bbox
+    def samples(box):
+        sl = roi(box)
+        return lab[sl][~excluded[sl]]
+    edges = []
+    for outer, inner in [([x-6,y,5,h],[x+2,y,5,h]), ([x+w+1,y,5,h],[x+w-7,y,5,h]),
+                         ([x,y-6,w,5],[x,y+2,w,5]), ([x,y+h+1,w,5],[x,y+h-7,w,5])]:
+        a, b = samples(outer), samples(inner)
+        if len(a) >= 5 and len(b) >= 5:
+            edges.append(float(delta_e_cie2000(np.median(a, axis=0), np.median(b, axis=0))))
+    # Smooth scenic drift can bias the aggregate ring median despite four open sides.
+    if len(edges) == 4 and max(edges) < 4 and ridge is None:
+        boundary = min(boundary, max(edges))
+    pixels = samples(shape.bbox)
+    scenic = len(pixels) >= 12 and (pixels.std(axis=0).max() > 11 or
+        np.linalg.norm(np.percentile(pixels[:,1:],90,axis=0)-np.percentile(pixels[:,1:],10,axis=0)) > 14)
+    sibling = any(peer.id != shape.id and peer.role == shape.role
+        and (abs(peer.bbox[0]-x) <= 18 or abs(peer.bbox[1]-y) <= 18)
+        and .68 <= peer.bbox[2]/max(1,w) <= 1.48 and .68 <= peer.bbox[3]/max(1,h) <= 1.48
+        and boundary >= 2.8 and measure_boundary_de2000(lab, peer.bbox, excluded) >= 2.8 for peer in bp.shapes)
+    return owned, children, boundary, ridge, clean, edges, scenic, sibling

@@ -185,6 +185,8 @@ def _extract_asset_pixels(
             rgba_h, _ = _unmix_fg_planar(crop, tight_crop=False)
             hero_alpha = _filter_hero_primary_subject(rgba_h[..., 3])
 
+        from .photo_clean import _clean_hero_overlay_pills
+        crop = _clean_hero_overlay_pills(crop, hero_alpha, [x0, y0, bw, bh], icon_blueprint, suppressed_shape_ids, lama_client=lama_client)
         panel_mask = np.zeros((bh, bw), dtype=bool)
         for p_sh in work_bp.shapes:
             p_st = work_styles.get(p_sh.id, {})

@@ -343,7 +343,7 @@ def clean_ocr_lines(
                 new_text = new_text[:-1].rstrip()
 
             # Trailing glued vertical divider bar misread as `'1'/'I'/'l'` or trailing pipe (e.g. `'02 |' -> '021'`)
-            if len(new_text) >= 2:
+            if len(new_text) >= 2 and not (new_text.endswith('1') and re.fullmatch(r'\d{1,2}', new_text)):
                 is_top_num_bar = bool(y0 < int(0.16 * h) and re.fullmatch(r'(?:0[1-9]|[12]\d)[1Il|丨｜]', new_text))
                 runs_chk = runs
                 if is_top_num_bar and (len(runs_chk) < 2 or (runs_chk[-1][0] - runs_chk[-2][1]) < 3):

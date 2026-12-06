@@ -236,6 +236,16 @@ def build_clean_background(
         if confirmed_asset_ids is not None and a.id not in confirmed_asset_ids and f'svec-{a.id}' not in confirmed_asset_ids:
             continue
         ub = asset_u_boxes[a.id]
+        if a.asset_kind == 'hero_cutout':
+            from .donor_and_layerd import _asset_alpha_support
+            sparse_support = _asset_alpha_support(extracted_by_id.get(a.id, {}), ub, out_root, (h, w))
+            if sparse_support is not None:
+                sparse_support &= ~global_protect_mask
+                shell_asset_support[a.id] = sparse_support
+                non_logo_erase_mask |= sparse_support
+                erase_mask |= sparse_support
+                untouched_scenery &= ~sparse_support
+                continue
         near_shell = a.asset_kind in ('icon', 'hero_cutout') and any(
             _inter_area(ub, [x - 28, y - 28, width + 56, height + 56]) > 0
             for sid in shells
@@ -391,16 +401,25 @@ def build_clean_background(
         if asset.asset_kind == 'logo' and (confirmed_asset_ids is None or asset.id in confirmed_asset_ids) and not any(_inter_area(box, parent) >= .85 * box[2] * box[3] for parent in opaque_boxes):
             box = _union_box(box, expand_logo_bbox_cc(src_rgb, box))
             candidates.append((asset.id, box, 10))
+    from .donor_and_layerd import _asset_alpha_support
     neighbor_cores = non_logo_erase_mask.copy()
     for asset in blueprint.visual_assets:
         if asset.asset_kind != 'logo' and (confirmed_asset_ids is None or asset.id in confirmed_asset_ids):
-            _cc_ns._mask_bbox(neighbor_cores, asset_u_boxes.get(asset.id, asset.bbox))
+            support = _asset_alpha_support(extracted_by_id.get(asset.id, {}), asset.bbox, out_root, (h, w))
+            if support is None:
+                _cc_ns._mask_bbox(neighbor_cores, asset_u_boxes.get(asset.id, asset.bbox))
+            else:
+                neighbor_cores |= support
     for shape in blueprint.shapes:
         if shape.id not in shells:
             _cc_ns._mask_bbox(neighbor_cores, shape_u_boxes.get(shape.id, shape.bbox))
     for asset in extracted_assets:
         if (confirmed_asset_ids is None or asset['id'] in confirmed_asset_ids) and asset['id'].removeprefix('shell_').removeprefix('va_solid_') not in shells:
-            _cc_ns._mask_bbox(neighbor_cores, asset['bbox'])
+            support = _asset_alpha_support(asset, asset['bbox'], out_root, (h, w))
+            if support is None:
+                _cc_ns._mask_bbox(neighbor_cores, asset['bbox'])
+            else:
+                neighbor_cores |= support
     work_src, layerd_settled_mask, settled_ids = _cc_ns._pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, global_protect_mask, all_seed_union, neighbor_cores)
     erase_mask = (erase_mask & ~layerd_settled_mask) | non_logo_erase_mask
 

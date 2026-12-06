@@ -420,7 +420,12 @@ def _rescue_visual_surfaces(_uniq, anchor_by_id, bp, fg_ink_mask, h, local_ocr_l
                     if not _ridge_outline(src_rgb, excl_for_pads, s):
                         dropped_parent_map[s.id] = s.parent_id
                         continue
-                if wraps_text and (containers or bp.background.mode == 'scenery_cleanplate'):
+                siblings = s.fill_mode != 'none' and any(
+                    peer.id != s.id and peer.role == s.role and peer.id not in dropped_parent_map
+                    and (abs(peer.bbox[0]-s.bbox[0]) <= 18 or abs(peer.bbox[1]-s.bbox[1]) <= 18)
+                    and .68 <= peer.bbox[2]/max(1, sw) <= 1.48 and .68 <= peer.bbox[3]/max(1, sh_s) <= 1.48
+                    for peer in bp.shapes)
+                if wraps_text and not siblings and (containers or bp.background.mode == 'scenery_cleanplate'):
                     x, y, bw, bh = (round(v) for v in s.bbox)
 
                     def samples(box):
@@ -441,13 +446,14 @@ def _rescue_visual_surfaces(_uniq, anchor_by_id, bp, fg_ink_mask, h, local_ocr_l
                         inside = np.median(interior, axis=0)
                         parent = min(containers, key=lambda q: q.bbox[2] * q.bbox[3], default=None)
                         redundant = False
-                        if s.role == 'subcard' and parent and parent.role == 'card' and step < 4.2:
+                        if s.role == 'subcard' and parent and parent.role == 'card' and step < 2.2:
                             card_pixels = samples(parent.bbox)
                             redundant = (
                                 len(card_pixels) >= 12
-                                and delta_e_cie2000(inside, np.median(card_pixels, axis=0)) <= 3.8
+                                and delta_e_cie2000(inside, np.median(card_pixels, axis=0)) <= 2.4
                             )
-                        if redundant or (step < 3.8 and delta_e_cie2000(inside, np.median(exterior, axis=0)) < 4):
+                        tinted = np.linalg.norm(inside[1:]) >= 4.5 and delta_e_cie2000(inside, np.median(exterior, axis=0)) >= 2.5
+                        if not tinted and (redundant or (step < 2.2 and delta_e_cie2000(inside, np.median(exterior, axis=0)) <= 2.4)):
                             dropped_parent_map[s.id] = s.parent_id or (parent.id if parent else None)
                             continue
             if s.bbox_source == 'vlm_fallback' and not s.anchor_id and is_small_pad:
@@ -591,3 +597,30 @@ def _rescue_visual_surfaces(_uniq, anchor_by_id, bp, fg_ink_mask, h, local_ocr_l
     if suppressed_va_ids:
         bp.visual_assets = [a for a in bp.visual_assets if a.id not in suppressed_va_ids]
     return _blocked_by_ui_or_logo, _in_protected_ui_header, claimed_ocr_ids, logo_only_boxes, suppressed_tb_ids, ui_logo_boxes, ui_only_boxes
+
+
+def shrinks_continuous_pill_surface(src_lab, shape, original, candidate, ink):
+    """Reject OCR-sized anchors that discard visible continuous pill end caps."""
+    if src_lab is None or shape.role not in ('header_pill', 'section_tag', 'banner', 'subcard'):
+        return False
+    area = candidate[2] * candidate[3]
+    if area >= .85 * original[2] * original[3] or _inter_area(candidate, original) < .88 * area:
+        return False
+    boundary = measure_boundary_de2000(src_lab, original, ink)
+    anchor_edge = measure_boundary_de2000(src_lab, candidate, ink)
+    if boundary >= 8 and boundary >= anchor_edge + 5:
+        return True
+    if boundary < 3:
+        return False
+    height, width = src_lab.shape[:2]
+    def samples(box):
+        x, y, w, h = map(round, box)
+        sl = np.s_[max(0, y+3):min(height, y+h-3), max(0, x+3):min(width, x+w-3)]
+        return src_lab[sl].reshape(-1, 3) if ink is None else src_lab[sl][~ink[sl]]
+    center = samples(candidate)
+    if len(center) < 12:
+        return False
+    x, y, w, h = original
+    wings = [[x, y, candidate[0]-x, h], [candidate[0]+candidate[2], y, x+w-candidate[0]-candidate[2], h]]
+    return any(wing[2] >= 14 and len(values := samples(wing)) >= 12
+               and delta_e_cie2000(np.median(values, axis=0), np.median(center, axis=0)) <= 5 for wing in wings)

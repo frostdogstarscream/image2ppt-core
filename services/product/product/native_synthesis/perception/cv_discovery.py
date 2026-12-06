@@ -24,7 +24,6 @@ import cv2
 import json
 import math
 import numpy as np
-
 _SHAPE_CATEGORIES = {
     'container',
     'pill_or_banner',
@@ -339,7 +338,8 @@ def _discover_polarity_agnostic_cv_candidates(
                 'category_hint': 'scenery',
                 'source_bbox': sb,
             }, guard))
-    return candidates
+    from .canvas_field import _pale_container_candidates
+    return candidates + _pale_container_candidates(src_lab, f_lab, ink_dil, guard, ocr_lines)
 def _assign_containment_and_grids(anchors: list[CVAnchor], ocr_lines: list[CleanedOCRLine]) -> None:
     """Populate `parent_anchor_id`, `cv_grid_group`, and `CleanedOCRLine.host_anchor_id`."""
     host_cats = {'container', 'pill_or_banner', 'circle_or_pad', 'photo'}
@@ -603,7 +603,8 @@ def build_cv_anchor_pack(
         if prop.get('geometry_hint'):
             geom = prop['geometry_hint']
         bde = measure_boundary_de2000(src_lab, sb, fg_ink_union, is_ellipse=(geom == 'ellipse'))
-        if bde < 4.5 and prop['source_kind'] in ('edge_wall_cc', 'nested_cc') and prop['category_hint'] != 'scenery':
+        from .canvas_field import _accept_pale_boundary
+        if bde < 4.5 and not _accept_pale_boundary(src_lab, sb, fg_ink_union, cleaned_ocr, prop['category_hint'], bde) and prop['source_kind'] in ('edge_wall_cc', 'nested_cc') and prop['category_hint'] != 'scenery':
             continue
         pol = _surface_polarity_hint(src_lab, sb, fg_ink_union)
         n_ocr = sum(1 for ln in cleaned_ocr if _inter_area(sb, ln.clean_bbox) >= 0.50 * max(1.0, ln.clean_bbox[2] * ln.clean_bbox[3]))
