@@ -20,13 +20,16 @@ from fastapi import FastAPI, Depends, File, Header, HTTPException, UploadFile, R
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from PIL import Image, ImageOps, UnidentifiedImageError
 from .materialize import write, digest
+from .config import load_config, validate_provider_base_url
+from .runtime.provider import SUPPORTED_PROVIDERS
 
 ROOT=Path(__file__).resolve().parents[3]
 TERMINAL={'SUCCEEDED','REVIEW_REQUIRED','QUALITY_FAILED','FAILED','INTERRUPTED','CANCELLED'}
 
 
 class Queue:
-    def __init__(self, root):
+    def __init__(self, root, runtime_store=None):
+        self.runtime_store = runtime_store
         self.root=Path(root).resolve();self.root.mkdir(parents=True,exist_ok=True)
         self.lock=threading.Lock();self.stop_event=threading.Event();self.process=None;self.thread=None
         self.processes={};self.threads=[]
@@ -84,6 +87,18 @@ class Queue:
             try:
                 with (job/'worker.log').open('w',encoding='utf-8') as log:
                     env=os.environ.copy()
+                    request=json.loads((job/'request.json').read_text(encoding='utf-8'))
+                    selected=request.get('agent_inference_provider')
+                    if self.runtime_store is not None:
+                        env.update(self.runtime_store.to_subprocess_env(provider=selected))
+                        if request.get('agent_base_url'):
+                            prefix=self.runtime_store.prefixes[selected]
+                            env[prefix + '_BASE_URL']=request['agent_base_url']
+                            env['PLANNER_BASE_URL']=request['agent_base_url']
+                        if request.get('agent_model'):
+                            env['IMAGE2PPT_AGENT_MODEL']=request['agent_model']
+                            env['IMAGE2PPT_VISION_MODEL']=request['agent_model']
+                            env['PLANNER_MODEL']=request['agent_model']
                     env['PYTHONPATH']=os.pathsep.join(dict.fromkeys([str(Path(__file__).resolve().parents[1]),
                         *filter(None,env.get('PYTHONPATH','').split(os.pathsep))]))
                     # Fixed module only; uploaded names and model output never become commands.
@@ -205,13 +220,71 @@ def create_app(root=None, token=None, run_worker=True):
         raise ValueError('jobs must stay under compiler workspace or explicit runtime job root')
     token=token or os.environ.get('IMAGE2PPT_PRODUCT_TOKEN')
     if not token or len(token)<24:raise ValueError('IMAGE2PPT_PRODUCT_TOKEN needs at least 24 characters')
-    queue=Queue(root)
+    class RuntimeProviderStore:
+        prefixes = {'moma': 'MOMA', 'deepseek': 'DEEPSEEK', 'opencode_go': 'OPENCODE_GO',
+            'openai': 'OPENAI', 'dashscope': 'DASHSCOPE', 'openrouter': 'OPENROUTER',
+            'gemini_openai': 'GEMINI', 'custom': 'CUSTOM_VLM'}
+
+        def __init__(self):
+            self.lock = threading.RLock()
+            self.overrides = {'providers': {}, 'models': {}}
+
+        def configure(self, provider, keys, base_url=None, model=None,
+                      review_provider=None, review_model=None, review_key=None):
+            with self.lock:
+                profile = self.overrides['providers'].setdefault(provider, {})
+                profile['api_keys'] = list(keys)
+                if base_url is not None:
+                    profile['base_url'] = base_url
+                if model is not None:
+                    profile['default_model'] = model
+                chosen_model = model or profile.get('default_model', '')
+                for role in ('agent', 'blueprint', 'crop_review'):
+                    self.overrides['models'][role] = {'provider': provider, 'model': chosen_model}
+                if review_provider is not None:
+                    self.overrides['models']['review'] = {'provider': review_provider, 'model': review_model or ''}
+                    if review_key:
+                        self.overrides['providers'].setdefault(review_provider, {})['api_keys'] = [review_key]
+
+        def config(self):
+            with self.lock:
+                return load_config(self.overrides)
+
+        def to_subprocess_env(self, provider=None):
+            cfg = self.config()
+            selected = provider or cfg.models.agent.provider
+            env = {}
+            for name, prefix in self.prefixes.items():
+                profile = cfg.providers[name]
+                keys = profile.raw_keys()
+                if keys:
+                    env[prefix + '_API_KEY'] = keys[0]
+                    env[prefix + '_API_KEYS'] = '\n'.join(keys)
+                if profile.base_url:
+                    env[prefix + '_BASE_URL'] = profile.base_url
+            profile = cfg.providers[selected]
+            model = (cfg.models.agent.model if selected == cfg.models.agent.provider else '') or profile.default_model
+            env.update(IMAGE2PPT_AGENT_PROVIDER=selected, IMAGE2PPT_AGENT_MODEL=model,
+                IMAGE2PPT_VISION_PROVIDER=selected, IMAGE2PPT_VISION_MODEL=model,
+                PLANNER_BASE_URL=profile.base_url, PLANNER_MODEL=model)
+            if profile.raw_keys():
+                env['IMAGE2PPT_AGENT_API_KEY'] = profile.raw_keys()[0]
+                env['PLANNER_API_KEY'] = profile.raw_keys()[0]
+            if cfg.models.review:
+                env['IMAGE2PPT_REVIEW_PROVIDER'] = cfg.models.review.provider
+                env['IMAGE2PPT_REVIEW_MODEL'] = cfg.models.review.model or cfg.providers[cfg.models.review.provider].default_model
+            return env
+
+    runtime_store = RuntimeProviderStore()
+    queue=Queue(root, runtime_store)
     @asynccontextmanager
     async def lifespan(app):
         if run_worker:queue.start()
         yield
         if run_worker:queue.stop()
     app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+    app.state.runtime_store = runtime_store
+    app.state.queue = queue
     @app.middleware('http')
     async def bound_upload(request,call_next):
         if request.method=='POST':
@@ -255,80 +328,65 @@ def create_app(root=None, token=None, run_worker=True):
     def home():
         page=(Path(__file__).parent/'index.html').read_text(encoding='utf-8')
         if os.environ.get('IMAGE2PPT_DEFAULT_ORCHESTRATOR')=='opencode':
-            page=page.replace('MoMA 分别判断文字、素材与背景，合并后生成 PPT；OpenCode Go 对照原图复核。无需 Codex 对话。',
-                              'OpenCode 理解图片，自主选择重建工具，检查实际编辑结果并生成 PPT。')
-            page=page.replace('<option value="opencode_go">OpenCode Go · 复核</option>','')
-            page=page.replace('OpenCode Go','OpenCode 自检').replace('每批 1–12 页','每批 1–32 页')
+            page=page.replace('每批 1–12 页','每批 1–32 页')
         return page
     @app.get('/api/health',dependencies=[Depends(auth)])
     def health():
-        from .pipeline import settings
-        from .runtime.provider import (
-            DEFAULT_DEEPSEEK_MODEL, DEFAULT_GO_MODEL, DEFAULT_MOMA_MODEL,
-            DEEPSEEK_MODEL_ALIASES, GO_MODEL_ALIASES,
-            deepseek_api_key, moma_api_keys, resolve_review_config,
-        )
-        try:settings();settings_ready=True
-        except (RuntimeError,ValueError,OSError):settings_ready=False
-        agent_provider=os.environ.get('IMAGE2PPT_AGENT_PROVIDER','moma')
-        moma_keys=moma_api_keys()
-        ds_key=deepseek_api_key()
-        go_key=bool(os.environ.get('OPENCODE_GO_API_KEY'))
-        if agent_provider=='deepseek':agent_ready=bool(ds_key)
-        elif agent_provider=='opencode_go':agent_ready=bool(os.environ.get('IMAGE2PPT_AGENT_API_KEY') or os.environ.get('OPENCODE_GO_API_KEY')) or settings_ready
-        else:agent_ready=bool(moma_keys) or settings_ready
-        runtime_ready=agent_ready and bool(os.environ.get('IMAGE2PPT_OPENCODE_URL'))
-        if agent_provider=='deepseek':
-            raw_m=os.environ.get('IMAGE2PPT_AGENT_MODEL') or DEFAULT_DEEPSEEK_MODEL
-            agent_model_val=DEEPSEEK_MODEL_ALIASES.get(raw_m,raw_m)
-        elif agent_provider=='opencode_go':
-            raw_m=os.environ.get('IMAGE2PPT_AGENT_MODEL') or DEFAULT_GO_MODEL
-            agent_model_val=GO_MODEL_ALIASES.get(raw_m,raw_m)
-        else:
-            agent_model_val=os.environ.get('IMAGE2PPT_AGENT_MODEL') or os.environ.get('MOMA_MODEL') or os.environ.get('PLANNER_MODEL') or DEFAULT_MOMA_MODEL
-        try:rev_prov,_,_,rev_model=resolve_review_config(mutate_env=False)
-        except Exception:rev_prov,rev_model=None,None
-        return {'model_ready':agent_ready and (go_key or runtime_ready),
-                'moma_configured':bool(moma_keys) or (settings_ready and agent_provider=='moma'),
-                'moma_key_count':len(moma_keys),
-                'deepseek_configured':bool(ds_key),
-                'max_pages':12,'opencode_max_pages':32,'max_calls_per_page':None,'independent_worker':True,
-                'agent_inference_provider':agent_provider,
-                'agent_model':agent_model_val,
-                'review_provider':rev_prov,
-                'review_model':rev_model,
-                'opencode_runtime_configured':runtime_ready,
-                'opencode_go_configured':go_key,'italic_difference_ignored':True}
+        cfg = runtime_store.config()
+        provider = cfg.models.agent.provider
+        profile = cfg.providers[provider]
+        ready = bool(profile.raw_keys() and profile.base_url)
+        configured = {name: bool(item.raw_keys() and item.base_url) for name, item in cfg.providers.items()}
+        review = cfg.models.review
+        return {'model_ready': ready, 'agent_inference_provider': provider,
+            'agent_model': cfg.models.agent.model or profile.default_model,
+            'providers': configured, **{name + '_configured': value for name, value in configured.items()},
+            'moma_key_count': len(cfg.providers['moma'].api_keys),
+            'review_provider': review.provider if review else None,
+            'review_model': review.model if review else None,
+            'opencode_runtime_configured': ready and bool(os.environ.get('IMAGE2PPT_OPENCODE_URL')),
+            'max_pages': 12, 'opencode_max_pages': 32, 'max_calls_per_page': None,
+            'independent_worker': True, 'italic_difference_ignored': True}
+
     @app.post('/api/provider-key',dependencies=[Depends(auth)])
     async def provider_key(request:Request):
-        def _valid_secret(val):
-            return isinstance(val,str) and 8<=len(val)<=4096 and not any(ord(c)<33 or ord(c)>126 for c in val)
+        def valid_secret(value):
+            return isinstance(value, str) and 8 <= len(value) <= 4096 and all(33 <= ord(c) <= 126 for c in value)
         try:
-            data=await request.json()
-            keys_list=data.get('keys')
-            if keys_list is not None:
-                if not isinstance(keys_list,list) or not keys_list or not all(_valid_secret(k) for k in keys_list):
+            data = await request.json()
+            provider = data.get('provider', 'moma')
+            if provider not in SUPPORTED_PROVIDERS:
+                raise ValueError()
+            keys = data.get('keys', data.get('key', ''))
+            if isinstance(keys, str):
+                keys = [key.strip() for key in re.split(r'[,\r\n]+', keys) if key.strip()]
+            if not isinstance(keys, list) or not keys or not all(valid_secret(key) for key in keys):
+                raise ValueError()
+            model = data.get('model')
+            review_provider = data.get('review_provider')
+            review_model = data.get('review_model')
+            review_key = data.get('review_key')
+            if review_provider is not None and review_provider not in SUPPORTED_PROVIDERS:
+                raise ValueError()
+            if review_key is not None and (not review_provider or not valid_secret(review_key)):
+                raise ValueError()
+            for value in (model, review_model):
+                if value is not None and (not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9._:/-]{1,120}', value)):
                     raise ValueError()
-                key=keys_list[0]
-            else:
-                key=data.get('key','')
-                if not _valid_secret(key):
-                    raise ValueError()
-        except (ValueError,AttributeError):raise HTTPException(422,'密钥格式无效') from None
-        provider=data.get('provider','moma')
-        if provider=='moma':
-            keys_to_set=keys_list if keys_list is not None else [key]
-            os.environ['MOMA_API_KEY']=keys_to_set[0]
-            os.environ['MOMA_API_KEYS']='\n'.join(keys_to_set)
-            if os.environ.get('IMAGE2PPT_AGENT_PROVIDER','moma')=='moma' or not os.environ.get('PLANNER_BASE_URL') or 'moma.cmecloud.cn' in os.environ.get('PLANNER_BASE_URL',''):
-                os.environ['PLANNER_API_KEY']=keys_to_set[0]
-        elif provider=='deepseek':
-            os.environ['DEEPSEEK_API_KEY']=key
-            if os.environ.get('IMAGE2PPT_AGENT_PROVIDER')=='deepseek':
-                os.environ['IMAGE2PPT_AGENT_API_KEY']=key
-        elif provider=='opencode_go':os.environ['OPENCODE_GO_API_KEY']=key
-        else:raise HTTPException(422,'未知模型供应商')
-        return {'configured':True,'storage':'process_memory'}
+        except (ValueError, AttributeError, TypeError):
+            raise HTTPException(422, 'Invalid provider configuration') from None
+        base_url = data.get('base_url')
+        if base_url is not None:
+            try:
+                base_url = validate_provider_base_url(base_url,
+                    allow_http=load_config().services.allow_http_custom_base_url)
+            except (ValueError, TypeError, AttributeError):
+                raise HTTPException(422, '无效或不安全的 Base URL') from None
+        if provider == 'custom' and not (base_url or runtime_store.config().providers['custom'].base_url):
+            raise HTTPException(422, '无效或不安全的 Base URL')
+        runtime_store.configure(provider, list(dict.fromkeys(keys)), base_url, model,
+            review_provider, review_model, review_key)
+        return {'configured': True, 'storage': 'process_memory'}
     @app.post('/api/jobs',status_code=202,dependencies=[Depends(auth)])
     @app.post('/api/v1/jobs',status_code=202,dependencies=[Depends(auth)])
     def submit(request:Request,files:list[UploadFile]=File(...),object_extraction:str='default',pipeline_mode:str='parallel_review',
@@ -337,7 +395,7 @@ def create_app(root=None, token=None, run_worker=True):
         from .experiment import PROFILES
         if office_mode is not None and office_mode not in ('local','remote'):
             raise HTTPException(422,'未知 Office 模式')
-        if agent_provider is not None and agent_provider not in ('deepseek','moma','opencode_go'):
+        if agent_provider is not None and agent_provider not in SUPPORTED_PROVIDERS:
             raise HTTPException(422,'未知模型供应商')
         if native_variant not in ('combined','shape-only','joint-only'):
             raise HTTPException(422,'unknown native ablation')
@@ -362,11 +420,28 @@ def create_app(root=None, token=None, run_worker=True):
         if not 1<=len(files)<=max_pages:raise HTTPException(422,f'请上传 1–{max_pages} 张图片')
         if not (1<=agent_steps<=(192 if orchestrator=='opencode' else 128) and 60<=runtime_seconds<=21600 and 1<=candidate_limit<=12
                 and 0<=model_calls<=200 and 1<=office_validations<=200):raise HTTPException(422,'执行预算超出支持范围')
-        from .pipeline import settings
-        if orchestrator!='opencode':
-            try:settings()
-            except (RuntimeError,OSError):raise HTTPException(503,'未配置 MoMA 密钥，请使用启动器配置') from None
-        if orchestrator!='opencode' and not os.environ.get('OPENCODE_GO_API_KEY'):raise HTTPException(503,'未配置 OpenCode Go 复核密钥')
+        cfg = runtime_store.config()
+        selected_provider = agent_provider or cfg.models.agent.provider
+        profile = cfg.providers[selected_provider]
+        selected_model = agent_model or (cfg.models.agent.model if selected_provider == cfg.models.agent.provider else '') or profile.default_model
+        if orchestrator != 'opencode' and not profile.raw_keys():
+            # Retain the legacy launcher credential fallback for existing deployments.
+            from .pipeline import settings
+            try:
+                settings()
+            except (RuntimeError, OSError):
+                raise HTTPException(503, 'Model credentials unavailable') from None
+            if not cfg.providers['opencode_go'].raw_keys():
+                raise HTTPException(503, 'Review credentials unavailable')
+        selected_base = profile.base_url
+        if selected_provider == 'custom' and not selected_base:
+            raise HTTPException(422, '无效或不安全的 Base URL')
+        if selected_base:
+            try:
+                selected_base = validate_provider_base_url(selected_base,
+                    allow_http=cfg.services.allow_http_custom_base_url)
+            except ValueError:
+                raise HTTPException(422, '无效或不安全的 Base URL') from None
         if not 1<=len(goal)<=4000:raise HTTPException(422,'交付目标长度无效')
         # Serialize admission, bounded decode and queue insertion.
         with queue.lock:
@@ -396,8 +471,9 @@ def create_app(root=None, token=None, run_worker=True):
                 original_refs.append({'path':str(original.relative_to(job)),'sha256':digest(original),
                                       'canonical_file':name,'canonical_sha256':digest(job/'inputs'/name)})
             write(job/'request.json',{'sources':names,'max_calls':None,'italic_difference_ignored':True,
-                                     'agent_inference_provider':agent_provider or os.environ.get('IMAGE2PPT_AGENT_PROVIDER','moma'),
-                                     'agent_model':agent_model or os.environ.get('IMAGE2PPT_AGENT_MODEL'),
+                                     'agent_inference_provider':selected_provider,
+                                     'agent_base_url':selected_base,
+                                     'agent_model':selected_model,
                                      'object_extraction':object_route,'pipeline_mode':selected_mode,'original_inputs':original_refs,
                                      'orchestrator':orchestrator,'host_stage0':orchestrator=='opencode','baseline_only':baseline_only,'native_variant':native_variant,
                                      'visual_review_backend':'opencode' if orchestrator=='opencode' else 'go',

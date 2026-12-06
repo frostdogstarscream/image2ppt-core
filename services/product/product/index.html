@@ -2,12 +2,17 @@
 <title>图片转可编辑 PPT</title>
 <style>body{background:#f4f7fb;color:#163048;font:16px/1.65 system-ui,sans-serif;margin:0}main{max-width:850px;margin:55px auto;padding:30px}h1{font-size:32px}section{background:white;padding:28px;border-radius:16px;margin:20px 0;border:1px solid #dce5ef}button{background:#155ec4;color:white;border:0;border-radius:8px;padding:12px 24px;font:inherit;cursor:pointer}button:disabled{opacity:.5}input{font:inherit;max-width:100%}small{display:block;color:#53677c}#status{white-space:pre-wrap}img{max-width:100%;border:1px solid #ddd;margin:12px 0}a{color:#155ec4;cursor:pointer}label{display:block;margin:18px 0}.error{color:#aa2532}</style>
 <main><small>MoMA · 自动视觉重建</small><h1>把页面图片，变成可编辑 PPT</h1>
-<p>MoMA 分别判断文字、素材与背景，合并后生成 PPT；OpenCode Go 对照原图复核。无需 Codex 对话。</p>
-<section id="provider" hidden><h2>连接模型</h2><p>在本机输入 API 密钥，仅保存在当前服务进程内存中；关闭服务后需重新输入。</p><form id="keyform"><select id="keyprovider"><option value="moma">MoMA · 规划</option><option value="opencode_go">OpenCode Go · 复核</option></select><input id="key" type="password" autocomplete="off" placeholder="API key" required><button>连接</button></form><p id="keymsg"></p></section>
+<p>使用已配置的模型识别文字、素材与背景，重建为可编辑 PPT，并对照原图复核。</p>
+<section id="provider" hidden><h2>连接模型</h2><p>API 密钥仅保存在当前服务内存中；关闭服务后需重新输入。</p><form id="keyform">
+<label>模型供应商 <select id="keyprovider"><option value="moma">MoMA</option><option value="openai">OpenAI</option><option value="dashscope">通义千问 DashScope</option><option value="deepseek">DeepSeek</option><option value="gemini_openai">Google Gemini</option><option value="openrouter">OpenRouter</option><option value="opencode_go">OpenCode Go</option><option value="custom">自定义 OpenAI 兼容网关</option></select></label>
+<label>Base URL <input id="keybase" type="url" placeholder="留空使用供应商默认地址" autocomplete="off"></label>
+<label>Model ID <input id="keymodel" placeholder="留空使用默认模型" autocomplete="off"></label>
+<label>API 密钥（每行一个）<textarea id="key" rows="3" style="display:block;width:100%;box-sizing:border-box;font:inherit" autocomplete="off" spellcheck="false" required></textarea></label>
+<button>连接</button></form><p id="keymsg" role="status"></p></section>
 <section><form id="form"><input id="files" type="file" accept="image/png,image/jpeg,image/webp" multiple required>
 <small>每批 1–12 页，同一批图片尺寸需相同。按选择顺序排列。支持 PNG、JPEG、WebP。</small>
 <label>图标处理 <select id="objectStrategy"><option value="default">自动保真</option><option value="off">保留原图素材</option></select></label>
-<label><input id="consent" type="checkbox" required> 我同意将所选图片、生成预览和方案发送至 MoMA 与 OpenCode Go 进行处理。</label>
+<label><input id="consent" type="checkbox" required> 我同意将所选图片、生成预览和方案发送至已配置的模型供应商进行处理。</label>
 <small>处理可能产生模型费用。无法安全重建的内容会保留原图，交由你复核。允许忽略纯斜体差异，其余字体与版式仍需复核。</small>
 <p><button id="start">开始生成</button></p></form><p id="health"></p><button id="reconnect" type="button">重新配置模型</button></section>
 <section id="result" hidden><h2>生成进度</h2><div id="status" aria-live="polite"></div><div id="downloads"></div></section>
@@ -34,9 +39,10 @@ if(j.status==='QUALITY_FAILED')$('status').append('\n仍有问题的页面：'+(
 if(j.status==='FAILED')$('status').append('\n错误：'+(j.result?.error||'后台任务失败'));
 }catch(e){$('status').textContent=e.message;$('start').disabled=false}}
 $('form').onsubmit=async e=>{e.preventDefault();$('start').disabled=true;$('downloads').replaceChildren();$('result').hidden=false;try{const data=new FormData();for(const f of $('files').files)data.append('files',f);const strategy=encodeURIComponent($('objectStrategy').value);const j=await(await api('/api/jobs?object_extraction='+strategy,{method:'POST',body:data})).json();sessionStorage.setItem('product-job',j.id);watch(j.id)}catch(e){$('status').textContent=e.message;$('start').disabled=false}};
-function health(){api('/api/health').then(r=>r.json()).then(j=>{const runtime=j.opencode_runtime_configured;const model=j.agent_inference_provider==='opencode_go'?'OpenCode Go':'MoMA';$('health').textContent=j.model_ready?(runtime?'OpenCode Agent（'+model+'）已连接，可以上传。':'MoMA 与 OpenCode Go 均已配置，可以上传。'):'请连接任务模型。';$('provider').hidden=j.model_ready;$('reconnect').hidden=runtime;if(j.moma_configured&&!j.opencode_go_configured)$('keyprovider').value='opencode_go'}).catch(e=>$('health').textContent=e.message)}
+function health(){api('/api/health').then(r=>r.json()).then(j=>{const option=Array.from($('keyprovider').options).find(o=>o.value===j.agent_inference_provider);const model=option?option.textContent:j.agent_inference_provider;$('health').textContent=j.model_ready?model+' 已配置，可以上传。':'请连接任务模型。';$('provider').hidden=j.model_ready;$('reconnect').hidden=false}).catch(e=>$('health').textContent=e.message)}
 $('reconnect').onclick=()=>{$('provider').hidden=false;$('key').focus()};
-$('keyform').onsubmit=async e=>{e.preventDefault();try{await api('/api/provider-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:$('key').value,provider:$('keyprovider').value})});$('key').value='';health()}catch(e){$('keymsg').textContent=e.message}};health();
+$('keyprovider').onchange=()=>{$('keybase').required=$('keyprovider').value==='custom';$('keybase').placeholder=$('keybase').required?'https://gateway.example.com/v1':'留空使用供应商默认地址'};
+$('keyform').onsubmit=async e=>{e.preventDefault();$('keymsg').textContent='';try{const payload={keys:$('key').value,provider:$('keyprovider').value};if($('keybase').value.trim())payload.base_url=$('keybase').value.trim();if($('keymodel').value.trim())payload.model=$('keymodel').value.trim();await api('/api/provider-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});$('key').value='';$('keymsg').textContent='配置已保存。';health()}catch(e){$('keymsg').textContent=e.message}};health();
 const previous=sessionStorage.getItem('product-job');if(previous){$('result').hidden=false;watch(previous)}
 async function historyJobs(){try{const j=await(await api('/api/jobs')).json();$('history').replaceChildren();for(const job of j.jobs){const row=document.createElement('p');const a=document.createElement('a');a.textContent=new Date(job.created*1000).toLocaleString()+' · '+(labels[job.status]||job.status);a.onclick=()=>{sessionStorage.setItem('product-job',job.id);$('downloads').replaceChildren();$('result').hidden=false;watch(job.id)};row.append(a);$('history').append(row)}if(!j.jobs.length)$('history').textContent='暂无任务'}catch(e){$('history').textContent=e.message}}historyJobs();setInterval(historyJobs,10000);
 </script></html>

@@ -177,3 +177,163 @@ def test_pool_precedes_config_and_redacts(clean_config):
     with config_scope(clean_config), pool.scope():
         assert vision_actor(role='blueprint').model == 'pool-model'
         assert redact_secrets('pool-secret') == '[REDACTED]'
+
+
+def test_cli_doctor_redacts(clean_config, monkeypatch, capsys):
+    from product.native_synthesis import cli
+    import httpx
+    monkeypatch.setenv('OPENAI_API_KEY', 'cli-private-secret')
+    class Client:
+        def __init__(self, **kwargs):
+            assert kwargs['timeout'] == 1.5 and not kwargs['follow_redirects']
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def get(self, url):
+            return httpx.Response(200)
+    monkeypatch.setattr(cli.httpx, 'Client', Client)
+    monkeypatch.setattr(cli, 'resolve_render_backend', lambda mode: 'preview')
+    before = dict(os.environ)
+    assert cli.main(['doctor', '--provider', 'openai', '--json']) == 0
+    output = capsys.readouterr().out
+    report = json.loads(output)
+    assert 'cli-private-secret' not in output
+    assert report['config']['providers']['openai']['api_keys']['fingerprints'] == [secret_fingerprint('cli-private-secret')]
+    assert report['services']['layerd']['reachable'] is True
+    assert dict(os.environ) == before
+
+
+def test_cli_build_expansion_audit_and_overrides(clean_config, monkeypatch, tmp_path, capsys):
+    from product.native_synthesis import cli
+    from product import scorecard
+    from PIL import Image
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    for name in ('b.jpg', 'a.png'):
+        Image.new('RGB', (16, 9), 'white').save(inputs / name)
+    (inputs / 'ignore.txt').write_text('ignore')
+    output = tmp_path / 'output'
+    observed = []
+    def build(paths, directory, *, config):
+        assert [path.name for path in paths] == ['a.png', 'b.jpg']
+        assert config.models.blueprint.provider == 'custom'
+        assert config.models.agent.model == 'test-model'
+        assert not config.synthesis.use_matting and not config.synthesis.run_vlm_review
+        assert config.synthesis.max_svg_candidates == 2 and config.models.vlm_concurrency == 1
+        assert config.synthesis.max_office_renders == 1
+        (directory / 'result.pptx').write_bytes(b'mock')
+        return {'pptx': str(directory / 'result.pptx'), 'renders': [str(path) for path in paths],
+                'note': 'build-private-secret'}
+    def score(source, pptx, **kwargs):
+        observed.append(kwargs['slide'])
+        return {'status': 'PASS'}
+    monkeypatch.setattr(cli, 'reconstruct_deck_native', build)
+    monkeypatch.setattr(scorecard, 'score_page', score)
+    before = dict(os.environ)
+    assert cli.main(['build', '--input', str(inputs), '--output', str(output),
+        '--provider', 'custom', '--base-url', 'https://gateway.example.com/v1',
+        '--model', 'test-model', '--api-key', 'build-private-secret', '--no-vlm-review',
+        '--no-matting', '--max-svg', '2', '--vlm-concurrency', '1', '--max-office-renders', '1', '--json']) == 0
+    assert observed == [1, 2]
+    assert 'build-private-secret' not in capsys.readouterr().out
+    audit = (output / 'audit_summary.json').read_text(encoding='utf-8')
+    assert 'build-private-secret' not in audit
+    assert secret_fingerprint('build-private-secret') in audit
+    assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize('provider', ['openai', 'custom'])
+def test_web_runtime_configuration_is_private(clean_config, monkeypatch, tmp_path, provider):
+    import io
+    from fastapi.testclient import TestClient
+    from PIL import Image
+    from product import app as app_module
+    monkeypatch.setattr(app_module, 'ROOT', tmp_path)
+    root = tmp_path / 'jobs'
+    app = app_module.create_app(root, 't' * 32, run_worker=False)
+    headers = {'Authorization': 'Bearer ' + 't' * 32}
+    before = dict(os.environ)
+    with TestClient(app) as client:
+        result = client.post('/api/provider-key', headers=headers, json={'provider': provider,
+            'base_url': 'https://gateway.example.com/v1', 'model': 'gpt-4.1',
+            'keys': ['web-private-secret-one', 'web-private-secret-two']})
+        assert result.status_code == 200 and 'web-private-secret' not in result.text
+        health = client.get('/api/health', headers=headers)
+        assert health.json()['model_ready'] is True
+        assert health.json()['agent_inference_provider'] == provider
+        assert 'web-private-secret' not in health.text
+        child_env = app.state.runtime_store.to_subprocess_env()
+        prefix = 'OPENAI' if provider == 'openai' else 'CUSTOM_VLM'
+        assert child_env[prefix + '_API_KEY'] == 'web-private-secret-one'
+        assert child_env[prefix + '_API_KEYS'] == 'web-private-secret-one\nweb-private-secret-two'
+        assert child_env[prefix + '_BASE_URL'] == 'https://gateway.example.com/v1'
+        for url in ('http://169.254.169.254/latest', 'http://plain.example.com/v1',
+                    'https://user:pass@host/v1', 'https://metadata.google.internal/v1'):
+            response = client.post('/api/provider-key', headers=headers, json={
+                'provider': provider, 'key': 'other-private-secret', 'base_url': url})
+            assert response.status_code == 422
+            assert response.json()['detail'] == '无效或不安全的 Base URL'
+        image = io.BytesIO()
+        Image.new('RGB', (16, 9), 'white').save(image, format='PNG')
+        for route in ('/api/jobs', '/api/v1/jobs'):
+            response = client.post(route, headers=headers,
+                files=[('files', ('slide.png', image.getvalue(), 'image/png'))])
+            assert response.status_code == 202
+            request = json.loads((root / response.json()['id'] / 'request.json').read_text(encoding='utf-8'))
+            assert request['agent_inference_provider'] == provider
+            assert request['agent_model'] == 'gpt-4.1'
+            assert request['agent_base_url'] == 'https://gateway.example.com/v1'
+    assert dict(os.environ) == before
+    assert all('web-private-secret' not in path.read_text(encoding='utf-8') for path in root.rglob('*.json'))
+
+
+def test_web_stores_are_isolated(clean_config, monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from product import app as app_module
+    monkeypatch.setattr(app_module, 'ROOT', tmp_path)
+    first = app_module.create_app(tmp_path / 'one', 't' * 32, run_worker=False)
+    second = app_module.create_app(tmp_path / 'two', 't' * 32, run_worker=False)
+    with TestClient(first) as client:
+        response = client.post('/api/provider-key', headers={'Authorization': 'Bearer ' + 't' * 32},
+            json={'provider': 'openai', 'keys': 'first-private-key,second-private-key\nthird-private-key',
+                  'review_provider': 'gemini_openai', 'review_model': 'gemini-2.5-pro', 'review_key': 'review-private-key'})
+        assert response.status_code == 200
+    assert len(first.state.runtime_store.config().providers['openai'].api_keys) == 3
+    assert 'first-private-key' not in second.state.runtime_store.config().all_raw_secrets()
+    assert first.state.runtime_store.to_subprocess_env()['GEMINI_API_KEY'] == 'review-private-key'
+
+
+def test_queue_passes_credentials_only_to_child(clean_config, monkeypatch, tmp_path):
+    from product import app as app_module
+    monkeypatch.setattr(app_module, 'ROOT', tmp_path)
+    app = app_module.create_app(tmp_path / 'jobs', 't' * 32, run_worker=False)
+    store = app.state.runtime_store
+    store.configure('openai', ['queue-private-secret'], 'https://gateway.example.com/v1', 'gpt-4.1')
+    queue = app.state.queue
+    identifier = 'a' * 32
+    job = queue.root / identifier
+    job.mkdir()
+    (job / 'request.json').write_text(json.dumps({'sources': ['01.png'],
+        'agent_inference_provider': 'openai', 'agent_base_url': 'https://job.example.com/v1',
+        'agent_model': 'job-model'}))
+    with queue.connect() as db:
+        db.execute('INSERT INTO jobs VALUES(?,?,?)', (identifier, 'QUEUED', 0))
+    class StopAfterOne:
+        calls = 0
+        def wait(self, seconds):
+            self.calls += 1
+            return self.calls > 1
+    class Process:
+        def poll(self): return 0
+    queue.stop_event = StopAfterOne()
+    captured = []
+    def popen(command, **kwargs):
+        captured.append(kwargs['env'])
+        return Process()
+    monkeypatch.setattr(app_module.subprocess, 'Popen', popen)
+    before = dict(os.environ)
+    queue.loop()
+    assert len(captured) == 1
+    assert captured[0]['OPENAI_API_KEY'] == 'queue-private-secret'
+    assert captured[0]['OPENAI_BASE_URL'] == 'https://job.example.com/v1'
+    assert captured[0]['IMAGE2PPT_AGENT_MODEL'] == 'job-model'
+    assert dict(os.environ) == before
