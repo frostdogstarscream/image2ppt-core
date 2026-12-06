@@ -294,9 +294,19 @@ def _load_layerd_prefix_composites(layer_dir, src_rgb):
         return []
 
 
-def _try_layerd_base_fill(work, mask, layer_dir, *, prefixes=None, excluded=None):
+def _try_layerd_base_fill(work, mask, layer_dir, *, prefixes=None, excluded=None, prefix_rgb=None, background_cache=None):
     prefixes = _cc_ns._load_layerd_prefix_composites(layer_dir, work) if prefixes is None else prefixes
     out, rem = work.copy(), mask.copy()
+    if not prefixes or not mask.any():
+        return out, rem
+    work_f32 = work.astype(np.float32)
+    prefix_rgb = {} if prefix_rgb is None else prefix_rgb
+    background_cache = {} if background_cache is None else background_cache
+    prepared = []
+    for _, rgba in prefixes:
+        if id(rgba) not in prefix_rgb:
+            prefix_rgb[id(rgba)] = rgba[..., :3].astype(np.float32)
+        prepared.append((rgba, prefix_rgb[id(rgba)]))
     count, labels = cv2.connectedComponents(mask.astype(np.uint8), 8)
     for label in range(1, count):
         comp = labels == label
@@ -305,30 +315,41 @@ def _try_layerd_base_fill(work, mask, layer_dir, *, prefixes=None, excluded=None
             ring &= ~excluded
         if ring.sum() < 20:
             continue
-        background = np.median(work[ring], axis=0)
-        for _, rgba in prefixes:
-            rgb = rgba[..., :3].astype(np.float32)
+        background = np.median(work_f32[ring], axis=0)
+        # Uint8 colors and their half-integer medians have exact float32 squares.
+        difference_rgb = work_f32 - background
+        contrast = np.einsum('ijk,ijk->ij', difference_rgb, difference_rgb) >= 324.0
+        for rgba, rgb in prepared:
             difference = np.abs(rgb[ring] - work[ring])
             if difference.mean() > 4.5 or np.percentile(difference, 95) > 12 or not (rgba[comp, 3] >= 245).all():
                 continue
-            contrast = np.linalg.norm(work.astype(float) - background, axis=2) >= 18
-            unchanged = np.linalg.norm(rgb - work, axis=2) < 10
-            suspect = contrast & unchanged
-            n, cc, stats, _ = cv2.connectedComponentsWithStats(suspect.astype(np.uint8), 8)
-            interior = any(stats[k, cv2.CC_STAT_AREA] >= 12 and (comp & (cc == k)).any() and not (ring & (cc == k)).any() for k in range(1, n))
-            if (suspect & comp).sum() / max(1, comp.sum()) > .02 and interior:
-                continue
+            unchanged_comp = ((rgb[comp] - work_f32[comp])**2).sum(axis=1) < 100.0
+            if (contrast[comp] & unchanged_comp).mean() > .02:
+                difference_rgb = rgb - work_f32
+                suspect = contrast & (np.einsum('ijk,ijk->ij', difference_rgb, difference_rgb) < 100.0)
+                _, cc, stats, _ = cv2.connectedComponentsWithStats(suspect.astype(np.uint8), 8)
+                comp_ids = set(np.unique(cc[comp])) - set(np.unique(cc[ring])) - {0}
+                if any(stats[k, cv2.CC_STAT_AREA] >= 12 for k in comp_ids):
+                    continue
             # Reject duplicate foreground on the underlayer, including shifted ink.
-            new_ink = np.linalg.norm(rgb - background, axis=2) >= 18
-            n, cc, stats, _ = cv2.connectedComponentsWithStats(new_ink.astype(np.uint8), 8)
-            if any(stats[k, cv2.CC_STAT_AREA] >= 12 and (comp & (cc == k)).any() and not (ring & (cc == k)).any() for k in range(1, n)):
+            cache_key = (id(rgba), tuple(background))
+            if cache_key not in background_cache:
+                if len(background_cache) >= 16:
+                    background_cache.clear()
+                new_ink = ((rgb - background)**2).sum(axis=2) >= 324.0
+                _, cc, stats, _ = cv2.connectedComponentsWithStats(new_ink.astype(np.uint8), 8)
+                background_cache[cache_key] = (new_ink, cc, stats)
+            _, cc, stats = background_cache[cache_key]
+            comp_ids = set(np.unique(cc[comp])) - set(np.unique(cc[ring])) - {0}
+            if any(stats[k, cv2.CC_STAT_AREA] >= 12 for k in comp_ids):
                 continue
             offset = np.clip(np.median(work[ring].astype(float) - rgb[ring], axis=0), -6, 6)
             weight = cv2.GaussianBlur(comp.astype(np.float32), (7, 7), 1.0)
             ink = cv2.dilate(contrast.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
             weight[comp & ink] = 1.0
             weight[~comp] = 0
-            out = np.clip(out * (1 - weight[..., None]) + (rgb + offset) * weight[..., None], 0, 255).astype(np.uint8)
+            blend_weight = weight[comp, None]
+            out[comp] = np.clip(out[comp] * (1 - blend_weight) + (rgb[comp] + offset) * blend_weight, 0, 255).astype(np.uint8)
             rem[comp] = False
             break
     return out, rem
@@ -338,6 +359,20 @@ def _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, protect
     work = src_rgb.copy()
     settled = np.zeros(src_rgb.shape[:2], bool)
     settled_ids = set()
+    if not prefixes or not candidates:
+        return work, settled, settled_ids
+    src_f32 = src_rgb.astype(np.float32)
+    gray = cv2.cvtColor(src_f32, cv2.COLOR_RGB2GRAY)
+    hf_src = np.abs(gray - cv2.GaussianBlur(gray, (0, 0), 1.6))
+    prepared = []
+    for below_z, rgba in prefixes:
+        pref = rgba[..., :3].astype(np.float32)
+        unchanged_base = ((pref - src_f32)**2).sum(axis=2) < 100.0
+        gray_pref = cv2.cvtColor(pref, cv2.COLOR_RGB2GRAY)
+        hf_pref = np.abs(gray_pref - cv2.GaussianBlur(gray_pref, (0, 0), 1.6))
+        prepared.append((below_z, rgba, pref, unchanged_base, hf_pref))
+    source_cache, background_cache = {}, {}
+    prefix_rgb = {id(rgba): pref for _, rgba, pref, _, _ in prepared}
     for ident, box, pad in candidates:
         candidate = np.zeros_like(settled)
         _cc_ns._mask_bbox(candidate, box, pad=pad)
@@ -351,37 +386,58 @@ def _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, protect
         ring = cv2.dilate(candidate.astype(np.uint8), np.ones((17, 17), np.uint8)).astype(bool) & ~(candidate | seeds | protect)
         if ring.sum() < 20:
             continue
-        gray = cv2.cvtColor(src_rgb.astype(np.float32), cv2.COLOR_RGB2GRAY)
-        hf_src = np.abs(gray - cv2.GaussianBlur(gray, (0, 0), 1.6))
-        background = np.median(src_rgb[ring], axis=0)
-        contrast = np.linalg.norm(src_rgb.astype(float) - background, axis=2)
+        background = np.median(src_f32[ring], axis=0)
+        background_key = tuple(background)
+        if background_key not in source_cache:
+            # Bound retained full-frame maps on gradients with many ring colors.
+            if len(source_cache) >= 4:
+                source_cache.clear()
+                background_cache.clear()
+            contrast = ((src_f32 - background)**2).sum(axis=2) >= 324.0
+            source_cache[background_key] = (contrast, {})
+        contrast, unchanged_maps = source_cache[background_key]
+        possible_stroke = seed & candidate & (hf_src > 10) & contrast
+        stroke_count = possible_stroke.sum()
+        if stroke_count >= 6:
+            x, y, w, h = cv2.boundingRect(possible_stroke.astype(np.uint8))
+            # Keep global labels; only crop the final 9px dilation with its halo.
+            stroke_roi = np.s_[max(0,y-4):y+h+4, max(0,x-4):x+w+4]
         accepted = []
-        for below_z, rgba in prefixes:
-            pref = rgba[..., :3].astype(np.float32)
-            unchanged = (np.linalg.norm(pref - src_rgb, axis=2) < 10) & (contrast >= 18)
-            _, components = cv2.connectedComponents(unchanged.astype(np.uint8), 8)
+        for below_z, rgba, pref, unchanged_base, hf_pref in prepared:
+            if stroke_count < 6:
+                accepted.append((below_z, rgba))
+                continue
+            if id(rgba) not in unchanged_maps:
+                unchanged = unchanged_base & contrast
+                _, components = cv2.connectedComponents(unchanged.astype(np.uint8), 8)
+                unchanged_maps[id(rgba)] = (unchanged, components)
+            unchanged, components = unchanged_maps[id(rgba)]
             crossing = np.unique(components[ring & unchanged])
-            continuous_line = unchanged & np.isin(components, crossing[crossing != 0])
+            continuous_line = unchanged[stroke_roi] & np.isin(components[stroke_roi], crossing[crossing != 0])
             # Reconstruct line continuity on the prefix: foreground text can
             # interrupt the source line and its blur affects neighboring pixels.
-            pref_line = np.linalg.norm(pref - background, axis=2) >= 18
-            _, pref_cc = cv2.connectedComponents(pref_line.astype(np.uint8), 8)
+            cache_key = (id(rgba), background_key)
+            if cache_key not in background_cache:
+                if len(background_cache) >= 16:
+                    background_cache.clear()
+                pref_line = ((pref - background)**2).sum(axis=2) >= 324.0
+                _, pref_cc, stats, _ = cv2.connectedComponentsWithStats(pref_line.astype(np.uint8), 8)
+                background_cache[cache_key] = (pref_line, pref_cc, stats)
+            pref_line, pref_cc, _ = background_cache[cache_key]
             ring_labels = np.unique(pref_cc[ring & pref_line])
-            line_support = pref_line & np.isin(pref_cc, ring_labels[ring_labels != 0])
+            line_support = pref_line[stroke_roi] & np.isin(pref_cc[stroke_roi], ring_labels[ring_labels != 0])
             continuous_line |= cv2.dilate(line_support.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
-            old_stroke = seed & candidate & (hf_src > 10) & (contrast >= 18) & ~continuous_line
+            old_stroke = possible_stroke[stroke_roi] & ~continuous_line
             if old_stroke.sum() >= 6:
-                gray_pref = cv2.cvtColor(pref, cv2.COLOR_RGB2GRAY)
-                hf_pref = np.abs(gray_pref - cv2.GaussianBlur(gray_pref, (0, 0), 1.6))
-                if (hf_pref[old_stroke] > 6.5).mean() > .04 or (np.linalg.norm(pref[old_stroke] - src_rgb[old_stroke], axis=1) >= 10).mean() < .85:
+                if (hf_pref[stroke_roi][old_stroke] > 6.5).mean() > .04 or (np.linalg.norm(pref[stroke_roi][old_stroke] - src_rgb[stroke_roi][old_stroke], axis=1) >= 10).mean() < .85:
                     continue
                 ring_lab = np.median(rgb_to_lab(src_rgb[ring]), axis=0)
-                before = delta_e_cie2000(rgb_to_lab(src_rgb[old_stroke]), ring_lab)
-                after = delta_e_cie2000(rgb_to_lab(pref[old_stroke]), ring_lab)
+                before = delta_e_cie2000(rgb_to_lab(src_rgb[stroke_roi][old_stroke]), ring_lab)
+                after = delta_e_cie2000(rgb_to_lab(pref[stroke_roi][old_stroke]), ring_lab)
                 if (after <= np.maximum(6.0, before * .35)).mean() < .96:
                     continue
             accepted.append((below_z, rgba))
-        filled, remaining = _cc_ns._try_layerd_base_fill(work, candidate, None, prefixes=accepted, excluded=seeds)
+        filled, remaining = _cc_ns._try_layerd_base_fill(work, candidate, None, prefixes=accepted, excluded=seeds, prefix_rgb=prefix_rgb, background_cache=background_cache)
         if not remaining.any():
             work = filled
             settled |= candidate

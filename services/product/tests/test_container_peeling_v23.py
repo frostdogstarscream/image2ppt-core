@@ -15,6 +15,7 @@ from product.native_synthesis.cv_anchors import rgb_to_lab, clean_ocr_lines, bui
 from product.native_synthesis.style_layout.containment_dag import _ground_source_boxes
 from product.native_synthesis.assets.photo_clean import _clean_hero_overlay_pills
 from product.native_synthesis.regional_gate import detect_unpeeled_plate_containers
+from product.native_synthesis.core.color_lab import delta_e_cie2000
 
 
 def text_node(ident, box, text='Summary', parent=None):
@@ -147,7 +148,7 @@ def test_transparent_neighbor_and_partial_settlement(tmp_path,monkeypatch):
     source=np.full((120,240,3),240,np.uint8);source[35:65,80:120]=20
     blocker=np.zeros((120,240),bool);blocker[:,110:]=True
     monkeypatch.setattr(clean_canvas,'_try_layerd_base_fill',lambda work,mask,*a,**kw:(np.full_like(work,240),np.zeros_like(mask)))
-    result,settled,ids=clean_canvas._pre_scrub_text_and_logos_with_layerd(source,[],[('text',[80,35,40,30],4)],np.zeros_like(blocker),np.zeros_like(blocker),blocker)
+    result,settled,ids=clean_canvas._pre_scrub_text_and_logos_with_layerd(source,[(1,np.dstack([source,np.full(source.shape[:2],255,np.uint8)]))],[('text',[80,35,40,30],4)],np.zeros_like(blocker),np.zeros_like(blocker),blocker)
     assert 'text' not in ids and settled[40,90] and not settled[40,115]
 
 
@@ -403,3 +404,163 @@ def test_round2_none_photo_id_does_not_claim_unhosted_shapes():
     result = _clean_photo_overlays(crop,[0,0,200,100],bp,photo_id=None,
         clean_all_overlays=False,clean_blueprint_icons=False)
     assert np.array_equal(result,crop)
+
+
+def test_layerd_1080p_scattered_components_runtime():
+    from hashlib import sha256
+    from time import perf_counter
+    source = np.full((1080,1920,3),240,np.uint8)
+    for row in range(15):
+        for column in range(20):
+            x, y = 10 + column*95, 10 + row*70
+            source[y:y+4,x:x+4] = 30
+    prefixes = [(index,np.dstack([source.copy(),np.full(source.shape[:2],255,np.uint8)])) for index in range(4)]
+    candidates = []
+    for index in range(25):
+        x, y = 30 + (index % 5)*350, 30 + (index // 5)*200
+        source[y:y+12,x:x+40] = 20
+        candidates.append((str(index),[x,y,40,12],3))
+    blank = np.zeros(source.shape[:2],bool)
+    started = perf_counter()
+    result, settled, identifiers = clean_canvas._pre_scrub_text_and_logos_with_layerd(source,prefixes,candidates,blank,blank)
+    elapsed = perf_counter() - started
+    print(f'1080p LayerD: {elapsed:.3f}s')
+    # Frozen bitwise output of 01c5807's original formulas on this exact fixture.
+    assert identifiers == {str(index) for index in range(25)} - {'11','14','16','19'}
+    assert sha256(result.tobytes()).hexdigest() == 'bdd2c25d36c42ff119c0c4ce7df8b0d8a7b7c3a06524230e7c3adc2006578fdb'
+    assert sha256(settled.tobytes()).hexdigest() == '8506adc1b485f3ce06845f13c7c24b796f87efb5a142eb96c19a4f1db7b82efe'
+    assert elapsed < 4.0
+
+
+# Frozen pre-optimization formulas for independent bitwise regression checks.
+@pytest.mark.parametrize('seed_value', range(8))
+def test_layerd_bitwise_original_formulas(seed_value):
+    rng = np.random.default_rng(seed_value)
+    source = np.full((100,160,3),240,np.uint8)
+    if seed_value % 2:
+        source[:] = np.linspace([200,220,240],[250,250,250],160,dtype=np.uint8)[None,:,:]
+    source[40:43,:] = 20  # Continuous line through several candidates.
+    for x,y in rng.integers([0,0],[155,95],size=(20,2)):
+        source[y:y+4,x:x+4] = rng.integers(0,255,3)
+    prefixes = [(i,np.dstack([source.copy(),np.full(source.shape[:2],255,np.uint8)])) for i in range(4)]
+    prefixes[0][1][20:35,20:50,:3] = 50  # Retained foreground must be rejected.
+    prefixes[1][1][:20,:20,3] = 0
+    source[20:35,20:50] = 20
+    source[60:70,80:110] = 35
+    blank = np.zeros(source.shape[:2],bool)
+    protect = blank.copy(); protect[22:25,22:25] = True
+    neighbors = blank.copy(); neighbors[65:75,105:115] = True
+    candidates = [('a',[20,20,30,15],3),('b',[80,60,30,10],3),('overlap',[75,55,35,15],2),('edge',[0,0,10,10],0)]
+    actual = clean_canvas._pre_scrub_text_and_logos_with_layerd(source,prefixes,candidates,protect,blank,neighbors)
+    expected = _reference_layerd_pre_scrub(source,prefixes,candidates,protect,blank,neighbors)
+    assert all(np.array_equal(a,b) for a,b in zip(actual[:2],expected[:2]))
+    assert actual[2] == expected[2]
+    mask = blank.copy(); mask[15:38,15:55] = True; mask[55:75,75:115] = True
+    actual_fill = clean_canvas._try_layerd_base_fill(source,mask,None,prefixes=prefixes,excluded=protect)
+    expected_fill = _reference_layerd_base_fill(source,mask,None,prefixes=prefixes,excluded=protect)
+    assert all(np.array_equal(a,b) for a,b in zip(actual_fill,expected_fill))
+
+
+def test_layerd_squared_thresholds_match_original_norms():
+    values = np.arange(-36,37,dtype=np.float32) / 2
+    differences = np.stack(np.meshgrid(values,values,values,indexing='ij'),axis=-1)
+    squared = (differences**2).sum(axis=-1)
+    assert np.array_equal(squared >= 324.0,np.linalg.norm(differences.astype(float),axis=-1) >= 18)
+    assert np.array_equal(squared < 100.0,np.linalg.norm(differences,axis=-1) < 10)
+    assert np.array_equal(np.einsum('...k,...k->...',differences,differences),squared)
+
+
+def _reference_layerd_base_fill(work, mask, layer_dir, *, prefixes=None, excluded=None):
+    prefixes = clean_canvas._load_layerd_prefix_composites(layer_dir, work) if prefixes is None else prefixes
+    out, rem = work.copy(), mask.copy()
+    count, labels = cv2.connectedComponents(mask.astype(np.uint8), 8)
+    for label in range(1, count):
+        comp = labels == label
+        ring = cv2.dilate(comp.astype(np.uint8), np.ones((17, 17), np.uint8)).astype(bool) & ~mask
+        if excluded is not None:
+            ring &= ~excluded
+        if ring.sum() < 20:
+            continue
+        background = np.median(work[ring], axis=0)
+        for _, rgba in prefixes:
+            rgb = rgba[..., :3].astype(np.float32)
+            difference = np.abs(rgb[ring] - work[ring])
+            if difference.mean() > 4.5 or np.percentile(difference, 95) > 12 or not (rgba[comp, 3] >= 245).all():
+                continue
+            contrast = np.linalg.norm(work.astype(float) - background, axis=2) >= 18
+            unchanged = np.linalg.norm(rgb - work, axis=2) < 10
+            suspect = contrast & unchanged
+            n, cc, stats, _ = cv2.connectedComponentsWithStats(suspect.astype(np.uint8), 8)
+            interior = any(stats[k, cv2.CC_STAT_AREA] >= 12 and (comp & (cc == k)).any() and not (ring & (cc == k)).any() for k in range(1, n))
+            if (suspect & comp).sum() / max(1, comp.sum()) > .02 and interior:
+                continue
+            # Reject duplicate foreground on the underlayer, including shifted ink.
+            new_ink = np.linalg.norm(rgb - background, axis=2) >= 18
+            n, cc, stats, _ = cv2.connectedComponentsWithStats(new_ink.astype(np.uint8), 8)
+            if any(stats[k, cv2.CC_STAT_AREA] >= 12 and (comp & (cc == k)).any() and not (ring & (cc == k)).any() for k in range(1, n)):
+                continue
+            offset = np.clip(np.median(work[ring].astype(float) - rgb[ring], axis=0), -6, 6)
+            weight = cv2.GaussianBlur(comp.astype(np.float32), (7, 7), 1.0)
+            ink = cv2.dilate(contrast.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+            weight[comp & ink] = 1.0
+            weight[~comp] = 0
+            out = np.clip(out * (1 - weight[..., None]) + (rgb + offset) * weight[..., None], 0, 255).astype(np.uint8)
+            rem[comp] = False
+            break
+    return out, rem
+
+
+def _reference_layerd_pre_scrub(src_rgb, prefixes, candidates, protect, seeds, neighbor_cores=None):
+    work = src_rgb.copy()
+    settled = np.zeros(src_rgb.shape[:2], bool)
+    settled_ids = set()
+    for ident, box, pad in candidates:
+        candidate = np.zeros_like(settled)
+        clean_canvas._mask_bbox(candidate, box, pad=pad)
+        candidate &= ~protect
+        seed = np.zeros_like(settled)
+        clean_canvas._mask_bbox(seed, box)
+        if neighbor_cores is not None:
+            candidate &= ~neighbor_cores
+        if not candidate.any():
+            continue
+        ring = cv2.dilate(candidate.astype(np.uint8), np.ones((17, 17), np.uint8)).astype(bool) & ~(candidate | seeds | protect)
+        if ring.sum() < 20:
+            continue
+        gray = cv2.cvtColor(src_rgb.astype(np.float32), cv2.COLOR_RGB2GRAY)
+        hf_src = np.abs(gray - cv2.GaussianBlur(gray, (0, 0), 1.6))
+        background = np.median(src_rgb[ring], axis=0)
+        contrast = np.linalg.norm(src_rgb.astype(float) - background, axis=2)
+        accepted = []
+        for below_z, rgba in prefixes:
+            pref = rgba[..., :3].astype(np.float32)
+            unchanged = (np.linalg.norm(pref - src_rgb, axis=2) < 10) & (contrast >= 18)
+            _, components = cv2.connectedComponents(unchanged.astype(np.uint8), 8)
+            crossing = np.unique(components[ring & unchanged])
+            continuous_line = unchanged & np.isin(components, crossing[crossing != 0])
+            # Reconstruct line continuity on the prefix: foreground text can
+            # interrupt the source line and its blur affects neighboring pixels.
+            pref_line = np.linalg.norm(pref - background, axis=2) >= 18
+            _, pref_cc = cv2.connectedComponents(pref_line.astype(np.uint8), 8)
+            ring_labels = np.unique(pref_cc[ring & pref_line])
+            line_support = pref_line & np.isin(pref_cc, ring_labels[ring_labels != 0])
+            continuous_line |= cv2.dilate(line_support.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+            old_stroke = seed & candidate & (hf_src > 10) & (contrast >= 18) & ~continuous_line
+            if old_stroke.sum() >= 6:
+                gray_pref = cv2.cvtColor(pref, cv2.COLOR_RGB2GRAY)
+                hf_pref = np.abs(gray_pref - cv2.GaussianBlur(gray_pref, (0, 0), 1.6))
+                if (hf_pref[old_stroke] > 6.5).mean() > .04 or (np.linalg.norm(pref[old_stroke] - src_rgb[old_stroke], axis=1) >= 10).mean() < .85:
+                    continue
+                ring_lab = np.median(rgb_to_lab(src_rgb[ring]), axis=0)
+                before = delta_e_cie2000(rgb_to_lab(src_rgb[old_stroke]), ring_lab)
+                after = delta_e_cie2000(rgb_to_lab(pref[old_stroke]), ring_lab)
+                if (after <= np.maximum(6.0, before * .35)).mean() < .96:
+                    continue
+            accepted.append((below_z, rgba))
+        filled, remaining = _reference_layerd_base_fill(work, candidate, None, prefixes=accepted, excluded=seeds)
+        if not remaining.any():
+            work = filled
+            settled |= candidate
+            if not (seed & ~candidate).any():
+                settled_ids.add(ident)
+    return work, settled, settled_ids
