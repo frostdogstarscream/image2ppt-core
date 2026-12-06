@@ -15,6 +15,16 @@ def test_module_size_limits():
         for path in (ROOT / package).glob('*.py'):
             limit = limits.get(path.name, 700) if package == 'core' else 700
             assert len(path.read_text(encoding='utf-8').splitlines()) <= limit, path
+    style_layout = ROOT / 'style_layout'
+    expected = {
+        '__init__', 'typography_primitives', 'decorations', 'surface_sampling',
+        'containment_dag', 'grid_alignment', 'badge_composites', 'typography_fit',
+        'scenery_and_runs', 'text_grid', 'text_deoverlap', 'solver',
+    }
+    assert {path.stem for path in style_layout.glob('*.py')} == expected
+    for path in style_layout.glob('*.py'):
+        assert len(path.read_text(encoding='utf-8').splitlines()) <= 750, path
+    assert len((ROOT / 'style_measure.py').read_text(encoding='utf-8').splitlines()) <= 90
 
 
 @pytest.mark.parametrize('module,names', [
@@ -117,3 +127,29 @@ def test_shared_state_and_ink_functions_keep_legacy_identity():
         assert getattr(one_shot_review, name) is getattr(ink_masks, name)
     for name in ('_clone_asset_record', 'clone_measured_state', 'normalize_asset_bundle'):
         assert getattr(regional_gate, name) is getattr(state, name)
+
+
+def test_style_facade_exports_and_patch_forwarding(monkeypatch):
+    from product.native_synthesis import style_layout, style_measure
+    from product.native_synthesis.style_layout import solver, text_deoverlap
+
+    for path in (ROOT / 'style_layout').glob('*.py'):
+        module = importlib.import_module(f'product.native_synthesis.style_layout.{path.stem}')
+        for node in ast.parse(path.read_text(encoding='utf-8')).body:
+            if isinstance(node, ast.FunctionDef):
+                assert getattr(style_measure, node.name) is getattr(module, node.name)
+    for name in (
+        'PX_PER_PT', '_rgb_to_hex', '_parse_hex', '_rel_lum', '_contrast_ratio',
+        '_surface_chroma_cstar', '_hls_shift', '_blend_hex',
+        '_adjust_ink_for_contrast_lab', '_clip_box', '_inter', '_center_in',
+        '_container_usable_chord_x',
+    ):
+        assert getattr(style_measure, name) is getattr(style_layout, name)
+    with monkeypatch.context() as patch:
+        sentinel = object()
+        patch.setattr(style_measure, 'measure_decoration', sentinel)
+        patch.setattr(style_measure, '_align_text_grid', sentinel)
+        assert solver.measure_decoration is sentinel
+        assert text_deoverlap._align_text_grid is sentinel
+    assert solver.measure_decoration is style_measure.measure_decoration
+    assert text_deoverlap._align_text_grid is style_measure._align_text_grid
