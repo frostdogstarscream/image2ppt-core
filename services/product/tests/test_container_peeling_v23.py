@@ -184,23 +184,30 @@ def test_unpeeled_detector_tracks_native_backing():
     assert detect_unpeeled_plate_containers(source,dict(nodes=[text]))
 
 
-def test_background_clears_headline_inside_transparent_hero(tmp_path):
+@pytest.mark.parametrize('relative', [False, True])
+def test_background_clears_headline_inside_transparent_hero(tmp_path,relative):
     source=np.full((180,360,3),240,np.uint8)
     source[60:95,100:145]=20
     source[30:140,190:290]=(60,140,210)
     rgba=np.zeros((120,180,4),np.uint8)
     rgba[10:120,70:170]=[60,140,210,255]
-    Image.fromarray(rgba).save(tmp_path/'hero.png')
+    asset_path = 'pass1/assets/hero.png' if relative else 'hero.png'
+    (tmp_path/asset_path).parent.mkdir(parents=True,exist_ok=True)
+    Image.fromarray(rgba).save(tmp_path/asset_path)
+    if relative:
+        tmp_path = tmp_path/'pass2_cand'
+        tmp_path.mkdir()
     bp=NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'),
         visual_assets=[dict(id='hero',asset_kind='hero_cutout',bbox=[120,20,180,120])],
         text_blocks=[dict(id='headline',bbox=[100,60,45,35],explicit_text='H')])
     clean_canvas.build_clean_background(source,bp,{},[],tmp_path,
-        extracted_assets=[dict(id='hero',bbox=[120,20,180,120],path='hero.png')],confirmed_asset_ids={'hero'})
+        extracted_assets=[dict(id='hero',bbox=[120,20,180,120],path=asset_path)],confirmed_asset_ids={'hero'})
     clean=np.array(Image.open(tmp_path/'bg-clean.png'))
     assert clean[65:90,122:144].min() >= 225
 
 
-def test_extraction_cleans_capsules_on_opaque_hero(tmp_path,monkeypatch):
+@pytest.mark.parametrize('drop',[False,True])
+def test_extraction_cleans_capsules_on_opaque_hero(tmp_path,monkeypatch,drop):
     from product.native_synthesis import asset_cutout, layerd_surface
     source=np.full((240,440,3),240,np.uint8)
     source[20:220,20:420]=(80,140,210)
@@ -213,9 +220,155 @@ def test_extraction_cleans_capsules_on_opaque_hero(tmp_path,monkeypatch):
     bp=NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'),
         shapes=[dict(id='pill',role='header_pill',bbox=[80,60,172,44])],
         visual_assets=[dict(id='hero',asset_kind='hero_cutout',bbox=[20,20,400,200])])
-    assets,meta=asset_cutout.extract_visual_assets(source,bp,{}, {},[],tmp_path,use_matting=False)
+    assets,meta=asset_cutout.extract_visual_assets(source,bp,{}, {},[],tmp_path,use_matting=False,
+        asset_patches=[dict(id='pill',re_extract_mode='drop')] if drop else None)
     hero=next(a for a in assets if a['id']=='hero')
     pixels=np.array(Image.open(tmp_path/hero['path']).convert('RGBA'))
     x,y,_,_=map(round,hero['bbox'])
-    assert np.abs(pixels[70-y:94-y,100-x:230-x,:3].astype(int)-[80,140,210]).mean() < 8
+    assert np.abs(pixels[70-y:94-y,100-x:230-x,:3].astype(int)-([255,255,255] if drop else [80,140,210])).mean() < 8
     assert (pixels[70-y:94-y,100-x:230-x,3] == 255).all()
+
+
+@pytest.mark.parametrize('box', [[0,10,450,120], [0,0,450,120], [50,10,450,120]])
+def test_round2_flush_gradient_phantoms(box):
+    source = np.broadcast_to(np.linspace([100,160,230],[255,255,255],800,dtype=np.uint8)[None,:,:], (400,800,3)).copy()
+    bp = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'),
+        shapes=[dict(id='ph',role='card',bbox=box)])
+    measured = dict(blueprint=bp,text_nodes=[text_node('t',[box[0]+20,30,200,40],parent='ph')])
+    style_measure._guard_display_backings(measured,source)
+    assert not bp.shapes
+
+
+def test_round2_real_flush_banner():
+    source = np.full((400,800,3),255,np.uint8)
+    source[:80] = (234,242,252)
+    bp = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'),
+        shapes=[dict(id='banner',role='banner',bbox=[0,0,800,80])])
+    style_measure._guard_display_backings(dict(blueprint=bp,text_nodes=[text_node('t',[30,20,200,40],parent='banner')]),source)
+    assert len(bp.shapes) == 1
+
+
+@pytest.mark.parametrize('color', [(238,244,252),(228,244,242)])
+@pytest.mark.parametrize('bloated', [True,False])
+@pytest.mark.parametrize('y', [0,100])
+def test_round2_pill_wings_need_exterior_contrast(color,bloated,y):
+    from product.native_synthesis.planning.sanitize_rules import shrinks_continuous_pill_surface
+    source = np.full((240,500,3),255,np.uint8)
+    original, candidate = [100,y,280,40], [140,y,200,40]
+    box = candidate if bloated else original
+    x,y,w,h = box
+    source[y:y+h,x:x+w] = color
+    shape = NativeSlideBlueprint(shapes=[dict(id='pill',role='header_pill',bbox=original)]).shapes[0]
+    assert shrinks_continuous_pill_surface(rgb_to_lab(source),shape,original,candidate,None) == (not bloated)
+
+
+@pytest.mark.parametrize('color', [(255,255,255),(240,245,252),(238,244,252)])
+def test_round2_siblings_require_visible_surfaces(color):
+    source = np.full((400,700,3),255,np.uint8)
+    shapes, texts = [], []
+    for i,x in enumerate((40,350)):
+        source[80:300,x:x+250] = color
+        shapes.append(dict(id=f's{i}',role='subcard',fill_mode='solid',bbox_source='vlm_fallback',bbox=[x,80,250,220]))
+        texts.append(dict(id=f't{i}',parent_id=f's{i}',bbox=[x+20,120,100,30],explicit_text='Content'))
+    bp = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'),shapes=shapes,text_blocks=texts)
+    result = sanitize_blueprint(bp,[],(700,400),src_rgb=source)
+    assert len(result.shapes) == (0 if color == (255,255,255) else 2)
+
+
+def test_round2_partial_master_then_matching_sibling():
+    master = np.full((300,800,3),255,np.uint8)
+    master[:,460:] = (80,140,220)
+    source = master.copy()
+    mask = np.zeros((300,800),bool); mask[40:260,100:640] = True
+    source[mask] = 230
+    valid = np.zeros_like(mask); valid[:,420:] = True
+    donor = np.full_like(master,255)
+    result, remaining = clean_canvas._try_donor_fill(source,mask,[donor],master_plate=master,master_valid_mask=valid)
+    assert not remaining.any()
+    assert np.array_equal(result[mask & valid],master[mask & valid])
+    assert result[80:220,140:380].min() == 255
+
+
+@pytest.mark.parametrize('crystal_start',[420,460])
+def test_round2_restored_margin_band_fill(tmp_path,monkeypatch,crystal_start):
+    master = np.full((300,800,3),255,np.uint8)
+    master[60:240,crystal_start:640] = (80,140,220)
+    source = master.copy(); source[40:260,100:640] = 245
+    valid = np.zeros((300,800),bool); valid[:,420:] = True
+    bp = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'),
+        shapes=[dict(id='card',role='card',bbox=[100,40,540,220])])
+    remaining_counts = []
+    original = clean_canvas._band_smooth_fill_large_holes
+    def record(work,remaining,excluded):
+        result, rem = original(work,remaining,excluded)
+        remaining_counts.append(int(rem.sum()))
+        assert result[40:260,110:420].min() == 255
+        return result, rem
+    monkeypatch.setattr(clean_canvas,'_band_smooth_fill_large_holes',record)
+    clean_canvas.build_clean_background(source,bp,{'card':dict(fill='F5F5F5')},[],tmp_path,
+        master_plate=master,masks={'master_valid_mask':valid})
+    clean = np.asarray(Image.open(tmp_path/'bg-clean.png'))
+    assert clean[40:260,110:420].min() == 255
+    if crystal_start == 460:
+        assert remaining_counts == [0]
+
+
+@pytest.mark.parametrize('kind',['sky','card','banner'])
+def test_round2_plate_gate_local_edges(kind):
+    source = np.full((1080,1920,3),255,np.uint8)
+    box = [120,60,600,60]
+    if kind == 'sky':
+        ramp = np.linspace([175,210,245],[255,255,255],1080).astype(np.uint8)
+        source[:] = ramp[:,None,:]
+    elif kind == 'card':
+        source[120:300,100:520] = (234,242,252)
+        box = [130,150,300,40]
+    else:
+        source[960:] = (234,242,252)
+        box = [120,990,600,40]
+    findings = detect_unpeeled_plate_containers(source,dict(nodes=[text_node('t',box)]))
+    assert bool(findings) == (kind != 'sky')
+
+
+@pytest.mark.parametrize('text,expected,split',[('21|','21',True),('2021','2021',False),('1991','1991',False),('021','02',True),('211','21',True)])
+def test_round2_ocr_pipe_and_year(text,expected,split):
+    source = np.full((400,600,3),255,np.uint8)
+    source[20:44,40:50] = 20
+    source[20:44,54:64] = 20
+    source[20:44,74:77] = 20
+    rows,anchors,_ = clean_ocr_lines(source,[dict(id='t',text=text,bbox=[40,20,37,24],score=.99)])
+    assert rows[0].text == expected
+    assert any(a.source_kind == 'ocr_split_bar' for a in anchors) == split
+    if split:
+        assert rows[0].clean_bbox[0]+rows[0].clean_bbox[2] <= 65
+
+
+@pytest.mark.parametrize('radial',[False,True])
+def test_round2_pale_sky_candidates(radial):
+    from product.native_synthesis.perception.canvas_field import _pale_container_candidates
+    from types import SimpleNamespace
+    source = np.broadcast_to(np.linspace([175,210,245],[255,255,255],400).astype(np.uint8)[:,None,:],(400,800,3)).copy()
+    if radial:
+        yy, xx = np.indices((400,800))
+        radius = np.clip(np.hypot((xx-400)/500,(yy-100)/400),0,1)
+        source = (np.array([175,210,245]) + radius[...,None]*np.array([80,45,10])).astype(np.uint8)
+    lab = rgb_to_lab(source)
+    mask = np.zeros((400,800),bool)
+    assert not _pale_container_candidates(lab,np.broadcast_to(lab[-1,0],lab.shape),mask,mask,[SimpleNamespace(clean_bbox=[100,40,300,40])])
+
+
+def test_round2_empty_asset_path_and_degenerate_pill(tmp_path):
+    assert clean_canvas._asset_alpha_support({},[0,0,10,10],tmp_path,(20,20)) is None
+    crop = np.full((40,80,3),200,np.uint8)
+    bp = NativeSlideBlueprint(shapes=[dict(id='empty',role='header_pill',bbox=[10,10,0,20])])
+    assert np.array_equal(_clean_hero_overlay_pills(crop,np.full((40,80),255,np.uint8),[0,0,80,40],bp,[]),crop)
+
+
+def test_round2_none_photo_id_does_not_claim_unhosted_shapes():
+    from product.native_synthesis.assets.photo_clean import _clean_photo_overlays
+    crop = np.full((100,200,3),200,np.uint8)
+    crop[30:60,40:100] = 20
+    bp = NativeSlideBlueprint(shapes=[dict(id='unhosted',role='header_pill',bbox=[40,30,60,30])])
+    result = _clean_photo_overlays(crop,[0,0,200,100],bp,photo_id=None,
+        clean_all_overlays=False,clean_blueprint_icons=False)
+    assert np.array_equal(result,crop)

@@ -407,7 +407,7 @@ def _display_backing_evidence(measured, source, lab, shape):
     excluded = np.zeros((height, width), bool) if ink is None else ink.astype(bool).copy()
     def roi(box):
         x, y, w, h = map(round, box)
-        return np.s_[max(0, y):min(height, y+h), max(0, x):min(width, x+w)]
+        return np.s_[max(0, y):max(0, min(height, y+h)), max(0, x):max(0, min(width, x+w))]
     parents = measured.get('parent_of', {})
     intrinsic = {t.id for t in bp.text_blocks if t.intrinsic}
     explicit_parents = {t.id: t.parent_id for t in bp.text_blocks}
@@ -446,8 +446,8 @@ def _display_backing_evidence(measured, source, lab, shape):
         a, b = samples(outer), samples(inner)
         if len(a) >= 5 and len(b) >= 5:
             edges.append(float(delta_e_cie2000(np.median(a, axis=0), np.median(b, axis=0))))
-    # Smooth scenic drift can bias the aggregate ring median despite four open sides.
-    if len(edges) == 4 and max(edges) < 4 and ridge is None:
+    # Smooth scenic drift can bias the aggregate ring median despite open in-bounds sides.
+    if len(edges) >= 2 and max(edges) < 4 and ridge is None:
         boundary = min(boundary, max(edges))
     pixels = samples(shape.bbox)
     scenic = len(pixels) >= 12 and (pixels.std(axis=0).max() > 11 or

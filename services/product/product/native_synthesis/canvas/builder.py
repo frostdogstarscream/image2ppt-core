@@ -441,29 +441,9 @@ def build_clean_background(
         elif s.geometry == 'line':
             _cc_ns._mask_bbox(blocked_text, shape_u_boxes[s.id], pad=1)
     for aid, box in asset_u_boxes.items():
-        extracted = extracted_by_id.get(aid, {})
-        path = out_root / (extracted.get('path') or '')
-        alpha = None
-        if path.is_file():
-            with Image.open(path) as png:
-                if 'A' in png.getbands():
-                    ax, ay, aw, ah = map(round, extracted.get('bbox', box))
-                    if aw > 0 and ah > 0:
-                        alpha = np.asarray(png.getchannel('A').resize((aw, ah))) >= 12
-        if alpha is None:
-            ax, ay, aw, ah = map(round, extracted.get('bbox', box))
-            for key in ('alpha_mask', 'cutout_mask'):
-                stored = extracted.get(key)
-                if stored is not None and np.asarray(stored).shape == (ah, aw):
-                    stored = np.asarray(stored)
-                    alpha = stored.astype(bool) if key == 'cutout_mask' or stored.dtype == bool else stored >= 12
-                    break
-        if alpha is not None and (~alpha).mean() >= .10:
-            support = np.zeros_like(blocked_text)
-            bx, by, ex, ey = max(0, ax), max(0, ay), min(w, ax + aw), min(h, ay + ah)
-            if bx < ex and by < ey:
-                support[by:ey, bx:ex] = alpha[by-ay:ey-ay, bx-ax:ex-ax]
-            blocked_text |= cv2.dilate(support.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        support = _cc_ns._asset_alpha_support(extracted_by_id.get(aid, {}), box, out_root, (h, w))
+        if support is not None:
+            blocked_text |= support
         elif aid in shell_asset_support:
             blocked_text |= shell_asset_support[aid]
         else:
@@ -564,8 +544,29 @@ def build_clean_background(
 
     if bg.mode == 'scenery_cleanplate':
         _cc_ns._fill_highlight_text_bands(work, rem_mask, erase_mask | global_protect_mask, scenic_text_boxes)
-    work, rem_mask = _cc_ns._smooth_fill_components(work, rem_mask, erase_mask)
-    work, rem_mask = _cc_ns._band_smooth_fill_large_holes(work, rem_mask, erase_mask)
+    smooth_excl = erase_mask.copy()
+    restored = erase_mask & ~rem_mask
+    if restored.any():
+        gray = cv2.cvtColor(work, cv2.COLOR_RGB2GRAY)
+        grad = np.hypot(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3),
+                        cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)) / 8.0
+        steep = cv2.dilate((grad > 3).astype(np.uint8), np.ones((5,5), np.uint8)) > 0
+        exterior = ~erase_mask & ~steep
+        consistent = np.zeros_like(restored)
+        # Compare against untouched canvas in each local horizontal strip.
+        for row in range(h):
+            strip = slice(max(0, row-4), min(h, row+5))
+            pixels = work[strip][exterior[strip]]
+            if len(pixels) >= 12:
+                median = np.median(pixels, axis=0)
+                consistent[row] = np.max(np.abs(work[row].astype(float)-median), axis=1) <= 10
+        traversable = ~rem_mask & ~steep & consistent
+        _, labels = cv2.connectedComponents(traversable.astype(np.uint8), connectivity=8)
+        seeded = np.unique(labels[exterior & traversable])
+        safe_restored = restored & traversable & np.isin(labels, seeded[seeded != 0])
+        smooth_excl[safe_restored] = False
+    work, rem_mask = _cc_ns._smooth_fill_components(work, rem_mask, smooth_excl)
+    work, rem_mask = _cc_ns._band_smooth_fill_large_holes(work, rem_mask, smooth_excl)
 
     if rem_mask.any():
         if lama_client is not None:

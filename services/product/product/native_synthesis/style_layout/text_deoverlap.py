@@ -385,7 +385,7 @@ def _guard_display_backings(measured, source):
             continue
         if not any(_inter(shape.bbox, n['bbox']) >= 0.9*n['bbox'][2]*n['bbox'][3] for n in titles):
             continue
-        if bde < 3.5 and ridge is None and sum(v < 4 for v in edges) >= 3 and scenic:
+        if bde < 3.5 and ridge is None and len(edges) >= 2 and all(v < 4 for v in edges) and scenic:
             removed.add(shape.id)
     measured['suppressed_shape_ids'] = sorted(removed)
     bp.shapes = [s for s in bp.shapes if s.id not in removed]

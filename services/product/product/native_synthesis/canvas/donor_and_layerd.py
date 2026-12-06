@@ -202,6 +202,19 @@ def _try_donor_fill(
                         out[sub_valid] = np.clip(master_plate[sub_valid].astype(float) + off, 0, 255).round().astype(np.uint8)
                         rem[sub_valid] = False
                         comp = comp & rem
+                        if not comp.any():
+                            continue
+                        ys_c, xs_c = np.nonzero(comp)
+                        x0, y0 = int(xs_c.min()), int(ys_c.min())
+                        bw, bh = int(xs_c.max()-x0+1), int(ys_c.max()-y0+1)
+                        area = int(len(ys_c))
+                        ring = (cv2.dilate(comp.astype(np.uint8), k15) > 0) & ~rem
+                        if forbidden_donor_mask is not None:
+                            ring &= ~forbidden_donor_mask
+                        ry, rx = np.nonzero(ring)
+                        if len(ry) < 20:
+                            continue
+                        ring_src = out[ry, rx].astype(np.float32)
             if mp_cov_ok:
                 mp_ring = master_plate[ry, rx].astype(np.float32)
                 off = np.clip(np.median(ring_src - mp_ring, axis=0), -16.0, 16.0)
@@ -385,7 +398,8 @@ def _asset_alpha_support(asset, box, out_root, canvas_shape):
     if min(aw, ah) <= 0:
         return None
     alpha = None
-    for path in (out_root / (asset.get('path') or ''), out_root.parent / (asset.get('path') or '')):
+    rel = asset.get('path') or ''
+    for path in ((out_root / rel, out_root.parent / rel) if rel else ()):
         if path.is_file():
             with Image.open(path) as png:
                 if 'A' in png.getbands():

@@ -339,11 +339,12 @@ def clean_ocr_lines(
                 new_text = new_text[1:].lstrip()
                 stripped_bullet = True
                 stripped_prefix_flag = True
+            had_trailing_pipe = bool(row['text'].rstrip()[-1:] in _PIPE_CHARS)
             while new_text and new_text[-1] in _PIPE_CHARS:
                 new_text = new_text[:-1].rstrip()
 
             # Trailing glued vertical divider bar misread as `'1'/'I'/'l'` or trailing pipe (e.g. `'02 |' -> '021'`)
-            if len(new_text) >= 2 and not (new_text.endswith('1') and re.fullmatch(r'\d{1,2}', new_text)):
+            if (had_trailing_pipe and new_text) or (len(new_text) >= 2 and not (new_text.endswith('1') and re.fullmatch(r'(?:\d{1,2}|(?:19|20)\d1)', new_text))):
                 is_top_num_bar = bool(y0 < int(0.16 * h) and re.fullmatch(r'(?:0[1-9]|[12]\d)[1Il|丨｜]', new_text))
                 runs_chk = runs
                 if is_top_num_bar and (len(runs_chk) < 2 or (runs_chk[-1][0] - runs_chk[-2][1]) < 3):
@@ -365,9 +366,10 @@ def clean_ocr_lines(
                         is_true_bar_char = row['text'].rstrip()[-1:] in _PIPE_CHARS or is_top_num_bar or (
                             rest_w_no_last <= _estimate_char_em(new_text[:-1]) * (1.20 * ch) + 6.0
                         )
-                        if is_true_bar_char and (new_text[-1] in _BAR_LEAD_CHARS):
+                        if had_trailing_pipe or (is_true_bar_char and new_text[-1] in _BAR_LEAD_CHARS):
                             _emit_split_anchor('ocr_split_bar', 'divider_line', [x0 + runs_chk[-1][0], y0, max(2, rw_last), ch], 'line')
-                            new_text = new_text[:-1].rstrip()
+                            if not had_trailing_pipe:
+                                new_text = new_text[:-1].rstrip()
                             sub_right = runs_chk[-2][1]
                             stripped_prefix_flag = True
 

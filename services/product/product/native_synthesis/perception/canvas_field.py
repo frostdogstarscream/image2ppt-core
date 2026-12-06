@@ -367,6 +367,8 @@ def _pale_container_candidates(lab, field, ink, guard, ocr):
     for ident in range(1,count):
         x,y,w,h,area = map(int,stats[ident])
         box = [float(x),float(y),float(w),float(h)]
+        if w*h > .42*lab.shape[0]*lab.shape[1] or measure_boundary_de2000(lab, box, ink) < 2.6:
+            continue
         n_ocr = sum(_inter_area(box,t.clean_bbox) >= .5*t.clean_bbox[2]*t.clean_bbox[3] for t in ocr)
         pixels = lab[y:y+h,x:x+w,0][~ink[y:y+h,x:x+w]]
         if w >= 120 and h >= 32 and area >= .72*w*h and n_ocr and len(pixels) and np.subtract(*np.percentile(pixels,[75,25])) <= 14:

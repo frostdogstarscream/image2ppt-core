@@ -210,7 +210,7 @@ def extract_visual_assets(
     vector_shapes: list[Shape] = []
     shells = set((measured or {}).get('preserved_shell_shape_ids', ()))
     # A kept shell describes logical ownership, not a geometric clipping wall.
-    inactive_shapes = shells | set((measured or {}).get('suppressed_shape_ids', ()))
+    inactive_shapes = shells | set((measured or {}).get('suppressed_shape_ids', ())) | {pid for pid, p in patch_by_id.items() if p.re_extract_mode == 'drop'}
     icon_blueprint = work_bp.model_copy(update={'shapes': [s for s in work_bp.shapes if s.id not in inactive_shapes]})
     icon_shapes = {s.id: s for s in icon_blueprint.shapes}
     suppressed_shape_ids: list[str] = []

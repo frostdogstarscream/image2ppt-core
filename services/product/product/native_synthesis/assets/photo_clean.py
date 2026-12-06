@@ -75,8 +75,7 @@ def _clean_photo_overlays(
         sb = list(sh.bbox)
         is_hosted = (
             sh.id in erase_id_set
-            or getattr(sh, 'host_id', None) == photo_id
-            or hosts.get(sh.id) == photo_id
+            or (bool(photo_id) and (getattr(sh, 'host_id', None) == photo_id or hosts.get(sh.id) == photo_id))
             or (
                 clean_all_overlays
                 and sh.role in ('subcard', 'header_pill', 'banner', 'section_tag', 'circle_badge', 'dropdown_box')
@@ -559,7 +558,7 @@ def _clean_hero_overlay_pills(crop, alpha, box, blueprint, suppressed, *, lama_c
     selected = []
     for shape in blueprint.shapes:
         area = shape.bbox[2] * shape.bbox[3]
-        if (shape.id in suppressed or shape.id.startswith('shell_') or shape.fill_mode == 'none'
+        if (area <= 0 or shape.id in suppressed or shape.id.startswith('shell_') or shape.fill_mode == 'none'
                 or shape.role not in ('header_pill', 'subcard', 'section_tag', 'banner', 'circle_badge')
                 or area > .18*w*h or _inter_area_box(shape.bbox, box) < .70*area):
             continue

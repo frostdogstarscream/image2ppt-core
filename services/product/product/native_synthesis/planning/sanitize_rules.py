@@ -420,8 +420,9 @@ def _rescue_visual_surfaces(_uniq, anchor_by_id, bp, fg_ink_mask, h, local_ocr_l
                     if not _ridge_outline(src_rgb, excl_for_pads, s):
                         dropped_parent_map[s.id] = s.parent_id
                         continue
-                siblings = s.fill_mode != 'none' and any(
+                siblings = s.fill_mode != 'none' and measure_boundary_de2000(src_lab, s.bbox, excl_for_pads) >= 1.8 and any(
                     peer.id != s.id and peer.role == s.role and peer.id not in dropped_parent_map
+                    and (peer.anchor_id is not None or measure_boundary_de2000(src_lab, peer.bbox, excl_for_pads) >= 1.8)
                     and (abs(peer.bbox[0]-s.bbox[0]) <= 18 or abs(peer.bbox[1]-s.bbox[1]) <= 18)
                     and .68 <= peer.bbox[2]/max(1, sw) <= 1.48 and .68 <= peer.bbox[3]/max(1, sh_s) <= 1.48
                     for peer in bp.shapes)
@@ -615,12 +616,33 @@ def shrinks_continuous_pill_surface(src_lab, shape, original, candidate, ink):
     height, width = src_lab.shape[:2]
     def samples(box):
         x, y, w, h = map(round, box)
-        sl = np.s_[max(0, y+3):min(height, y+h-3), max(0, x+3):min(width, x+w-3)]
+        sl = np.s_[max(0, y+3):max(0, min(height, y+h-3)), max(0, x+3):max(0, min(width, x+w-3))]
         return src_lab[sl].reshape(-1, 3) if ink is None else src_lab[sl][~ink[sl]]
     center = samples(candidate)
     if len(center) < 12:
         return False
     x, y, w, h = original
     wings = [[x, y, candidate[0]-x, h], [candidate[0]+candidate[2], y, x+w-candidate[0]-candidate[2], h]]
-    return any(wing[2] >= 14 and len(values := samples(wing)) >= 12
-               and delta_e_cie2000(np.median(values, axis=0), np.median(center, axis=0)) <= 5 for wing in wings)
+    exterior = []
+    for bx, by, bw, bh in ([x-12,y,8,h], [x+w+4,y,8,h], [x,y-10,w,6], [x,y+h+4,w,6]):
+        bx, by, bw, bh = map(round, (bx, by, bw, bh))
+        sl = np.s_[max(0,by):max(0,min(height,by+bh)), max(0,bx):max(0,min(width,bx+bw))]
+        exterior.append(src_lab[sl].reshape(-1,3) if ink is None else src_lab[sl][~ink[sl]])
+    ext_samples = np.concatenate(exterior)
+    center_med = np.median(center, axis=0)
+    ext_med = np.median(ext_samples, axis=0) if len(ext_samples) >= 12 else None
+    de_ce = float(delta_e_cie2000(center_med, ext_med)) if ext_med is not None else 0
+    for wing in wings:
+        values = samples(wing)
+        if wing[2] < 14 or len(values) < 12:
+            continue
+        wing_med = np.median(values, axis=0)
+        de_wc = float(delta_e_cie2000(wing_med, center_med))
+        if ext_med is None:
+            if de_wc <= 3.5:
+                return True
+        else:
+            de_we = float(delta_e_cie2000(wing_med, ext_med))
+            if de_wc <= 5 and de_we >= max(2.2, .55 * de_ce) and de_wc < de_we:
+                return True
+    return False
