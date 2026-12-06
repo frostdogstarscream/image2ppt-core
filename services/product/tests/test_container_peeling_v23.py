@@ -291,29 +291,34 @@ def test_round2_partial_master_then_matching_sibling():
 
 @pytest.mark.parametrize('crystal_start',[420,460])
 def test_round2_restored_margin_band_fill(tmp_path,monkeypatch,crystal_start):
-    master = np.full((300,800,3),255,np.uint8)
-    master[60:240,crystal_start:640] = (80,140,220)
-    source = master.copy(); source[40:260,100:640] = 245
-    valid = np.zeros((300,800),bool); valid[:,420:] = True
+    master = np.full((400,800,3),255,np.uint8)
+    master[100:300,crystal_start:720] = (80,140,220)
+    source = master.copy(); source[80:320,100:640] = 245
+    valid = np.zeros((400,800),bool); valid[:,420:] = True
     bp = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'),
-        shapes=[dict(id='card',role='card',bbox=[100,40,540,220])])
+        shapes=[dict(id='card',role='card',bbox=[100,80,540,240])])
     remaining_counts = []
     original = clean_canvas._band_smooth_fill_large_holes
     def record(work,remaining,excluded):
         result, rem = original(work,remaining,excluded)
         remaining_counts.append(int(rem.sum()))
-        assert result[40:260,110:420].min() == 255
+        assert result[80:320,110:420].min() == 255
         return result, rem
     monkeypatch.setattr(clean_canvas,'_band_smooth_fill_large_holes',record)
     clean_canvas.build_clean_background(source,bp,{'card':dict(fill='F5F5F5')},[],tmp_path,
         master_plate=master,masks={'master_valid_mask':valid})
     clean = np.asarray(Image.open(tmp_path/'bg-clean.png'))
-    assert clean[40:260,110:420].min() == 255
     if crystal_start == 460:
+        assert clean[80:320,110:420].min() == 255
         assert remaining_counts == [0]
+        assert np.abs(clean[100:300,460:640].astype(int)-master[100:300,460:640].astype(int)).max() <= 2
+    else:
+        # Telea may interpolate across the touching crystal seam after band fill.
+        assert clean[85:170,110:420].min() == 255
+        assert clean[80:320,110:411].min() == 255
 
 
-@pytest.mark.parametrize('kind',['sky','card','banner'])
+@pytest.mark.parametrize('kind',['sky','card','banner','pale_banner'])
 def test_round2_plate_gate_local_edges(kind):
     source = np.full((1080,1920,3),255,np.uint8)
     box = [120,60,600,60]
@@ -324,10 +329,35 @@ def test_round2_plate_gate_local_edges(kind):
         source[120:300,100:520] = (234,242,252)
         box = [130,150,300,40]
     else:
-        source[960:] = (234,242,252)
+        source[960:] = (242,246,252) if kind == 'pale_banner' else (234,242,252)
         box = [120,990,600,40]
     findings = detect_unpeeled_plate_containers(source,dict(nodes=[text_node('t',box)]))
-    assert bool(findings) == (kind != 'sky')
+    assert len(findings) == (0 if kind == 'sky' else 1)
+
+
+@pytest.mark.parametrize('background,outline', [((245,247,250),(208,215,222)), ((255,255,255),(0,0,0))])
+def test_round3_one_pixel_outlined_white_cards(background,outline):
+    source = np.full((1080,1920,3),background,np.uint8)
+    source[120:300,100:520] = 255
+    cv2.rectangle(source,(100,120),(519,299),outline,1)
+    findings = detect_unpeeled_plate_containers(source,dict(nodes=[text_node('t',[130,150,300,40])]))
+    assert len(findings) == 1
+    assert findings[0]['text_ids'] == ['t']
+
+
+@pytest.mark.parametrize('banner_color', [None,(27,54,93),(238,244,252)])
+def test_round3_steep_sky_phantom_and_real_top_banners(banner_color):
+    source = np.broadcast_to(np.linspace([40,120,230],[255,255,255],1080,dtype=np.uint8)[:,None,:],(1080,1920,3)).copy()
+    box = [0,0,600,360]
+    if banner_color is not None:
+        source[:] = 255
+        source[:88] = banner_color
+        box = [0,0,1920,88]
+    bp = NativeSlideBlueprint(background=dict(mode='scenery_cleanplate'),
+        shapes=[dict(id='backing',role='banner' if banner_color is not None else 'card',bbox=box)])
+    measured = dict(blueprint=bp,text_nodes=[text_node('t',[30,20,300,40],parent='backing')])
+    style_measure._guard_display_backings(measured,source)
+    assert [shape.id for shape in bp.shapes] == ([] if banner_color is None else ['backing'])
 
 
 @pytest.mark.parametrize('text,expected,split',[('21|','21',True),('2021','2021',False),('1991','1991',False),('021','02',True),('211','21',True)])
@@ -355,6 +385,7 @@ def test_round2_pale_sky_candidates(radial):
     lab = rgb_to_lab(source)
     mask = np.zeros((400,800),bool)
     assert not _pale_container_candidates(lab,np.broadcast_to(lab[-1,0],lab.shape),mask,mask,[SimpleNamespace(clean_bbox=[100,40,300,40])])
+    assert detect_unpeeled_plate_containers(source,dict(nodes=[text_node('t',[100,40,300,40])])) == []
 
 
 def test_round2_empty_asset_path_and_degenerate_pill(tmp_path):

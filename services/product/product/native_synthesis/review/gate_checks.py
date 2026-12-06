@@ -615,8 +615,6 @@ def detect_unpeeled_plate_containers(bg_clean_rgb: np.ndarray, ir: dict, *, sour
         if w < 40 or h < 24 or w*h > .45*width*height or cv2.contourArea(contour) < .70*w*h:
             continue
         box = [x,y,w,h]
-        if measure_boundary_de2000(lab, box, None) < 2.8:
-            continue
         # Include the perimeter itself so thin outlined cards retain their edge step.
         steps = []
         for outer_box, inner_box in [([x-6,y,5,h],[x,y,2,h]), ([x+w+1,y,5,h],[x+w-2,y,2,h]),
@@ -626,7 +624,9 @@ def detect_unpeeled_plate_containers(bg_clean_rgb: np.ndarray, ir: dict, *, sour
                 samples.append(lab[max(0,by):max(0,min(height,by+bh)), max(0,bx):max(0,min(width,bx+bw))].reshape(-1,3))
             if all(len(values) >= 5 for values in samples):
                 steps.append(float(delta_e_cie2000(*(np.median(values,axis=0) for values in samples))))
-        if sum(step >= 2.6 for step in steps) < 2 and not (len(steps) == 1 and steps[0] >= 4):
+        if sum(step >= 2.6 for step in steps) < 2 and not (len(steps) == 1 and steps[0] >= 3.0):
+            continue
+        if measure_boundary_de2000(lab, box, None) < 2.8 and sum(step >= 4.0 for step in steps) < 2:
             continue
         text_ids = [n.get('id') for n in naked
             if x <= n['bbox'][0]-2 and y <= n['bbox'][1]-2

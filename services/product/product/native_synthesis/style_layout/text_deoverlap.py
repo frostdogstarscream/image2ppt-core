@@ -344,8 +344,7 @@ def _guard_display_backings(measured, source):
             continue
         if shape.role not in ('card', 'subcard', 'banner') or shape.fill_mode == 'none':
             continue
-        if (any(_inter(shape.bbox, a.bbox) >= .85 * a.bbox[2] * a.bbox[3] for a in protected_assets)
-                or measure_boundary_de2000(lab, shape.bbox, np.zeros(source.shape[:2], bool)) >= 10):
+        if any(_inter(shape.bbox, a.bbox) >= .85 * a.bbox[2] * a.bbox[3] for a in protected_assets):
             continue
         x, y, w, h = shape.bbox
         crop = lab[max(0, round(y)):min(height, round(y+h)), max(0, round(x)):min(width, round(x+w))]
@@ -370,7 +369,7 @@ def _guard_display_backings(measured, source):
                            for a in bp.visual_assets)
         from .containment_dag import _display_backing_evidence
         owned, children, bde, ridge, clean, edges, scenic, sibling = _display_backing_evidence(measured, source, lab, shape)
-        if children or len(owned) >= 2 or sibling:
+        if bde >= 10 or children or len(owned) >= 2 or sibling:
             continue
         partial_hero = partial_hero and (not owned or (bde < 3.2 and ridge is None and not clean))
         sliced_stat = bde < 3.5 and ridge is None and any(n['bbox'][3] >= 52 and re.fullmatch(r'[\d,.%+\s]+', n['text'])
