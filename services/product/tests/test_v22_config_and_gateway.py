@@ -574,3 +574,158 @@ def test_audit_request_provider_does_not_inherit_other_model(clean_config, monke
     (tmp_path / 'request.json').write_text(json.dumps({'agent_inference_provider': 'openai'}))
     actor = planning_actor(tmp_path)
     assert actor.model == 'gpt-4.1' and actor.keys == ['openai-private-key']
+
+
+@pytest.mark.parametrize('provider,model,expected', [
+    ('moma', 'qwen/qwen3.8-max', 'qwen/qwen3.8-max'),
+    ('deepseek', 'deepseek-v4.1-flash', 'deepseek-flash'),
+    ('opencode_go', 'hunyuan4-flash-free', 'hy4-flash-free')])
+def test_round2_web_request_preserves_legacy_actor(clean_config, monkeypatch, tmp_path, provider, model, expected):
+    from product.runtime import provider as runtime
+    from product.parallel_provider import Planner
+    # Legacy configure_model writes PLANNER variables; keep those writes local
+    # to this test as well as restoring the ordinary monkeypatched values.
+    monkeypatch.setattr(os, 'environ', dict(os.environ))
+    for name in ('MOMA_API_KEY', 'MOMA_API_KEYS', 'MOMA_API_KEY_BACKUP', 'MOMA_API_KEY_2', 'IMAGE2PPT_AGENT_API_KEY'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('IMAGE2PPT_AGENT_PROVIDER', provider)
+    monkeypatch.setenv('PLANNER_BASE_URL', 'https://moma.cmecloud.cn/v1')
+    monkeypatch.setenv('PLANNER_API_KEY', 'legacy-key')
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'deepseek-key')
+    monkeypatch.setenv('OPENCODE_GO_API_KEY', 'go-key')
+    base = 'https://moma.cmecloud.cn/v1' if provider == 'moma' else 'https://override.example/v1'
+    request = {'agent_inference_provider': provider, 'agent_model': model, 'agent_base_url': base}
+    (tmp_path / 'request.json').write_text(json.dumps(request))
+    assert runtime._configured_spec('agent', tmp_path) is None
+    assert runtime.inspect_agent_spec(tmp_path)[1::2] == (base, expected)
+    actor = runtime.planning_actor(tmp_path)
+    assert actor.model == expected
+    if provider == 'moma':
+        assert isinstance(actor, Planner) and actor.cfg.api_key == 'legacy-key'
+        assert actor.cfg.base_url == base
+    else:
+        assert actor.base_url == base
+        if provider == 'opencode_go':
+            assert type(actor).__name__ == 'GoAgentPlanner'
+    request['agent_base_url'] = 'https://169.254.169.254/v1'
+    (tmp_path / 'request.json').write_text(json.dumps(request))
+    with pytest.raises(ValueError):
+        runtime.inspect_agent_spec(tmp_path)
+
+
+@pytest.mark.parametrize('provider,body', [('deepseek', {'thinking': {'type': 'enabled'}}),
+    ('opencode_go', {'thinking': {'type': 'enabled'}}), ('moma', {'enable_thinking': True}), ('openai', {})])
+def test_round2_thinking_flag_respects_protocol(clean_config, monkeypatch, tmp_path, provider, body):
+    from types import SimpleNamespace
+    from product.runtime import provider as runtime, runner
+    (tmp_path / 'request.json').write_text(json.dumps({'agent_thinking': True}))
+    monkeypatch.setattr(runtime, 'configure_model', lambda job: (provider,
+        SimpleNamespace(base_url='https://provider.example/v1', model='test-model')))
+    workspace = runner.prepare_workspace(tmp_path)
+    configured = json.loads((workspace / 'opencode.json').read_text(encoding='utf-8'))
+    assert configured['providers'][runtime.provider_id(provider)]['body'] == body
+
+
+@pytest.mark.parametrize('provider,prefix', [('openai', 'OPENAI'), ('gemini_openai', 'GEMINI'), ('custom', 'CUSTOM_VLM')])
+def test_round2_parallel_pipeline_uses_configured_actor(clean_config, monkeypatch, tmp_path, provider, prefix):
+    from product import parallel_pipeline, parallel_config, parallel_provider
+    from product.runtime import provider as runtime
+    monkeypatch.setenv(prefix + '_API_KEYS', 'new-key-one,new-key-two')
+    monkeypatch.setenv(prefix + '_BASE_URL', 'https://provider.example/v1')
+    monkeypatch.delenv('IMAGE2PPT_AGENT_API_KEY', raising=False)
+    monkeypatch.setenv('IMAGE2PPT_AGENT_PROVIDER', provider)
+    monkeypatch.setenv('IMAGE2PPT_PARALLEL_CACHE', str(tmp_path / 'cache'))
+    monkeypatch.setattr(parallel_config, 'configure', lambda: None)
+    monkeypatch.setattr(parallel_provider, 'Planner', lambda *a: pytest.fail('Legacy planner selected'))
+    original = runtime.planning_actor
+    def inspect(job):
+        actor = original(job)
+        assert actor.provider == provider and actor.thinking_mode == 'none'
+        assert actor.keys == ['new-key-one', 'new-key-two']
+        raise RuntimeError('correct actor selected')
+    monkeypatch.setattr(runtime, 'planning_actor', inspect)
+    job = tmp_path / 'job'
+    job.mkdir()
+    (job / 'request.json').write_text(json.dumps({'sources': [], 'agent_inference_provider': provider}))
+    with pytest.raises(RuntimeError, match='correct actor selected'):
+        parallel_pipeline.run(job)
+
+
+def test_round2_worker_review_default_and_overrides(clean_config, monkeypatch, tmp_path):
+    monkeypatch.delenv('IMAGE2PPT_RUN_VLM_REVIEW', raising=False)
+    monkeypatch.delenv('IMAGE2PPT_CONFIG', raising=False)
+    monkeypatch.delenv('IMAGE2PPT_ENV_FILE', raising=False)
+    spec = {'modelConfig': {}, 'visionKeys': [{'apiKey': 'k'}], 'reviewKeys': []}
+    assert load_config(env={}).synthesis.run_vlm_review is True
+    assert Image2PPTConfig.from_worker_spec(spec).synthesis.run_vlm_review is False
+    assert Image2PPTConfig.from_worker_spec(spec, base=clean_config).synthesis.run_vlm_review is True
+    (tmp_path / 'configs').mkdir()
+    local = tmp_path / 'configs/local.json'
+    local.write_text(json.dumps({'synthesis': {'run_vlm_review': True}}))
+    assert Image2PPTConfig.from_worker_spec(spec).synthesis.run_vlm_review is True
+    for value, expected in [('true', True), ('false', False), ('1', True), ('0', False)]:
+        monkeypatch.setenv('IMAGE2PPT_RUN_VLM_REVIEW', value)
+        assert Image2PPTConfig.from_worker_spec(spec).synthesis.run_vlm_review is expected
+    local.unlink()
+    monkeypatch.setenv('IMAGE2PPT_RUN_VLM_REVIEW', 'true')
+    assert Image2PPTConfig.from_worker_spec(spec).synthesis.run_vlm_review is True
+    spec['modelConfig']['runVlmReview'] = False
+    assert Image2PPTConfig.from_worker_spec(spec).synthesis.run_vlm_review is False
+    monkeypatch.setenv('IMAGE2PPT_RUN_VLM_REVIEW', 'false')
+    spec['modelConfig']['runVlmReview'] = True
+    assert Image2PPTConfig.from_worker_spec(spec).synthesis.run_vlm_review is True
+
+
+def test_round2_legacy_services_overlay_order(clean_config, tmp_path):
+    (tmp_path / '.runtime').mkdir()
+    (tmp_path / 'configs').mkdir()
+    legacy = {'layerd': {'url': 'http://legacy:1'}, 'layout': {'url': 'http://legacy:2', 'python': 'legacy-python'},
+        'lama': {'url': 'http://legacy:3'}, 'unlimited_svg': {'url': 'http://legacy:4'},
+        'sam': {'url': 'http://legacy:5'}, 'ocr_manifest': 'legacy-ocr.json',
+        'matting': {'model': 'legacy-model', 'python': 'matting-python', 'python_path': 'matting-path'}}
+    (tmp_path / '.runtime/parallel-services.json').write_text(json.dumps(legacy))
+    cfg = load_config(env={})
+    for service, port in [('layerd', 1), ('pp_doclayout', 2), ('big_lama', 3), ('unlimited_svg', 4), ('sam', 5)]:
+        assert getattr(cfg.services, service).url == f'http://legacy:{port}'
+    assert cfg.services.ocr.manifest_path == 'legacy-ocr.json'
+    assert cfg.services.rmbg_matting.model_dir == 'legacy-model'
+    assert cfg.services.rmbg_matting.python_bin == 'matting-python'
+    assert cfg.services.rmbg_matting.pythonpath == 'matting-path'
+    assert load_config(env={}, load_local_file=False).services.layerd.url == 'http://127.0.0.1:18847'
+    (tmp_path / 'configs/local.json').write_text(json.dumps({'services': {'layerd': {'url': 'http://local:1'}}}))
+    assert load_config(env={}).services.layerd.url == 'http://local:1'
+    assert load_config(env={'LAYERD_URL': 'http://env:1'}).services.layerd.url == 'http://env:1'
+    assert load_config({'services': {'layerd': {'url': 'http://override:1'}}},
+        env={'LAYERD_URL': 'http://env:1'}).services.layerd.url == 'http://override:1'
+
+
+@pytest.mark.parametrize('scoped', [False, True])
+def test_round2_cli_only_layout_avoids_default_http(clean_config, monkeypatch, tmp_path, scoped):
+    import sys
+    from contextlib import nullcontext
+    from product import layout_evidence
+    monkeypatch.setattr(layout_evidence, 'ROOT', tmp_path)
+    worker = tmp_path / 'worker.py'
+    worker.write_text('# fixture')
+    monkeypatch.setattr(layout_evidence, 'WORKER', worker)
+    monkeypatch.delenv('IMAGE2PPT_LAYOUT_URL', raising=False)
+    monkeypatch.delenv('IMAGE2PPT_LAYOUT_PYTHON', raising=False)
+    (tmp_path / '.runtime').mkdir()
+    (tmp_path / '.runtime/parallel-services.json').write_text(json.dumps({'layout': {'python': sys.executable}}))
+    calls = []
+    monkeypatch.setattr(layout_evidence, '_detect_http', lambda *a: pytest.fail('Default HTTP URL used'))
+    monkeypatch.setattr(layout_evidence, '_http_healthy', lambda *a: pytest.fail('Default HTTP URL probed'))
+    monkeypatch.setattr(layout_evidence, '_detect_cli', lambda snap, *a:
+        calls.append('cli') or {'source_sha256': snap['source_sha256']})
+    context = config_scope(load_config(env={})) if scoped else nullcontext()
+    with context:
+        assert layout_evidence.available()
+        assert layout_evidence._config()['python'] == sys.executable
+        assert layout_evidence.detect({'path': 'source.png', 'source_sha256': 'source-hash'}, tmp_path / 'cache')
+    assert calls == ['cli']
+    clean_config.services.pp_doclayout.url = 'http://explicit-layout:1234'
+    monkeypatch.setattr(layout_evidence, '_detect_http', lambda snap, cfg:
+        calls.append(cfg['url']) or {'source_sha256': snap['source_sha256']})
+    with config_scope(clean_config):
+        layout_evidence.detect({'path': 'source.png', 'source_sha256': 'other-hash'}, tmp_path / 'other-cache')
+    assert calls[-1] == 'http://explicit-layout:1234'

@@ -16,7 +16,7 @@ import subprocess
 
 import httpx
 
-from .config import current_config
+from .config import current_config, ServicesConfig
 from .materialize import digest, write
 from .parallel_config import ROOT
 from .parallel_store import key
@@ -35,10 +35,17 @@ def _config() -> dict:
     python = os.environ.get('IMAGE2PPT_LAYOUT_PYTHON') or cfg.get('python')
     service = current_config().services.pp_doclayout
     url = service.url
-    return {'enabled': service.enabled, 'python': python, 'url': str(url).strip().rstrip('/'),
+    result = {'enabled': service.enabled, 'python': python, 'url': str(url).strip().rstrip('/'),
             'model': cfg.get('model', 'PP-DocLayoutV3'), 'device': cfg.get('device', 'cpu'),
             'cache_home': cfg.get('cache_home') or os.environ.get('PADDLE_PDX_CACHE_HOME'),
             'timeout': service.timeout_s}
+    explicit_url = (os.environ.get('IMAGE2PPT_LAYOUT_URL') or cfg.get('url')
+                    or url != ServicesConfig().pp_doclayout.url)
+    # A default loopback URL is not evidence that an HTTP server is installed.
+    # Keep CLI-only legacy setups local, including inside a loaded config scope.
+    if _cli_available(result) and not explicit_url:
+        result['url'] = ''
+    return result
 
 
 def _cli_available(cfg: dict) -> bool:

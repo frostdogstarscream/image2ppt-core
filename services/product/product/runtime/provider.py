@@ -137,7 +137,7 @@ def _configured_spec(role, job=None):
         selected = selected or (binding.provider if binding is not None else '')
         request = _read_request(job)
         req_base = request.get('agent_base_url') if role == 'agent' else None
-        if selected not in SUPPORTED_PROVIDERS[3:] and not req_base:
+        if selected not in SUPPORTED_PROVIDERS[3:]:
             return None
         if role == 'agent' and _read_request(job):
             previous_provider = cfg.models.agent.provider
@@ -165,17 +165,21 @@ def inspect_agent_spec(job=None) -> tuple[str, str, list[str], str]:
         return spec[:4]
     request = _read_request(job)
     provider = request.get('agent_inference_provider') or os.environ.get('IMAGE2PPT_AGENT_PROVIDER', 'moma')
+    req_base = request.get('agent_base_url')
+    if req_base:
+        req_base = validate_provider_base_url(req_base,
+            allow_http=load_config().services.allow_http_custom_base_url)
     if provider == 'opencode_go':
         key = os.environ.get('IMAGE2PPT_AGENT_API_KEY') or os.environ.get('OPENCODE_GO_API_KEY') or ''
         raw_model = request.get('agent_model') or os.environ.get('IMAGE2PPT_AGENT_MODEL') or DEFAULT_GO_MODEL
         model = GO_MODEL_ALIASES.get(raw_model, raw_model)
-        base_url = os.environ.get('OPENCODE_GO_BASE_URL') or GO_BASE_URL
+        base_url = req_base or os.environ.get('OPENCODE_GO_BASE_URL') or GO_BASE_URL
         return provider, base_url, ([key] if key else []), model
     if provider == 'deepseek':
         key = deepseek_api_key()
         raw_model = request.get('agent_model') or os.environ.get('IMAGE2PPT_AGENT_MODEL') or DEFAULT_DEEPSEEK_MODEL
         model = DEEPSEEK_MODEL_ALIASES.get(raw_model, raw_model)
-        base_url = os.environ.get('DEEPSEEK_BASE_URL') or DEEPSEEK_BASE_URL
+        base_url = req_base or os.environ.get('DEEPSEEK_BASE_URL') or DEEPSEEK_BASE_URL
         return provider, base_url, ([key] if key else []), model
     if provider == 'moma':
         keys = moma_api_keys()
@@ -188,7 +192,7 @@ def inspect_agent_spec(job=None) -> tuple[str, str, list[str], str]:
             or planner_model
             or DEFAULT_MOMA_MODEL
         )
-        base_url = os.environ.get('MOMA_BASE_URL') or MOMA_BASE_URL
+        base_url = req_base or os.environ.get('MOMA_BASE_URL') or MOMA_BASE_URL
         return provider, base_url, keys, model
     raise ValueError('unsupported Agent inference provider')
 
@@ -638,7 +642,7 @@ def planning_actor(job):
             def __init__(self):
                 self.key = cfg.api_key
                 self.model = cfg.model
-                self.base_url = GO_BASE_URL
+                self.base_url = cfg.base_url
                 self.session = Path(job).name
 
         return GoAgentPlanner()

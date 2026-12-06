@@ -30,7 +30,7 @@ def safe_graph(graph):
 def run(job,*,provider=None,review_provider=None,compiler=None,fonts=None,progress=None,office=None,prepare_only=False):
     from .parallel_config import configure
     configure()
-    from .pipeline import Provider,settings,compile_pages,effective_findings
+    from .pipeline import compile_pages,effective_findings
     from .fonts import font_manifest
     from .contracts import Review
     from .parallel_review import PROMPT as REVIEW,panels
@@ -55,8 +55,9 @@ def run(job,*,provider=None,review_provider=None,compiler=None,fonts=None,progre
         try:catalog.register(job)
         except Exception as exc:write(job/'catalog-recovery-required.json',{'reason':type(exc).__name__})
         result=store.committed()['result'];write(job/'result.json',result);return result
-    from .parallel_provider import Planner,Reviewer
-    provider=provider or Planner(settings())
+    from .parallel_provider import Reviewer
+    from .runtime.provider import planning_actor
+    provider=provider or planning_actor(job)
     if review_provider is None and not prepare_only:
         from .runtime.provider import has_independent_vlm_reviewer, review_actor
         from .recovery.product_pipeline import UnavailableReviewer

@@ -35,13 +35,32 @@ def _read(path):
 
 def load_config(override: Image2PPTConfig | dict | str | Path | None = None, *,
                 env: Mapping[str, str] | None = None, load_local_file: bool = True,
-                use_dpapi_fallback: bool = False) -> Image2PPTConfig:
+                use_dpapi_fallback: bool = False, worker_defaults: bool = False) -> Image2PPTConfig:
     environment = dict(os.environ if env is None else env)
     data = Image2PPTConfig().model_dump()
     default = ROOT / 'configs/default.json'
     if default.is_file():
         data = _merge(data, _read(default))
+    # RuoYi historically skips VLM review unless explicitly configured. Apply
+    # this below local files and environment, never on an explicit base object.
+    if worker_defaults:
+        data['synthesis']['run_vlm_review'] = False
     if load_local_file:
+        legacy_file = ROOT / '.runtime/parallel-services.json'
+        if legacy_file.is_file():
+            legacy = _read(legacy_file)
+            for old_name, service in {'layerd': 'layerd', 'layout': 'pp_doclayout',
+                    'lama': 'big_lama', 'unlimited_svg': 'unlimited_svg', 'sam': 'sam'}.items():
+                url = (legacy.get(old_name) or {}).get('url')
+                if url:
+                    data['services'][service]['url'] = url
+            if legacy.get('ocr_manifest'):
+                data['services']['ocr']['manifest_path'] = legacy['ocr_manifest']
+            for old_name, field in {'model': 'model_dir', 'python': 'python_bin',
+                                    'python_path': 'pythonpath'}.items():
+                value = (legacy.get('matting') or {}).get(old_name)
+                if value:
+                    data['services']['rmbg_matting'][field] = value
         local = Path(environment.get('IMAGE2PPT_CONFIG', ROOT / 'configs/local.json'))
         if local.is_file():
             data = _merge(data, _read(local))

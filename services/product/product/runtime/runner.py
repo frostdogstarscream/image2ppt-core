@@ -47,11 +47,12 @@ def prepare_workspace(job):
         'custom': ['CUSTOM_VLM_API_KEY', 'IMAGE2PPT_AGENT_API_KEY'],
     }
     thinking_mode = current_config().providers[selected_provider].thinking_mode
+    agent_thinking = bool(request.get('agent_thinking', False))
     provider_body = {}
     if thinking_mode == 'thinking':
-        provider_body = {'thinking': {'type': 'disabled'}}
+        provider_body = {'thinking': {'type': 'enabled' if agent_thinking else 'disabled'}}
     elif thinking_mode == 'enable_thinking':
-        provider_body = {'enable_thinking': False}
+        provider_body = {'enable_thinking': agent_thinking}
     configuration = {
         '$schema': 'https://opencode.ai/config.json', 'default_agent': 'image2ppt-runtime',
         'providers': {identity: {'name': 'Image2PPT ' + provider_names[selected_provider],
