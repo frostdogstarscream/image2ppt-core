@@ -25,6 +25,16 @@ def test_module_size_limits():
     for path in style_layout.glob('*.py'):
         assert len(path.read_text(encoding='utf-8').splitlines()) <= 750, path
     assert len((ROOT / 'style_measure.py').read_text(encoding='utf-8').splitlines()) <= 90
+    assets = ROOT / 'assets'
+    assert {path.stem for path in assets.glob('*.py')} == {
+        '__init__', 'alpha_unmix', 'widget_solid_core', 'sphere_disc_icons',
+        'icon_cutout', 'photo_clean', 'post_alignment', 'svg_vectorizer',
+        'extractor_helpers', 'extractor',
+    }
+    for path in assets.glob('*.py'):
+        assert len(path.read_text(encoding='utf-8').splitlines()) <= 750, path
+    for name in ('asset_cutout', 'svg_vectorizer'):
+        assert len((ROOT / f'{name}.py').read_text(encoding='utf-8').splitlines()) <= 80
 
 
 @pytest.mark.parametrize('module,names', [
@@ -71,7 +81,7 @@ def test_single_geometry_and_color_implementation():
         assert definitions[name][0].parent.name == 'core'
 
 
-@pytest.mark.parametrize('name,package', [('deck_harmonizer', 'planning'), ('layerd_surface', 'perception')])
+@pytest.mark.parametrize('name,package', [('deck_harmonizer', 'planning'), ('layerd_surface', 'perception'), ('svg_vectorizer', 'assets')])
 def test_facade_module_identity(name, package, monkeypatch):
     facade = importlib.import_module(f'product.native_synthesis.{name}')
     implementation = importlib.import_module(f'product.native_synthesis.{package}.{name}')
@@ -83,7 +93,7 @@ def test_facade_module_identity(name, package, monkeypatch):
 
 
 def test_clipping_policies_and_rounding():
-    from product.native_synthesis import blueprint, cv_anchors, style_measure
+    from product.native_synthesis import asset_cutout, blueprint, cv_anchors, style_measure
     from product.native_synthesis.core import geometry
     box = [-5.123, 2.345, 20.567, 12.789]
     assert cv_anchors._clip_box(box, 100, 100) == [0.0, 2.35, 15.44, 12.79]
@@ -92,6 +102,9 @@ def test_clipping_policies_and_rounding():
     assert blueprint._clip_box([], 100, 100) == [0.0, 0.0, 1.0, 1.0]
     assert cv_anchors._inter_area is geometry.inter_area
     assert cv_anchors._iou is geometry.iou
+    subpixel_box = [0, 0, .5, .5]
+    assert asset_cutout._iou_box(subpixel_box, subpixel_box) == 1.0
+    assert geometry.iou(subpixel_box, subpixel_box) == .25 / 1.75
 
 
 def test_disabled_perception_services_ignore_supplied_evidence(monkeypatch):
@@ -127,6 +140,28 @@ def test_shared_state_and_ink_functions_keep_legacy_identity():
         assert getattr(one_shot_review, name) is getattr(ink_masks, name)
     for name in ('_clone_asset_record', 'clone_measured_state', 'normalize_asset_bundle'):
         assert getattr(regional_gate, name) is getattr(state, name)
+
+
+def test_asset_facade_exports_and_patch_forwarding(monkeypatch):
+    from product.native_synthesis import asset_cutout
+    from product.native_synthesis.assets import extractor_helpers
+
+    for path in (ROOT / 'assets').glob('*.py'):
+        if path.stem == 'svg_vectorizer':
+            continue
+        module = importlib.import_module(f'product.native_synthesis.assets.{path.stem}')
+        for node in ast.parse(path.read_text(encoding='utf-8')).body:
+            if isinstance(node, ast.FunctionDef):
+                assert getattr(asset_cutout, node.name) is getattr(module, node.name)
+    original = asset_cutout.try_vectorize_monochrome_icon
+    with monkeypatch.context() as patch:
+        sentinel = object()
+        patch.setattr(asset_cutout, 'try_vectorize_monochrome_icon', sentinel)
+        assert extractor_helpers.try_vectorize_monochrome_icon is sentinel
+    assert extractor_helpers.try_vectorize_monochrome_icon is original
+    package = extractor_helpers.__package__
+    importlib.reload(asset_cutout)
+    assert extractor_helpers.__package__ == package
 
 
 def test_style_facade_exports_and_patch_forwarding(monkeypatch):

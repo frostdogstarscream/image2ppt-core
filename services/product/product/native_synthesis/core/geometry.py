@@ -13,12 +13,19 @@ def inter_area(a: Sequence[float], b: Sequence[float]) -> float:
     iy1 = min(float(a[1]) + float(a[3]), float(b[1]) + float(b[3]))
     return max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
 
-def iou(a: Sequence[float], b: Sequence[float]) -> float:
+def iou(
+    a: Sequence[float], b: Sequence[float], *,
+    dimension_floor: float | None = None, union_floor: float = 1.0,
+) -> float:
     inter = _inter_area(a, b)
     if inter <= 0.0:
         return 0.0
-    ua = max(1.0, float(a[2]) * float(a[3])) + max(1.0, float(b[2]) * float(b[3])) - inter
-    return inter / max(1.0, ua)
+    if dimension_floor is None:
+        ua = max(1.0, float(a[2]) * float(a[3])) + max(1.0, float(b[2]) * float(b[3])) - inter
+    else:
+        # Cutouts retain their historical subpixel and nonnegative-extent policy.
+        ua = max(dimension_floor, float(a[2])) * max(dimension_floor, float(a[3])) + max(dimension_floor, float(b[2])) * max(dimension_floor, float(b[3])) - inter
+    return inter / max(union_floor, ua)
 
 def center_in(inner: Sequence[float], outer: Sequence[float]) -> bool:
     cx = float(inner[0]) + float(inner[2]) * 0.5
