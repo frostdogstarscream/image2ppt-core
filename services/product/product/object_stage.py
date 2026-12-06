@@ -6,6 +6,7 @@ import subprocess
 import sys
 import numpy as np
 from PIL import Image
+from .config import current_config
 from .contracts import Page,Crop,Shape
 from .materialize import digest,write
 from .object_contracts import ObjectPlan,OBJECT_PROMPT
@@ -22,13 +23,16 @@ def route_setting(value='default'):
 
 def obtain_layers(source,directory,*,resume=False):
     """Fresh uploads use LayerD; experiment callers inject an immutable saved pack."""
+    service = current_config().services.layerd
+    if not service.enabled:
+        raise RuntimeError('layerd_disabled')
     directory=Path(directory)
     if (directory/'manifest.json').is_file():
         meta=json.loads((directory/'manifest.json').read_text(encoding='utf-8'))
         if all((directory/r['file']).is_file() and digest(directory/r['file'])==r['sha256'] for r in meta['layers']):return directory
         if not resume:raise ValueError('incomplete LayerD pack; resume explicitly')
     token=os.environ.get('LAYERD_TOKEN_FILE')
-    url=os.environ.get('LAYERD_URL')
+    url=service.url
     if (not token or not url) and (ROOT/'.runtime/parallel-services.json').is_file():
         cfg=json.loads((ROOT/'.runtime/parallel-services.json').read_text(encoding='utf-8')).get('layerd') or {}
         token=token or cfg.get('token_file')

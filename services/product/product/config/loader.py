@@ -71,9 +71,9 @@ def load_config(override: Image2PPTConfig | dict | str | Path | None = None, *,
             'openai': 'OPENAI', 'dashscope': 'DASHSCOPE', 'openrouter': 'OPENROUTER',
             'gemini_openai': 'GEMINI', 'custom': 'CUSTOM_VLM'}.items():
         profile = data['providers'][provider]
-        key_names = [prefix + '_API_KEY']
+        key_names = [prefix + '_API_KEY', prefix + '_API_KEYS']
         if provider == 'moma':
-            key_names += ['MOMA_API_KEYS', 'MOMA_API_KEY_BACKUP', 'MOMA_API_KEY_2']
+            key_names += ['MOMA_API_KEY_BACKUP', 'MOMA_API_KEY_2']
         if any(name in environment for name in key_names):
             profile['api_keys'] = list(dict.fromkeys(part.strip() for name in key_names
                 for part in re.split(r'[,;\r\n]+', environment.get(name, '')) if part.strip()))
@@ -89,7 +89,9 @@ def load_config(override: Image2PPTConfig | dict | str | Path | None = None, *,
                         data['models'][role] = {'provider': 'moma', 'model': ''}
                     data['models'][role][field] = environment[name]
     if environment.get('IMAGE2PPT_AGENT_API_KEY'):
-        data['providers'][data['models']['agent']['provider']]['api_keys'] = [environment['IMAGE2PPT_AGENT_API_KEY']]
+        profile = data['providers'][data['models']['agent']['provider']]
+        existing = [key.get_secret_value() if hasattr(key, 'get_secret_value') else key for key in profile['api_keys']]
+        profile['api_keys'] = list(dict.fromkeys([environment['IMAGE2PPT_AGENT_API_KEY'], *existing]))
     for name, service in {'LAYERD_URL': 'layerd', 'UNLIMITED_SVG_URL': 'unlimited_svg', 'BIG_LAMA_URL': 'big_lama',
                           'IMAGE2PPT_LAYOUT_URL': 'pp_doclayout', 'IMAGE2PPT_SAM_URL': 'sam'}.items():
         if name in environment:

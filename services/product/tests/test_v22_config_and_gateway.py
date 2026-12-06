@@ -337,3 +337,240 @@ def test_queue_passes_credentials_only_to_child(clean_config, monkeypatch, tmp_p
     assert captured[0]['OPENAI_BASE_URL'] == 'https://job.example.com/v1'
     assert captured[0]['IMAGE2PPT_AGENT_MODEL'] == 'job-model'
     assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize('provider,prefix', [('openai', 'OPENAI'), ('dashscope', 'DASHSCOPE'),
+    ('openrouter', 'OPENROUTER'), ('gemini_openai', 'GEMINI'), ('custom', 'CUSTOM_VLM')])
+def test_audit_p0_provider_credentials_and_workspace(clean_config, monkeypatch, tmp_path, provider, prefix):
+    from product.runtime import provider as runtime, runner
+    from types import SimpleNamespace
+    monkeypatch.setenv('MOMA_API_KEYS', 'moma-secret-one,moma-secret-two')
+    monkeypatch.setenv(prefix + '_API_KEY', 'selected-provider-secret')
+    monkeypatch.setenv('IMAGE2PPT_AGENT_PROVIDER', provider)
+    monkeypatch.delenv('IMAGE2PPT_AGENT_API_KEY', raising=False)
+    job = tmp_path / 'job'
+    job.mkdir()
+    (job / 'request.json').write_text(json.dumps({'agent_inference_provider': provider,
+        'agent_model': 'model-test', 'agent_base_url': 'https://selected.example/v1'}))
+    before = dict(os.environ)
+    actor = runtime.planning_actor(job)
+    assert actor.keys == ['selected-provider-secret']
+    assert actor.base_url == 'https://selected.example/v1' and actor.model == 'model-test'
+    assert dict(os.environ) == before
+    monkeypatch.setattr(runtime, 'configure_model', lambda job: (provider,
+        SimpleNamespace(base_url=actor.base_url, model=actor.model)))
+    workspace = runner.prepare_workspace(job)
+    config = json.loads((workspace / 'opencode.json').read_text(encoding='utf-8'))
+    profile = config['providers'][runtime.provider_id(provider)]
+    assert profile['env'] == [prefix + '_API_KEY', 'IMAGE2PPT_AGENT_API_KEY']
+    assert 'MOMA_API_KEY' not in profile['env']
+    assert profile['body'] == ({'enable_thinking': False} if provider == 'dashscope' else {})
+    assert runtime.provider_id(provider) == 'image2ppt-' + provider.replace('_', '-')
+
+
+def test_audit_p0_header_and_escaped_secret_redaction(clean_config, monkeypatch):
+    from pydantic import SecretStr
+    from product.runtime.provider import all_secret_env_values
+    secret = 'header-secret-"quoted"-\\path'
+    cfg = clean_config
+    cfg.providers['openai'].headers = {'Authorization': secret}
+    cfg.providers['openai'].api_keys = [SecretStr('key-secret-"quoted"-\\path')]
+    monkeypatch.setenv('VISION_LLM_API_KEY', 'vision-private-secret')
+    monkeypatch.setenv('OPENCODE_SERVER_PASSWORD', 'daemon-private-secret')
+    monkeypatch.setenv('OPENAI_API_KEYS', 'pool-private-one;pool-private-two')
+    with config_scope(cfg):
+        assert cfg.redacted_dict()['providers']['openai']['headers'] == {'Authorization': secret_fingerprint(secret)}
+        for value in [*cfg.all_raw_secrets(), 'vision-private-secret', 'daemon-private-secret', 'pool-private-two']:
+            encoded = json.dumps({'message': value})
+            assert json.dumps(value)[1:-1] not in redact_secrets(encoded)
+            error = RuntimeError('x' * 195 + value)
+            error.transport_detail = 'y' * 195 + value
+            formatted = format_vlm_error(error)
+            assert value[:5] not in formatted
+        assert secret in all_secret_env_values()
+
+
+@pytest.mark.parametrize('provider,prefix', [('moma', 'MOMA'), ('deepseek', 'DEEPSEEK'),
+    ('opencode_go', 'OPENCODE_GO'), ('openai', 'OPENAI'), ('dashscope', 'DASHSCOPE'),
+    ('openrouter', 'OPENROUTER'), ('gemini_openai', 'GEMINI'), ('custom', 'CUSTOM_VLM')])
+def test_audit_p0_subprocess_pool_preserved(clean_config, provider, prefix):
+    cfg = load_config(env={prefix + '_API_KEY': 'key-one', prefix + '_API_KEYS': 'key-two;key-three\nkey-one',
+        'IMAGE2PPT_AGENT_PROVIDER': provider, 'IMAGE2PPT_AGENT_API_KEY': 'key-one'})
+    assert cfg.providers[provider].raw_keys() == ['key-one', 'key-two', 'key-three']
+
+
+@pytest.mark.parametrize('backend', ['preview_fallback', 'libreoffice'])
+def test_audit_p0_soft_budget_allows_preview_config(monkeypatch, tmp_path, backend):
+    from test_deck_harmonizer import _audit_deck
+    from product.native_synthesis import pipeline
+    source, _ = _audit_deck(monkeypatch, tmp_path, [['text']])
+    render = pipeline._render_deck_with_provenance
+    monkeypatch.setattr(pipeline, '_render_deck_with_provenance',
+        lambda *args, **kwargs: (render(*args, **kwargs)[0], backend))
+    result = pipeline.reconstruct_deck_native([source], tmp_path / 'out', canonical_16_9=None,
+        config={'synthesis': {'run_vlm_review': False, 'max_office_renders': 2}})
+    assert Path(result['pptx']).is_file() and result['final_render_backend'] == backend
+
+
+@pytest.mark.parametrize('url', ['https://[::ffff:169.254.169.254]/v1', 'https://[fd00:0ec2::254]',
+    'https://2852039166', 'https://0xa9fea9fe', 'https://0251.0376.0251.0376',
+    'https://169.254.170.2', 'https://100.100.100.200', 'https://[fe80::1]',
+    'https://0.0.0.0', 'https://224.0.0.1', 'https://host:99999', 'https://host:bad',
+    'https://ho\nst/v1', 'https://host/\tpath'])
+def test_audit_p1_url_bypasses_rejected(url):
+    for allow_http in (False, True):
+        with pytest.raises(ValueError):
+            validate_provider_base_url(url, allow_http=allow_http)
+
+
+def test_audit_p1_private_endpoints_require_opt_in(clean_config, monkeypatch):
+    for url in ('https://127.0.0.1', 'https://10.0.0.1', 'https://[::ffff:127.0.0.1]'):
+        with pytest.raises(ValueError):
+            validate_provider_base_url(url)
+        assert validate_provider_base_url(url, allow_http=True) == url
+    from product import pipeline
+    monkeypatch.setenv('PLANNER_API_KEY', 'local-private-key')
+    monkeypatch.setenv('PLANNER_BASE_URL', 'http://127.0.0.1:8080/v1')
+    clean_config.services.allow_http_custom_base_url = True
+    with config_scope(clean_config):
+        assert pipeline.settings().base_url == 'http://127.0.0.1:8080/v1'
+
+
+def test_audit_p1_nullable_worker_preserves_defaults(clean_config, monkeypatch, tmp_path):
+    from product.native_worker.runner import Runner
+    from product.native_worker.config import Config
+    from product.native_synthesis import pipeline
+    clean_config.synthesis.use_matting = False
+    clean_config.synthesis.run_vlm_review = False
+    nullable = {key: None for key in ('visionProvider', 'visionBaseUrl', 'visionModel', 'reviewProvider',
+        'reviewBaseUrl', 'reviewModel', 'visionTimeoutSec', 'thinkingEnabled', 'runVlmReview', 'useMatting',
+        'fitSpacing', 'maxOfficeRenders', 'maxSvgCandidates', 'vlmConcurrency', 'layerdUrl')}
+    spec = {'modelConfig': nullable, 'visionKeys': None, 'reviewKeys': None}
+    cfg = Image2PPTConfig.from_worker_spec(spec, base=clean_config)
+    assert cfg.models.review is None and not cfg.synthesis.use_matting
+    monkeypatch.setattr(Image2PPTConfig, 'from_worker_spec', classmethod(lambda cls, spec: cfg))
+    calls = []
+    monkeypatch.setattr(pipeline, 'reconstruct_page_native', lambda *a, **kw:
+        calls.append(kw) or {'ir_path': tmp_path / 'slide.json'})
+    Runner(Config(token='test', work_root=tmp_path, render_backend='preview'))._reconstruct(tmp_path / 's.png', tmp_path, spec)
+    assert calls[0]['use_matting'] is False
+
+
+def test_audit_p1_config_object_and_services(clean_config, monkeypatch, tmp_path):
+    from product import layout_evidence, object_stage, matting, tolerance_config
+    from product.native_synthesis import pipeline
+    cfg = clean_config
+    cfg.services.pp_doclayout.url = 'http://layout.example:1234'
+    cfg.services.pp_doclayout.enabled = False
+    cfg.services.layerd.enabled = False
+    cfg.services.rmbg_matting.model_dir = 'configured-model'
+    cfg.services.rmbg_matting.python_bin = 'configured-python'
+    cfg.services.rmbg_matting.pythonpath = 'configured-path'
+    cfg.services.rmbg_matting.enabled = False
+    tolerance = tmp_path / 'tolerance.json'
+    tolerance.write_text(json.dumps({'profile': 'audit-custom'}))
+    cfg.synthesis.fidelity_tolerance_path = str(tolerance)
+    monkeypatch.setenv('IMAGE2PPT_MATTING_MODEL', 'ambient-model')
+    monkeypatch.setenv('IMAGE2PPT_CONFIG', str(tmp_path / 'missing.json'))
+    monkeypatch.setattr(pipeline, 'load_config', lambda *a: pytest.fail('Config object was reloaded'))
+    def perception(*args, **kwargs):
+        assert current_config() is cfg
+        assert layout_evidence._config()['url'] == 'http://layout.example:1234'
+        assert not layout_evidence.available()
+        assert not matting.available()
+        assert matting._config()['model'] == 'configured-model'
+        assert matting._config()['python'] == 'configured-python'
+        assert matting._config()['python_path'] == 'configured-path'
+        assert tolerance_config.load_tolerance_config()['profile'] == 'audit-custom'
+        with pytest.raises(RuntimeError, match='layerd_disabled'):
+            object_stage.obtain_layers(tmp_path / 'source.png', tmp_path / 'layers')
+        raise RuntimeError('verified services')
+    monkeypatch.setattr(pipeline, '_prepare_page_perception', perception)
+    with pytest.raises(RuntimeError, match='verified services'):
+        pipeline.reconstruct_page_native(tmp_path / 'source.png', tmp_path, config=cfg)
+
+
+def test_audit_p1_web_blank_reset_and_external_daemon(clean_config, monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from product import app as app_module
+    monkeypatch.setattr(app_module, 'ROOT', tmp_path)
+    for key in ('OPENAI_API_KEY', 'OPENAI_API_KEYS', 'IMAGE2PPT_AGENT_API_KEY'):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv('IMAGE2PPT_OPENCODE_URL', 'http://localhost:4096')
+    app = app_module.create_app(tmp_path / 'jobs', 't' * 32, run_worker=False)
+    headers = {'Authorization': 'Bearer ' + 't' * 32}
+    with TestClient(app) as client:
+        assert client.post('/api/provider-key', headers=headers, json={'provider': 'openai',
+            'key': 'web-private-key', 'base_url': 'https://old.example/v1', 'model': 'old-model'}).status_code == 200
+        assert client.get('/api/health', headers=headers).json()['opencode_runtime_configured'] is False
+        assert client.post('/api/provider-key', headers=headers, json={'provider': 'openai',
+            'key': 'web-private-key', 'base_url': '', 'model': ''}).status_code == 200
+        cfg = app.state.runtime_store.config()
+        assert cfg.providers['openai'].base_url == 'https://api.openai.com/v1'
+        assert cfg.providers['openai'].default_model == 'gpt-4.1'
+        monkeypatch.setenv('OPENAI_API_KEY', 'daemon-private-key')
+        assert client.get('/api/health', headers=headers).json()['opencode_runtime_configured'] is True
+
+
+@pytest.mark.parametrize('independent', [False, True])
+def test_audit_p1_pipeline_without_go_key(clean_config, monkeypatch, tmp_path, independent):
+    from product import parallel_pipeline, parallel_config, parallel_provider, fonts
+    from product.runtime import provider
+    from product.recovery import product_pipeline
+    monkeypatch.delenv('OPENCODE_GO_API_KEY', raising=False)
+    monkeypatch.setenv('IMAGE2PPT_PARALLEL_CACHE', str(tmp_path / 'cache'))
+    monkeypatch.setattr(parallel_config, 'configure', lambda: None)
+    monkeypatch.setattr(provider, 'has_independent_vlm_reviewer', lambda job: independent)
+    chosen = []
+    monkeypatch.setattr(provider, 'review_actor', lambda *a: chosen.append('independent') or ('openai', 'review-model', object()))
+    monkeypatch.setattr(product_pipeline, 'UnavailableReviewer', lambda: chosen.append('unavailable') or object())
+    monkeypatch.setattr(parallel_provider, 'Reviewer', lambda *a: pytest.fail('Go reviewer constructed without key'))
+    def stop(*args):
+        raise RuntimeError('reviewer selected')
+    monkeypatch.setattr(fonts, 'font_manifest', stop)
+    job = tmp_path / 'job'
+    job.mkdir()
+    (job / 'request.json').write_text(json.dumps({'sources': [], 'agent_inference_provider': 'openai'}))
+    with pytest.raises(RuntimeError, match='reviewer selected'):
+        parallel_pipeline.run(job, provider=object())
+    assert chosen == ['independent' if independent else 'unavailable']
+
+
+def test_audit_service_urls_reach_transports(clean_config, monkeypatch, tmp_path):
+    from product import object_stage, layout_evidence
+    cfg = clean_config
+    cfg.services.layerd.url = 'http://layerd.example:1234'
+    cfg.services.pp_doclayout.url = 'http://layout.example:2345'
+    monkeypatch.setenv('LAYERD_TOKEN_FILE', str(tmp_path / 'token'))
+    def run(args, **kwargs):
+        assert args[args.index('--url') + 1] == cfg.services.layerd.url
+        raise RuntimeError('transport checked')
+    monkeypatch.setattr(object_stage.subprocess, 'run', run)
+    class Response:
+        def raise_for_status(self): pass
+        def json(self): return {'status': 'checked'}
+    def post(url, **kwargs):
+        assert url == cfg.services.pp_doclayout.url + '/detect'
+        return Response()
+    monkeypatch.setattr(layout_evidence.httpx, 'post', post)
+    with config_scope(cfg):
+        with pytest.raises(RuntimeError, match='transport checked'):
+            object_stage.obtain_layers(tmp_path / 'source.png', tmp_path / 'layers')
+        assert layout_evidence._detect_http({'path': 'source.png'}, layout_evidence._config()) == {'status': 'checked'}
+
+
+def test_audit_short_header_secret_does_not_corrupt_config(clean_config):
+    clean_config.providers['openai'].headers = {'X-Token': '1'}
+    report = clean_config.redacted_dict()
+    assert report['providers']['openai']['headers']['X-Token'] == secret_fingerprint('1')
+    assert report['synthesis']['max_svg_single_retries'] == 3
+
+
+def test_audit_request_provider_does_not_inherit_other_model(clean_config, monkeypatch, tmp_path):
+    from product.runtime.provider import planning_actor
+    monkeypatch.setenv('IMAGE2PPT_AGENT_PROVIDER', 'moma')
+    monkeypatch.setenv('IMAGE2PPT_AGENT_MODEL', 'moma-model')
+    monkeypatch.setenv('OPENAI_API_KEY', 'openai-private-key')
+    (tmp_path / 'request.json').write_text(json.dumps({'agent_inference_provider': 'openai'}))
+    actor = planning_actor(tmp_path)
+    assert actor.model == 'gpt-4.1' and actor.keys == ['openai-private-key']

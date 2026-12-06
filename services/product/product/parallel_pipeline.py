@@ -58,11 +58,17 @@ def run(job,*,provider=None,review_provider=None,compiler=None,fonts=None,progre
     from .parallel_provider import Planner,Reviewer
     provider=provider or Planner(settings())
     if review_provider is None and not prepare_only:
-        try:review_provider=Reviewer(job)
-        except RuntimeError:
-            if not candidate_engine.startswith('r12-'):raise
-            from .recovery.product_pipeline import UnavailableReviewer
-            review_provider=UnavailableReviewer()
+        from .runtime.provider import has_independent_vlm_reviewer, review_actor
+        from .recovery.product_pipeline import UnavailableReviewer
+        if not os.environ.get('OPENCODE_GO_API_KEY'):
+            review_provider = review_actor(job, job.name)[2] if has_independent_vlm_reviewer(job) else UnavailableReviewer()
+        else:
+            try:
+                review_provider = Reviewer(job)
+            except RuntimeError:
+                if not candidate_engine.startswith('r12-'):
+                    raise
+                review_provider = UnavailableReviewer()
     compiler=compiler or compile_pages;fonts=fonts or font_manifest([]);write(job/'fonts.json',fonts)
     if candidate_engine.startswith('r12-') and request.get('regional_strategy','adaptive')=='adaptive':
         from .recovery.adaptive_policy import AdaptiveBudget,BudgetedActor

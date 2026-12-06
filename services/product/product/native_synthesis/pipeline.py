@@ -881,7 +881,7 @@ def _prepare_page_perception(source_path, work_dir, *, fonts_data=None, ocr_data
         except Exception:
             layer_dir = None
 
-    if not precomputed and layout_data is None:
+    if current_config().services.pp_doclayout.enabled and not precomputed and layout_data is None:
         try:
             if layout_evidence.available():
                 layout_data = layout_evidence.detect(snap, cache_dir)
@@ -929,7 +929,7 @@ def reconstruct_page_native(
     pre_blueprint_receipt: dict | None = None,
 ) -> dict:
     """Run Stages 0–4 & 6 on one slide image with immutable `pass1/` snapshots."""
-    cfg = load_config(config) if config is not None else current_config()
+    cfg = config if isinstance(config, Image2PPTConfig) else (load_config(config) if config is not None else current_config())
     if use_matting is _UNSET:
         use_matting = cfg.synthesis.use_matting
     with config_scope(cfg):
@@ -1626,7 +1626,7 @@ def reconstruct_deck_native(
     job=None,
 ) -> dict:
     """Reconstruct a multi-slide deck end-to-end with upfront master clustering and Stage 5 closed-loop rollback."""
-    cfg = load_config(config) if config is not None else current_config()
+    cfg = config if isinstance(config, Image2PPTConfig) else (load_config(config) if config is not None else current_config())
     if canonical_16_9 is _UNSET:
         canonical_16_9 = cfg.synthesis.canonical_canvas
     if run_vlm_review is _UNSET:
@@ -1635,8 +1635,6 @@ def reconstruct_deck_native(
         use_matting = cfg.synthesis.use_matting
     if fit_spacing is _UNSET:
         fit_spacing = cfg.synthesis.fit_spacing
-    if max_office_renders is None and (config is not None or active_config.get() is not None):
-        max_office_renders = cfg.synthesis.max_office_renders
     with config_scope(cfg):
         out_root = Path(output_dir).resolve()
         out_root.mkdir(parents=True, exist_ok=True)
@@ -1739,7 +1737,7 @@ def reconstruct_deck_native(
         )
         draft_lines = _office_text_layouts(draft_renders, draft_render_backend, draft_comp['pptx'], page_results)
 
-        total_budget = 3 if max_office_renders is None else max_office_renders
+        total_budget = cfg.synthesis.max_office_renders if max_office_renders is None else max_office_renders
         if not isinstance(total_budget, int) or total_budget < 0:
             raise ValueError('max_office_renders must be a nonnegative integer')
         pre_ledger = {'candidate_renders': 0, 'final_verify_renders': 0}

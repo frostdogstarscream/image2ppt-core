@@ -68,7 +68,12 @@ def _load_cached(path_str: str, mtime_ns: int) -> dict:
 
 
 def load_tolerance_config(path: str | Path | None = None) -> dict:
-    cfg_path = Path(path or os.environ.get('IMAGE2PPT_TOLERANCE_CONFIG') or DEFAULT_CONFIG_PATH)
+    from .config import active_config, current_config
+    configured = current_config().synthesis.fidelity_tolerance_path
+    selected = path or (configured if active_config.get() is not None else os.environ.get('IMAGE2PPT_TOLERANCE_CONFIG') or configured)
+    cfg_path = Path(selected)
+    if not cfg_path.is_absolute():
+        cfg_path = ROOT / cfg_path
     if not cfg_path.is_file():
         return _deep_merge(DEFAULT_TOLERANCE, {})
     return _load_cached(str(cfg_path.resolve()), cfg_path.stat().st_mtime_ns)

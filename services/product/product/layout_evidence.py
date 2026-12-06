@@ -16,6 +16,7 @@ import subprocess
 
 import httpx
 
+from .config import current_config
 from .materialize import digest, write
 from .parallel_config import ROOT
 from .parallel_store import key
@@ -32,11 +33,12 @@ def _config() -> dict:
     if file.is_file():
         cfg = json.loads(file.read_text(encoding='utf-8')).get('layout', {}) or {}
     python = os.environ.get('IMAGE2PPT_LAYOUT_PYTHON') or cfg.get('python')
-    url = os.environ.get('IMAGE2PPT_LAYOUT_URL') or cfg.get('url') or ''
-    return {'python': python, 'url': str(url).strip().rstrip('/'),
+    service = current_config().services.pp_doclayout
+    url = service.url
+    return {'enabled': service.enabled, 'python': python, 'url': str(url).strip().rstrip('/'),
             'model': cfg.get('model', 'PP-DocLayoutV3'), 'device': cfg.get('device', 'cpu'),
             'cache_home': cfg.get('cache_home') or os.environ.get('PADDLE_PDX_CACHE_HOME'),
-            'timeout': int(cfg.get('timeout_seconds', 300))}
+            'timeout': service.timeout_s}
 
 
 def _cli_available(cfg: dict) -> bool:
@@ -53,6 +55,8 @@ def _http_healthy(url: str) -> bool:
 
 def available() -> bool:
     cfg = _config()
+    if not cfg['enabled']:
+        return False
     if _cli_available(cfg):
         return True
     return bool(cfg['url']) and _http_healthy(cfg['url'])

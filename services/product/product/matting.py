@@ -39,14 +39,17 @@ STD = np.array([0.229, 0.224, 0.225], np.float32)
 
 
 def _config() -> dict:
+    from .config import current_config
+    service = current_config().services.rmbg_matting
     cfg = {}
     file = ROOT / '.runtime/parallel-services.json'
     if file.is_file():
         cfg = json.loads(file.read_text(encoding='utf-8')).get('matting', {}) or {}
     return {
-        'python': os.environ.get('IMAGE2PPT_MATTING_PYTHON') or cfg.get('python'),
-        'python_path': os.environ.get('IMAGE2PPT_MATTING_PYTHONPATH') or cfg.get('python_path'),
-        'model': os.environ.get('IMAGE2PPT_MATTING_MODEL') or cfg.get('model'),
+        'enabled': service.enabled,
+        'python': service.python_bin or cfg.get('python'),
+        'python_path': service.pythonpath or cfg.get('python_path'),
+        'model': service.model_dir or cfg.get('model'),
         'sha256': cfg.get('sha256'),
         'empty_cache': bool(cfg.get('empty_cache', False)),
         'local_gpu_lease': cfg.get('local_gpu_lease'),
@@ -72,7 +75,7 @@ def _can_run_in_process(is_pt_dir: bool, python_path: str | None) -> bool:
 
 def available() -> bool:
     cfg = _config()
-    if not cfg['model'] or not WORKER.is_file():
+    if not cfg['enabled'] or not cfg['model'] or not WORKER.is_file():
         return False
     model_path = Path(cfg['model'])
     if _model_weights_file(model_path) is None:
@@ -131,6 +134,8 @@ def _gpu_lease(cfg: dict):
 
 def predict_alpha(crop: np.ndarray, *, size: int = 1024) -> np.ndarray:
     cfg = _config()
+    if not cfg['enabled']:
+        raise RuntimeError('matting_disabled')
     model_str = cfg['model']
     if not model_str:
         raise ValueError('matting model missing')

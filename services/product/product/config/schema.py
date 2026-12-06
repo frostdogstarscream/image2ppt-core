@@ -1,21 +1,44 @@
 """Typed job-local configuration, with credentials kept as SecretStr values."""
 from __future__ import annotations
 
+import ipaddress
+import re
 from typing import Literal
 from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 
 def validate_provider_base_url(url: str, *, allow_http: bool = False) -> str:
-    url = url.strip().rstrip('/')
-    parsed = urlsplit(url)
-    if (parsed.scheme not in (('https', 'http') if allow_http else ('https',))
-            or not parsed.hostname or parsed.username is not None or parsed.password is not None
-            or parsed.query or parsed.fragment
-            or parsed.hostname.lower().rstrip('.') in
-            ('169.254.169.254', 'fd00:ec2::254', 'metadata.google.internal')):
+    url = url.strip(' ')
+    if any(ord(char) <= 32 or ord(char) >= 127 for char in url):
         raise ValueError('Invalid provider endpoint')
+    url = url.rstrip('/')
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port
+        host = (parsed.hostname or '').lower().rstrip('.')
+    except ValueError:
+        raise ValueError('Invalid provider endpoint') from None
+    if (parsed.scheme not in (('https', 'http') if allow_http else ('https',))
+            or not host or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment or host == 'metadata.google.internal'):
+        raise ValueError('Invalid provider endpoint')
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # Reject legacy inet_aton decimal, hex and octal spellings, including
+        # shortened numeric hosts, instead of letting a resolver reinterpret them.
+        if (re.fullmatch(r'[0-9.xXoO]+', host)
+                or re.fullmatch(r'(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:\.(?:0[xX][0-9a-fA-F]+|[0-9]+))*', host)):
+            raise ValueError('Invalid provider endpoint')
+    else:
+        address = getattr(address, 'ipv4_mapped', None) or address
+        if (address.is_link_local or address.is_unspecified or address.is_multicast
+                or address in (ipaddress.ip_address('fd00:ec2::254'), ipaddress.ip_address('100.100.100.200'))
+                or not allow_http and (address.is_loopback or address.is_private)):
+            raise ValueError('Invalid provider endpoint')
     return url
+
 
 
 class ProviderProfile(BaseModel):
@@ -118,35 +141,50 @@ class Image2PPTConfig(BaseModel):
         return self
 
     def all_raw_secrets(self) -> list[str]:
-        return [key for profile in self.providers.values() for key in profile.raw_keys() if key]
+        return [key for profile in self.providers.values() for key in [*profile.raw_keys(), *profile.headers.values()] if key]
 
     def redacted_dict(self) -> dict:
         from .redact import secret_fingerprint, redact_secrets
-        import json
-        data = self.model_dump(mode='json')
+        secrets = self.all_raw_secrets()
+        def redact_value(value):
+            if isinstance(value, str):
+                return redact_secrets(value, secrets)
+            if isinstance(value, dict):
+                return {key: redact_value(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [redact_value(item) for item in value]
+            return value
+        # Redact values before serialization so short header secrets cannot
+        # turn numeric JSON values into invalid JSON or damage fingerprints.
+        data = redact_value(self.model_dump(mode='json'))
         for name, profile in self.providers.items():
+            data['providers'][name]['headers'] = {key: secret_fingerprint(value) for key, value in profile.headers.items() if value}
             data['providers'][name]['api_keys'] = {'count': len(profile.api_keys),
                 'fingerprints': [secret_fingerprint(key) for key in profile.raw_keys()]}
-        return json.loads(redact_secrets(json.dumps(data), self.all_raw_secrets()))
+        return data
 
     @classmethod
     def from_worker_spec(cls, spec: dict, base: Image2PPTConfig | None = None):
         from .loader import load_config
         data = (base or load_config()).model_dump()
-        model = spec.get('modelConfig', {})
+        model = spec.get('modelConfig') or {}
+        if model.get('allowHttpCustomBaseUrl') is not None:
+            data['services']['allow_http_custom_base_url'] = model['allowHttpCustomBaseUrl']
         for prefix, roles in (('vision', ('blueprint', 'crop_review')), ('review', ('review',))):
-            if not any(key.startswith(prefix) for key in model) and prefix + 'Keys' not in spec:
+            if not spec.get(prefix + 'Keys') and not any(model.get(prefix + suffix) is not None for suffix in ('Provider', 'Model', 'BaseUrl')):
                 continue
-            provider = model.get(prefix + 'Provider', 'moma')
+            if prefix == 'review' and not spec.get('reviewKeys') and not model.get('reviewModel') and not model.get('reviewProvider'):
+                continue
+            provider = model.get(prefix + 'Provider') or 'moma'
             profile = dict(data['providers'].get(provider, ProviderProfile().model_dump()))
-            if prefix + 'BaseUrl' in model:
+            if model.get(prefix + 'BaseUrl'):
                 profile['base_url'] = model[prefix + 'BaseUrl']
-            if prefix + 'Keys' in spec:
+            if spec.get(prefix + 'Keys') is not None:
                 profile['api_keys'] = [entry['apiKey'] if isinstance(entry, dict) else entry
                                        for entry in spec[prefix + 'Keys']]
-            if 'visionTimeoutSec' in model:
+            if model.get('visionTimeoutSec') is not None:
                 profile['timeout_s'] = model['visionTimeoutSec']
-            if 'thinkingEnabled' in model and not model['thinkingEnabled']:
+            if model.get('thinkingEnabled') is False:
                 profile['thinking_mode'] = 'none'
             # Keep independently supplied review credentials isolated even on the same provider.
             profile_name = provider
@@ -154,18 +192,18 @@ class Image2PPTConfig(BaseModel):
                 profile_name = provider + '_review'
             data['providers'][profile_name] = profile
             for role in roles:
-                data['models'][role] = {'provider': profile_name, 'model': model.get(prefix + 'Model', '')}
+                data['models'][role] = {'provider': profile_name, 'model': model.get(prefix + 'Model') or ''}
         for external, internal in {
             'runVlmReview': 'run_vlm_review', 'useMatting': 'use_matting', 'fitSpacing': 'fit_spacing',
             'maxOfficeRenders': 'max_office_renders', 'maxSvgCandidates': 'max_svg_candidates',
             'maxSvgSingleRetries': 'max_svg_single_retries', 'svgSingleMaxTokens': 'svg_single_max_tokens',
         }.items():
-            if external in model:
+            if model.get(external) is not None:
                 data['synthesis'][internal] = model[external]
-        if 'vlmConcurrency' in model:
+        if model.get('vlmConcurrency') is not None:
             data['models']['vlm_concurrency'] = model['vlmConcurrency']
         for external, internal in {'layerdUrl': 'layerd', 'unlimitedSvgUrl': 'unlimited_svg',
                                   'bigLamaUrl': 'big_lama', 'doclayoutUrl': 'pp_doclayout'}.items():
-            if external in model:
+            if model.get(external) is not None:
                 data['services'][internal]['url'] = model[external]
         return cls.model_validate(data)

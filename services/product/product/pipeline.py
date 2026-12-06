@@ -48,8 +48,8 @@ def settings():
         except (OSError,RuntimeError,ValueError):
             pass
     cfg.require_key()
-    if not cfg.base_url.startswith('https://'):
-        raise PipelineError('model_endpoint_requires_https')
+    from .config import current_config, validate_provider_base_url
+    validate_provider_base_url(cfg.base_url, allow_http=current_config().services.allow_http_custom_base_url)
     return replace(cfg,transport_attempts=1,max_attempts=1)
 
 

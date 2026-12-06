@@ -32,22 +32,30 @@ def prepare_workspace(job):
     permissions = [{'action': '*', 'resource': '*', 'effect': 'deny'},
                    {'action': 'image2ppt_*', 'resource': '*', 'effect': 'allow'},
                    {'action': 'skill', 'resource': 'image2ppt-runtime', 'effect': 'allow'}]
-    provider_names = {'opencode_go': 'OpenCode Go', 'deepseek': 'DeepSeek', 'moma': 'MoMA'}
+    from ..config import current_config
+    provider_names = {'moma': 'MoMA', 'deepseek': 'DeepSeek', 'opencode_go': 'OpenCode Go',
+        'openai': 'OpenAI', 'dashscope': 'DashScope', 'openrouter': 'OpenRouter',
+        'gemini_openai': 'Google Gemini', 'custom': 'Custom OpenAI-compatible'}
     provider_envs = {
-        'deepseek': ['DEEPSEEK_API_KEY', 'IMAGE2PPT_AGENT_API_KEY'],
         'moma': ['MOMA_API_KEY', 'PLANNER_API_KEY', 'IMAGE2PPT_AGENT_API_KEY'],
-        'opencode_go': ['IMAGE2PPT_AGENT_API_KEY', 'OPENCODE_GO_API_KEY', 'PLANNER_API_KEY'],
+        'deepseek': ['DEEPSEEK_API_KEY', 'IMAGE2PPT_AGENT_API_KEY'],
+        'opencode_go': ['OPENCODE_GO_API_KEY', 'IMAGE2PPT_AGENT_API_KEY'],
+        'openai': ['OPENAI_API_KEY', 'IMAGE2PPT_AGENT_API_KEY'],
+        'dashscope': ['DASHSCOPE_API_KEY', 'IMAGE2PPT_AGENT_API_KEY'],
+        'openrouter': ['OPENROUTER_API_KEY', 'IMAGE2PPT_AGENT_API_KEY'],
+        'gemini_openai': ['GEMINI_API_KEY', 'IMAGE2PPT_AGENT_API_KEY'],
+        'custom': ['CUSTOM_VLM_API_KEY', 'IMAGE2PPT_AGENT_API_KEY'],
     }
-    agent_thinking = bool(request.get('agent_thinking', False))
-    provider_body = (
-        {'thinking': {'type': 'enabled' if agent_thinking else 'disabled'}}
-        if selected_provider == 'deepseek'
-        else {'enable_thinking': agent_thinking}
-    )
+    thinking_mode = current_config().providers[selected_provider].thinking_mode
+    provider_body = {}
+    if thinking_mode == 'thinking':
+        provider_body = {'thinking': {'type': 'disabled'}}
+    elif thinking_mode == 'enable_thinking':
+        provider_body = {'enable_thinking': False}
     configuration = {
         '$schema': 'https://opencode.ai/config.json', 'default_agent': 'image2ppt-runtime',
-        'providers': {identity: {'name': 'Image2PPT ' + provider_names.get(selected_provider, 'MoMA'),
-            'env': provider_envs.get(selected_provider, ['MOMA_API_KEY', 'PLANNER_API_KEY', 'IMAGE2PPT_AGENT_API_KEY']),
+        'providers': {identity: {'name': 'Image2PPT ' + provider_names[selected_provider],
+            'env': provider_envs[selected_provider],
             'package': '@opencode/ai/providers/openai-compatible',
             'settings': {'baseURL': cfg.base_url},
             'headers':{'User-Agent':'image2ppt-opencode-runtime/1.0','x-opencode-session':job.name},

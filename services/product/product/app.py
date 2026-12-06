@@ -234,10 +234,14 @@ def create_app(root=None, token=None, run_worker=True):
             with self.lock:
                 profile = self.overrides['providers'].setdefault(provider, {})
                 profile['api_keys'] = list(keys)
-                if base_url is not None:
+                if base_url:
                     profile['base_url'] = base_url
-                if model is not None:
+                else:
+                    profile.pop('base_url', None)
+                if model:
                     profile['default_model'] = model
+                else:
+                    profile.pop('default_model', None)
                 chosen_model = model or profile.get('default_model', '')
                 for role in ('agent', 'blueprint', 'crop_review'):
                     self.overrides['models'][role] = {'provider': provider, 'model': chosen_model}
@@ -338,13 +342,18 @@ def create_app(root=None, token=None, run_worker=True):
         ready = bool(profile.raw_keys() and profile.base_url)
         configured = {name: bool(item.raw_keys() and item.base_url) for name, item in cfg.providers.items()}
         review = cfg.models.review
+        ambient_key = os.environ.get(runtime_store.prefixes[provider] + '_API_KEY') or os.environ.get(runtime_store.prefixes[provider] + '_API_KEYS')
+        if os.environ.get('IMAGE2PPT_AGENT_PROVIDER', 'moma') == provider:
+            ambient_key = ambient_key or os.environ.get('IMAGE2PPT_AGENT_API_KEY')
+        if provider == 'moma' and (not os.environ.get('PLANNER_BASE_URL') or 'moma.cmecloud.cn' in os.environ.get('PLANNER_BASE_URL', '')):
+            ambient_key = ambient_key or os.environ.get('PLANNER_API_KEY')
         return {'model_ready': ready, 'agent_inference_provider': provider,
             'agent_model': cfg.models.agent.model or profile.default_model,
             'providers': configured, **{name + '_configured': value for name, value in configured.items()},
             'moma_key_count': len(cfg.providers['moma'].api_keys),
             'review_provider': review.provider if review else None,
             'review_model': review.model if review else None,
-            'opencode_runtime_configured': ready and bool(os.environ.get('IMAGE2PPT_OPENCODE_URL')),
+            'opencode_runtime_configured': bool(ambient_key and os.environ.get('IMAGE2PPT_OPENCODE_URL')),
             'max_pages': 12, 'opencode_max_pages': 32, 'max_calls_per_page': None,
             'independent_worker': True, 'italic_difference_ignored': True}
 
@@ -362,7 +371,7 @@ def create_app(root=None, token=None, run_worker=True):
                 keys = [key.strip() for key in re.split(r'[,\r\n]+', keys) if key.strip()]
             if not isinstance(keys, list) or not keys or not all(valid_secret(key) for key in keys):
                 raise ValueError()
-            model = data.get('model')
+            model = data.get('model') or None
             review_provider = data.get('review_provider')
             review_model = data.get('review_model')
             review_key = data.get('review_key')
@@ -375,14 +384,14 @@ def create_app(root=None, token=None, run_worker=True):
                     raise ValueError()
         except (ValueError, AttributeError, TypeError):
             raise HTTPException(422, 'Invalid provider configuration') from None
-        base_url = data.get('base_url')
+        base_url = data.get('base_url') or None
         if base_url is not None:
             try:
                 base_url = validate_provider_base_url(base_url,
                     allow_http=load_config().services.allow_http_custom_base_url)
             except (ValueError, TypeError, AttributeError):
                 raise HTTPException(422, '无效或不安全的 Base URL') from None
-        if provider == 'custom' and not (base_url or runtime_store.config().providers['custom'].base_url):
+        if provider == 'custom' and not (base_url or load_config().providers['custom'].base_url):
             raise HTTPException(422, '无效或不安全的 Base URL')
         runtime_store.configure(provider, list(dict.fromkeys(keys)), base_url, model,
             review_provider, review_model, review_key)

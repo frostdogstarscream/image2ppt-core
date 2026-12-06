@@ -1,12 +1,16 @@
 """Central credential redaction for configuration and runtime errors."""
 import hashlib
+import json
 import os
 import re
 from typing import Iterable
 
-SECRET_ENV_VARS = ('MOMA_API_KEY', 'MOMA_API_KEYS', 'MOMA_API_KEY_BACKUP', 'MOMA_API_KEY_2',
-    'DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'DASHSCOPE_API_KEY', 'OPENROUTER_API_KEY',
-    'GEMINI_API_KEY', 'OPENCODE_GO_API_KEY', 'PLANNER_API_KEY', 'IMAGE2PPT_AGENT_API_KEY', 'CUSTOM_VLM_API_KEY')
+SECRET_ENV_VARS = tuple(prefix + suffix for prefix in (
+    'MOMA', 'DEEPSEEK', 'OPENCODE_GO', 'OPENAI', 'DASHSCOPE', 'OPENROUTER', 'GEMINI', 'CUSTOM_VLM')
+    for suffix in ('_API_KEY', '_API_KEYS')) + (
+    'MOMA_API_KEY_BACKUP', 'MOMA_API_KEY_2', 'PLANNER_API_KEY', 'IMAGE2PPT_AGENT_API_KEY',
+    'VISION_LLM_API_KEY', 'VISION_LAYER_API_KEY', 'IMAGE2PPT_OPENCODE_PASSWORD', 'OPENCODE_PASSWORD',
+    'OPENCODE_SERVER_PASSWORD', 'IMAGE2PPT_PRODUCT_TOKEN', 'IMAGE2PPT_OFFICE_WORKER_TOKEN')
 
 
 def secret_fingerprint(secret: str) -> str:
@@ -24,6 +28,8 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
         secrets.extend(pool.secrets)
     for name in SECRET_ENV_VARS:
         secrets.extend(re.split(r'[,;\r\n]+', os.environ.get(name, '')))
-    for secret in sorted(set(filter(None, secrets)), key=len, reverse=True):
+    variants = {variant for secret in secrets if secret
+                for variant in (secret, json.dumps(secret)[1:-1])}
+    for secret in sorted(variants, key=len, reverse=True):
         text = text.replace(secret, '[REDACTED]')
     return text

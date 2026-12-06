@@ -39,7 +39,7 @@ MOMA_BASE_URL = 'https://moma.cmecloud.cn/v1'
 DEFAULT_MOMA_MODEL = 'qwen/qwen3.8-max'
 SUPPORTED_PROVIDERS = ('opencode_go', 'deepseek', 'moma', 'openai', 'dashscope', 'openrouter', 'gemini_openai', 'custom')
 
-from ..config import active_config, load_config, resolve_role_spec, redact_secrets
+from ..config import active_config, load_config, resolve_role_spec, redact_secrets, validate_provider_base_url
 
 
 def _dedupe_nonempty(values: list[str]) -> list[str]:
@@ -109,7 +109,8 @@ def all_secret_env_values() -> list[str]:
         candidates.extend(part.strip() for part in re.split(r'[,;\r\n]+', multi) if part.strip())
     from ..config.redact import SECRET_ENV_VARS
     from ..native_worker.key_pool_adapter import active_pool
-    candidates.extend(os.environ.get(name, '') for name in SECRET_ENV_VARS if name != 'MOMA_API_KEYS')
+    for name in SECRET_ENV_VARS:
+        candidates.extend(re.split(r'[,;\r\n]+', os.environ.get(name, '')))
     if active_config.get() is not None:
         candidates.extend(active_config.get().all_raw_secrets())
     if active_pool.get() is not None:
@@ -134,11 +135,17 @@ def _configured_spec(role, job=None):
         cfg = load_config()
         binding = getattr(cfg.models, 'blueprint' if role == 'vision' else role)
         selected = selected or (binding.provider if binding is not None else '')
-        if selected not in SUPPORTED_PROVIDERS[3:]:
+        request = _read_request(job)
+        req_base = request.get('agent_base_url') if role == 'agent' else None
+        if selected not in SUPPORTED_PROVIDERS[3:] and not req_base:
             return None
         if role == 'agent' and _read_request(job):
+            previous_provider = cfg.models.agent.provider
             cfg.models.agent.provider = selected
-            cfg.models.agent.model = _read_request(job).get('agent_model') or cfg.models.agent.model
+            cfg.models.agent.model = request.get('agent_model') or (cfg.models.agent.model if previous_provider == selected else '')
+            if req_base:
+                cfg.providers[selected].base_url = validate_provider_base_url(req_base,
+                    allow_http=cfg.services.allow_http_custom_base_url)
     return resolve_role_spec(cfg, role)
 
 
@@ -211,9 +218,7 @@ def configure_model(job=None):
 def provider_id(provider):
     if provider == 'opencode_go':
         return 'image2ppt-go'
-    if provider == 'deepseek':
-        return 'image2ppt-deepseek'
-    return 'image2ppt-moma'
+    return f"image2ppt-{provider.replace('_', '-')}"
 
 
 def _strip_code_fence(text: str) -> str:
@@ -236,11 +241,12 @@ class VisionUnavailable(RuntimeError):
 def format_vlm_error(exc: Exception) -> str:
     """Format a secret-redacted error summary safe to persist in JSON artifacts."""
     cls_name = type(exc).__name__
-    msg = redact_secrets(str(exc or ''))[:200]
+    secrets = all_secret_env_values()
+    msg = redact_secrets(str(exc or ''), secrets)[:200]
     detail = getattr(exc, 'transport_detail', '')
     combined = f'{cls_name}: {msg}' if msg else cls_name
     if detail:
-        combined = f'{combined} | {redact_secrets(str(detail))[:200]}'
+        combined = f'{combined} | {redact_secrets(str(detail), secrets)[:200]}'
     for secret in all_secret_env_values():
         if secret and secret in combined:
             combined = combined.replace(secret, '***REDACTED***')
@@ -614,6 +620,12 @@ def vision_actor(job=None, *, role='vision') -> OpenAICompatReviewer:
 
 
 def planning_actor(job):
+    from ..native_worker.key_pool_adapter import active_pool
+    if active_pool.get() is not None:
+        return active_pool.get().actor('vision')
+    spec = _configured_spec('agent', job)
+    if spec is not None:
+        return _configured_actor(spec, Path(job).name if job is not None else 'agent')
     from ..parallel_provider import Planner, Reviewer
     from ..go_provider import GoProvider
     selected, cfg = configure_model(job)
