@@ -35,6 +35,22 @@ def test_module_size_limits():
         assert len(path.read_text(encoding='utf-8').splitlines()) <= 750, path
     for name in ('asset_cutout', 'svg_vectorizer'):
         assert len((ROOT / f'{name}.py').read_text(encoding='utf-8').splitlines()) <= 80
+    packages = {
+        'canvas': {'footprint', 'donor_and_layerd', 'plane_and_lama', 'builder'},
+        'calibration': {'text_calibration', 'table_calibration', 'text_spacing', 'office_loop'},
+        'review': {'gate_checks', 'regional_evaluator', 'patch_groups', 'hybrid_merge',
+                   'auto_repairs', 'crop_vlm', 'patch_apply', 'patch_request'},
+        'emit': {'group_order', 'ir_emitter', 'compiler_bridge', 'data_graphics'},
+    }
+    for package, expected in packages.items():
+        paths = list((ROOT / package).glob('*.py'))
+        assert {path.stem for path in paths} == expected | {'__init__'}
+        for path in paths:
+            assert len(path.read_text(encoding='utf-8').splitlines()) <= 750, path
+    for name in ('clean_canvas', 'regional_gate', 'one_shot_review', 'crop_review',
+                 'synthesizer', 'compiler_bridge', 'data_graphics',
+                 'text_calibration', 'table_calibration', 'text_spacing'):
+        assert len((ROOT / f'{name}.py').read_text(encoding='utf-8').splitlines()) <= 80
 
 
 @pytest.mark.parametrize('module,names', [
@@ -81,7 +97,11 @@ def test_single_geometry_and_color_implementation():
         assert definitions[name][0].parent.name == 'core'
 
 
-@pytest.mark.parametrize('name,package', [('deck_harmonizer', 'planning'), ('layerd_surface', 'perception'), ('svg_vectorizer', 'assets')])
+@pytest.mark.parametrize('name,package', [
+    ('deck_harmonizer', 'planning'), ('layerd_surface', 'perception'), ('svg_vectorizer', 'assets'),
+    ('text_calibration', 'calibration'), ('table_calibration', 'calibration'),
+    ('text_spacing', 'calibration'), ('compiler_bridge', 'emit'), ('data_graphics', 'emit'),
+])
 def test_facade_module_identity(name, package, monkeypatch):
     facade = importlib.import_module(f'product.native_synthesis.{name}')
     implementation = importlib.import_module(f'product.native_synthesis.{package}.{name}')
@@ -140,6 +160,36 @@ def test_shared_state_and_ink_functions_keep_legacy_identity():
         assert getattr(one_shot_review, name) is getattr(ink_masks, name)
     for name in ('_clone_asset_record', 'clone_measured_state', 'normalize_asset_bundle'):
         assert getattr(regional_gate, name) is getattr(state, name)
+
+
+@pytest.mark.parametrize('facade_name,package,modules', [
+    ('clean_canvas', 'canvas', 'footprint donor_and_layerd plane_and_lama builder'),
+    ('regional_gate', 'review', 'gate_checks regional_evaluator patch_groups hybrid_merge'),
+    ('one_shot_review', 'review', 'patch_request patch_apply'),
+    ('crop_review', 'review', 'auto_repairs crop_vlm'),
+    ('synthesizer', 'emit', 'group_order ir_emitter'),
+])
+def test_m4a_facade_exports_and_patch_forwarding(facade_name, package, modules, monkeypatch):
+    facade = importlib.import_module(f'product.native_synthesis.{facade_name}')
+    for name in modules.split():
+        module = importlib.import_module(f'product.native_synthesis.{package}.{name}')
+        path = ROOT / package / f'{name}.py'
+        for node in ast.parse(path.read_text(encoding='utf-8')).body:
+            if isinstance(node, ast.FunctionDef):
+                assert getattr(facade, node.name) is getattr(module, node.name)
+    # Attribute replacement and restoration must reach the new implementation.
+    helper = 'vision_actor' if facade_name in ('one_shot_review', 'crop_review') else 'rgb_to_lab'
+    if facade_name == 'synthesizer':
+        helper = '_clamp_canvas_bbox'
+    original = getattr(facade, helper)
+    with monkeypatch.context() as patch:
+        sentinel = object()
+        patch.setattr(facade, helper, sentinel)
+        for name in modules.split():
+            module = importlib.import_module(f'product.native_synthesis.{package}.{name}')
+            if helper in module.__all__:
+                assert getattr(module, helper) is sentinel
+    assert getattr(facade, helper) is original
 
 
 def test_asset_facade_exports_and_patch_forwarding(monkeypatch):
