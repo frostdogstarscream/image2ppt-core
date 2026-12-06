@@ -1,6 +1,15 @@
 """Phase 5A deterministic regional quality gate & Phase 5C atomic disjoint PatchGroup rollback."""
 from __future__ import annotations
 
+from .core.geometry import inter_area as _inter_area
+from .core.geometry import ioa as _ioa
+from .core.geometry import iou as _iou
+from .core.geometry import center_in as _center_in
+from .core.geometry import clip_xywh as _clip_xywh
+from .core.state import _clone_asset_record
+from .core.state import clone_measured_state
+from .core.state import normalize_asset_bundle
+
 from collections.abc import Sequence
 import copy
 from difflib import SequenceMatcher
@@ -32,136 +41,8 @@ _SLIVER_EXEMPT_ROLES = {'accent_bar', 'divider_line', 'connector_arrow', 'arrow_
 _SLIVER_EXEMPT_GEOMS = {'line', 'upArrow', 'downArrow', 'leftArrow', 'rightArrow'}
 
 
-def _inter_area(a: Sequence[float], b: Sequence[float]) -> float:
-    ix0 = max(float(a[0]), float(b[0]))
-    iy0 = max(float(a[1]), float(b[1]))
-    ix1 = min(float(a[0]) + float(a[2]), float(b[0]) + float(b[2]))
-    iy1 = min(float(a[1]) + float(a[3]), float(b[1]) + float(b[3]))
-    return max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
-
-
-def _ioa(a: Sequence[float], b: Sequence[float]) -> float:
-    inter = _inter_area(a, b)
-    if inter <= 0.0:
-        return 0.0
-    min_a = max(1.0, min(float(a[2]) * float(a[3]), float(b[2]) * float(b[3])))
-    return inter / min_a
-
-
-def _iou(a: Sequence[float], b: Sequence[float]) -> float:
-    inter = _inter_area(a, b)
-    if inter <= 0.0:
-        return 0.0
-    ua = max(1.0, float(a[2]) * float(a[3])) + max(1.0, float(b[2]) * float(b[3])) - inter
-    return inter / max(1.0, ua)
-
-
-def _center_in(inner: Sequence[float], outer: Sequence[float]) -> bool:
-    cx = float(inner[0]) + 0.5 * float(inner[2])
-    cy = float(inner[1]) + 0.5 * float(inner[3])
-    return (
-        float(outer[0]) <= cx <= float(outer[0]) + float(outer[2])
-        and float(outer[1]) <= cy <= float(outer[1]) + float(outer[3])
-    )
-
-
-def _clip_xywh(box: Sequence[float], w: int, h: int) -> list[float]:
-    x0 = max(0.0, min(float(max(0, w - 1)), float(box[0])))
-    y0 = max(0.0, min(float(max(0, h - 1)), float(box[1])))
-    x1 = min(float(w), max(x0 + 1.0, float(box[0]) + float(box[2])))
-    y1 = min(float(h), max(y0 + 1.0, float(box[1]) + float(box[3])))
-    return [round(x0, 2), round(y0, 2), round(max(1.0, x1 - x0), 2), round(max(1.0, y1 - y0), 2)]
-
-
 def _norm_text(t: str) -> str:
     return re.sub(r'\s+', '', t or '')
-
-
-def _clone_asset_record(rec: dict) -> dict:
-    out = {}
-    for k, v in rec.items():
-        if k == 'shape' and hasattr(v, 'model_copy'):
-            out[k] = v.model_copy(deep=True)
-        elif isinstance(v, (dict, list, set)):
-            out[k] = copy.deepcopy(v)
-        else:
-            out[k] = v
-    return out
-
-
-def clone_measured_state(measured: dict) -> dict:
-    """Deep-clone mutable solver fields without duplicating large read-only Stage-0 boolean masks."""
-    out: dict = {}
-    for k, v in measured.items():
-        if k in ('masks', 'ink_masks') and isinstance(v, dict):
-            out[k] = dict(v)
-        elif k == 'blueprint' and isinstance(v, NativeSlideBlueprint):
-            out[k] = v.model_copy(deep=True)
-        elif k == 'anchor_pack' and isinstance(v, CVAnchorPack):
-            out[k] = v.model_copy(deep=True)
-        elif k == '_asset_bundle' and isinstance(v, AssetBundle):
-            out[k] = AssetBundle(
-                assets=[_clone_asset_record(a) for a in v.assets],
-                preserved_shell_shape_ids=list(v.preserved_shell_shape_ids),
-                suppressed_shape_ids=list(v.suppressed_shape_ids),
-                suppressed_text_ids=list(v.suppressed_text_ids),
-                discovered_dividers=[d.model_copy(deep=True) for d in v.discovered_dividers],
-            )
-        elif k == 'extracted_assets' and isinstance(v, list):
-            out[k] = [_clone_asset_record(a) if isinstance(a, dict) else copy.deepcopy(v) for a in v]
-        elif hasattr(v, 'model_copy'):
-            out[k] = v.model_copy(deep=True)
-        elif isinstance(v, np.ndarray):
-            out[k] = v
-        else:
-            out[k] = copy.deepcopy(v)
-    return out
-
-
-def normalize_asset_bundle(
-    asset_bundle: AssetBundle | dict | list[dict] | None,
-    measured: dict | None = None,
-) -> AssetBundle:
-    """Coerce `AssetBundle | dict | list[dict] | None` into a canonical `AssetBundle`."""
-    cand = asset_bundle
-    if cand is None and isinstance(measured, dict):
-        cand = measured.get('_asset_bundle') or measured.get('extracted_assets')
-    if isinstance(cand, AssetBundle):
-        return AssetBundle(
-            assets=[_clone_asset_record(a) for a in cand.assets],
-            preserved_shell_shape_ids=list(cand.preserved_shell_shape_ids),
-            suppressed_shape_ids=list(cand.suppressed_shape_ids),
-            suppressed_text_ids=list(cand.suppressed_text_ids),
-            discovered_dividers=[
-                (d.model_copy(deep=True) if isinstance(d, NativeShapeSpec) else NativeShapeSpec.model_validate(d))
-                for d in cand.discovered_dividers
-            ],
-        )
-    measured_shells = (measured or {}).get('preserved_shell_shape_ids', ())
-    if isinstance(cand, dict):
-        divs = []
-        for d in cand.get('discovered_dividers', []) or []:
-            if isinstance(d, NativeShapeSpec):
-                divs.append(d.model_copy(deep=True))
-            elif isinstance(d, dict):
-                divs.append(NativeShapeSpec.model_validate(d))
-        return AssetBundle(
-            assets=[_clone_asset_record(a) for a in (cand.get('assets') or [])],
-            preserved_shell_shape_ids=list(cand.get('preserved_shell_shape_ids', measured_shells)),
-            suppressed_shape_ids=[
-                str(x) for x in (cand.get('suppressed_shape_ids') or cand.get('solid_fallbacks') or [])
-            ],
-            suppressed_text_ids=[
-                str(x) for x in (cand.get('suppressed_text_ids') or cand.get('suppressed_tids') or [])
-            ],
-            discovered_dividers=divs,
-        )
-    if isinstance(cand, list):
-        return AssetBundle(
-            assets=[_clone_asset_record(a) for a in cand if isinstance(a, dict)],
-            preserved_shell_shape_ids=list(measured_shells),
-        )
-    return AssetBundle(preserved_shell_shape_ids=list(measured_shells))
 
 
 def _lab_otsu_fg_bg(crop_lab: np.ndarray) -> tuple[float, float, np.ndarray]:

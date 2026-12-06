@@ -2,6 +2,9 @@
 stroke-halo scenic text erase, and full source CC + radial drop-shadow footprint erase."""
 from __future__ import annotations
 
+from .core.geometry import union_box as _union_box
+from .core.geometry import inter_area as _inter_area
+
 from collections.abc import Sequence
 import json
 import math
@@ -24,26 +27,6 @@ def _mask_bbox(mask: np.ndarray, box: Sequence[float], pad: int = 0) -> None:
     y1 = min(h, int(math.ceil(float(box[1]) + float(box[3]))) + pad)
     if x1 > x0 and y1 > y0:
         mask[y0:y1, x0:x1] = True
-
-
-def _union_box(a: Sequence[float], b: Sequence[float] | None) -> list[float]:
-    ax0, ay0, aw, ah = [float(v) for v in a[:4]]
-    if b is None or len(b) != 4:
-        return [ax0, ay0, aw, ah]
-    bx0, by0, bw, bh = [float(v) for v in b[:4]]
-    x0 = min(ax0, bx0)
-    y0 = min(ay0, by0)
-    x1 = max(ax0 + aw, bx0 + bw)
-    y1 = max(ay0 + ah, by0 + bh)
-    return [x0, y0, max(1.0, x1 - x0), max(1.0, y1 - y0)]
-
-
-def _inter_area(a: Sequence[float], b: Sequence[float]) -> float:
-    ix0 = max(float(a[0]), float(b[0]))
-    iy0 = max(float(a[1]), float(b[1]))
-    ix1 = min(float(a[0]) + float(a[2]), float(b[0]) + float(b[2]))
-    iy1 = min(float(a[1]) + float(a[3]), float(b[1]) + float(b[3]))
-    return max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
 
 
 def _lookup_mask(

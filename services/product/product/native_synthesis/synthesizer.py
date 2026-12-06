@@ -1,6 +1,11 @@
 """Stage 6 SlideIR 0.1 DAG-topological emitter synchronized with `scripts/ir.mjs` & `scripts/pptx_xml.py`."""
 from __future__ import annotations
 
+from .core.geometry import clamp_canvas_bbox as _clamp_canvas_bbox
+from .core.geometry import square_canvas_bbox as _square_canvas_bbox
+from .core.geometry import inter_area as _inter_area
+from .core.geometry import center_in as _center_in
+
 import copy
 import re
 import os
@@ -123,42 +128,6 @@ def _order_visible_text(nodes, groups, assets):
                 parent['member_ids'] = [child for member in parent['member_ids']
                     for child in (group['member_ids'] if member == group['id'] else [member])]
             groups.remove(group)
-
-
-def _clamp_canvas_bbox(bbox: list[float] | tuple[float, ...], canvas_w: int, canvas_h: int) -> list[float]:
-    w = max(1.0, float(canvas_w))
-    h = max(1.0, float(canvas_h))
-    x0 = max(0.0, min(w - 1.0, float(bbox[0])))
-    y0 = max(0.0, min(h - 1.0, float(bbox[1])))
-    bw = max(1.0, min(w - x0, float(bbox[2])))
-    bh = max(1.0, min(h - y0, float(bbox[3])))
-    return [round(x0, 2), round(y0, 2), round(bw, 2), round(bh, 2)]
-
-
-def _square_canvas_bbox(bbox: list[float] | tuple[float, ...], canvas_w: int, canvas_h: int) -> list[float]:
-    w = max(1.0, float(canvas_w))
-    h = max(1.0, float(canvas_h))
-    x0, y0, bw, bh = [float(v) for v in bbox[:4]]
-    d = max(1.0, min(w, h, round(0.5 * (bw + bh), 2)))
-    cx = x0 + 0.5 * bw
-    cy = y0 + 0.5 * bh
-    nx = max(0.0, min(w - d, cx - 0.5 * d))
-    ny = max(0.0, min(h - d, cy - 0.5 * d))
-    return [round(nx, 2), round(ny, 2), round(d, 2), round(d, 2)]
-
-
-def _inter_area(a: list[float], b: list[float]) -> float:
-    ix0 = max(float(a[0]), float(b[0]))
-    iy0 = max(float(a[1]), float(b[1]))
-    ix1 = min(float(a[0]) + float(a[2]), float(b[0]) + float(b[2]))
-    iy1 = min(float(a[1]) + float(a[3]), float(b[1]) + float(b[3]))
-    return max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
-
-
-def _center_in(inner: list[float], outer: list[float]) -> bool:
-    cx = float(inner[0]) + 0.5 * float(inner[2])
-    cy = float(inner[1]) + 0.5 * float(inner[3])
-    return float(outer[0]) <= cx <= float(outer[0]) + float(outer[2]) and float(outer[1]) <= cy <= float(outer[1]) + float(outer[3])
 
 
 def _shape_to_ir_node(shape: NativeShapeSpec, style: dict, z: int, ev_id: str, canvas_size: tuple[int, int]) -> dict:

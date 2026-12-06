@@ -1,5 +1,7 @@
 """Promote data-bearing shapes and labels to native Office objects when their ownership is unambiguous."""
 
+from .core.geometry import center_in as _center_in
+
 from pathlib import Path
 from collections import defaultdict
 from functools import lru_cache
@@ -39,12 +41,6 @@ def _extent(boxes):
     x = min(b[0] for b in boxes)
     y = min(b[1] for b in boxes)
     return [x, y, max(b[0] + b[2] for b in boxes) - x, max(b[1] + b[3] for b in boxes) - y]
-
-
-def _center_in(box, bounds):
-    x, y, w, h = box
-    a, b, c, d = bounds
-    return a <= x + w / 2 <= a + c and b <= y + h / 2 <= b + d
 
 
 def _number(text):

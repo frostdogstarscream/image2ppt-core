@@ -2,6 +2,10 @@
 and solid-core transparent PNG `<p:pic>` fallback."""
 from __future__ import annotations
 
+from .core.geometry import inter_area as _inter_area_box
+from .core.geometry import union_box as _union_box
+from .core.geometry import clip_box as _clip_box
+
 from collections.abc import Sequence
 import math
 import shutil
@@ -40,31 +44,6 @@ from .cv_anchors import (
 )
 
 
-def _inter_area_box(a: Sequence[float], b: Sequence[float]) -> float:
-    ix0, iy0 = max(float(a[0]), float(b[0])), max(float(a[1]), float(b[1]))
-    ix1 = min(float(a[0]) + float(a[2]), float(b[0]) + float(b[2]))
-    iy1 = min(float(a[1]) + float(a[3]), float(b[1]) + float(b[3]))
-    return max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
-
-
-def _union_box(a: Sequence[float], b: Sequence[float] | None) -> list[float]:
-    ax0, ay0, aw, ah = [float(v) for v in a[:4]]
-    if b is None or len(b) != 4:
-        return [ax0, ay0, aw, ah]
-    bx0, by0, bw, bh = [float(v) for v in b[:4]]
-    x0 = min(ax0, bx0)
-    y0 = min(ay0, by0)
-    x1 = max(ax0 + aw, bx0 + bw)
-    y1 = max(ay0 + ah, by0 + bh)
-    return [x0, y0, max(1.0, x1 - x0), max(1.0, y1 - y0)]
-
-
-def _clip_box(box: Sequence[float], w_img: int, h_img: int) -> list[float]:
-    x0 = max(0.0, min(float(max(0, w_img - 1)), float(box[0])))
-    y0 = max(0.0, min(float(max(0, h_img - 1)), float(box[1])))
-    x1 = min(float(w_img), max(x0 + 1.0, float(box[0]) + float(box[2])))
-    y1 = min(float(h_img), max(y0 + 1.0, float(box[1]) + float(box[3])))
-    return [round(x0, 2), round(y0, 2), round(max(1.0, x1 - x0), 2), round(max(1.0, y1 - y0), 2)]
 
 
 def _is_multi_cjk_word(s: str) -> bool:

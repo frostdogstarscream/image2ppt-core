@@ -1,6 +1,10 @@
 """Phase 5B deterministic auto-repairs & 1:1 unscaled Crop-VLM closed-loop review."""
 from __future__ import annotations
 
+from .core.geometry import inter_area as _inter_area
+from .core.geometry import iou as _iou
+from .core.geometry import clip_box as _clip_box
+
 from collections.abc import Sequence
 import json
 import math
@@ -67,30 +71,6 @@ Emit surgical global-coordinate fixes ONLY for genuine discrepancies shown in th
 STRICT BANS:
 - All `bbox` values MUST use GLOBAL slide `[x, y, w, h]` coordinates shown on the Left Panel ruler and `local_cv_anchors` table!
 - NEVER emit Unicode emojis or pictographs in `text_patches` or `added_texts`!"""
-
-
-def _inter_area(a: Sequence[float], b: Sequence[float]) -> float:
-    ix0 = max(float(a[0]), float(b[0]))
-    iy0 = max(float(a[1]), float(b[1]))
-    ix1 = min(float(a[0]) + float(a[2]), float(b[0]) + float(b[2]))
-    iy1 = min(float(a[1]) + float(a[3]), float(b[1]) + float(b[3]))
-    return max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
-
-
-def _iou(a: Sequence[float], b: Sequence[float]) -> float:
-    inter = _inter_area(a, b)
-    if inter <= 0.0:
-        return 0.0
-    ua = max(1.0, float(a[2]) * float(a[3])) + max(1.0, float(b[2]) * float(b[3])) - inter
-    return inter / max(1.0, ua)
-
-
-def _clip_box(box: Sequence[float], w: int, h: int) -> list[float]:
-    x0 = max(0.0, min(float(max(0, w - 1)), float(box[0])))
-    y0 = max(0.0, min(float(max(0, h - 1)), float(box[1])))
-    x1 = min(float(w), max(x0 + 1.0, float(box[0]) + float(box[2])))
-    y1 = min(float(h), max(y0 + 1.0, float(box[1]) + float(box[3])))
-    return [round(x0, 2), round(y0, 2), round(max(1.0, x1 - x0), 2), round(max(1.0, y1 - y0), 2)]
 
 
 def _expand_icon_bbox_cc(src_lab: np.ndarray, seed_bbox: Sequence[float], max_pad: int = 16) -> list[float]:
