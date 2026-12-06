@@ -13,6 +13,7 @@ import numpy as np
 
 from ..materialize import digest, write
 from ..parallel_store import key
+import inspect
 from ..runtime.provider import format_vlm_error, has_vision_model, vision_actor
 from . import style_measure as _style_measure
 from .contracts import (
@@ -162,12 +163,15 @@ def request_one_shot_patch(
         if saved.get('status') == 'READY' and saved.get('patch'):
             return _unwrap_refinement_patch(saved['patch']), saved
 
-    if not has_vision_model(job, role='review'):
+    if not has_vision_model(job, role='crop_review'):
         rec = {'status': 'SKIPPED_NO_VISION_MODEL'}
         write(receipt, rec)
         return RefinementPatch(verdict='PASS', notes=['review_skipped:no_vision_model']), rec
 
-    actor = vision_actor(job, role='review')
+    if 'role' in inspect.signature(vision_actor).parameters:
+        actor = vision_actor(job, role='crop_review')
+    else:
+        actor = vision_actor(job)
     ctx = {
         'image_order': ['1_source_slide', '2_rendered_native_pptx'],
         'current_layout': summary,

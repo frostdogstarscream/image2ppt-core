@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from ..materialize import write
 from ..parallel_store import key
+import inspect
 from ..runtime.provider import format_vlm_error, has_vision_model, vision_actor
 from .contracts import (
     AssetPatch,
@@ -1014,7 +1015,7 @@ def request_crop_refinement_patches(
         })
 
     import hashlib
-    model_tag = vision_actor(job, role='review').model if has_vision_model(job, role='review') else 'no_vision'
+    model_tag = (vision_actor(job, role='crop_review') if 'role' in inspect.signature(vision_actor).parameters else vision_actor(job)).model if has_vision_model(job, role='crop_review') else 'no_vision'
     src_hash = str(pack.source_sha256 if (pack and pack.source_sha256) else hashlib.sha256(src_rgb.tobytes()).hexdigest()[:16])
     rnd_hash = hashlib.sha256(render_rgb.tobytes()).hexdigest()[:16]
     ckey = key({
@@ -1031,12 +1032,15 @@ def request_crop_refinement_patches(
         if saved.get('status') == 'READY' and saved.get('patch'):
             return _unwrap_crop_refinement_patch(saved['patch']), saved
 
-    if not has_vision_model(job, role='review'):
+    if not has_vision_model(job, role='crop_review'):
         rec = {'status': 'SKIPPED_NO_VISION_MODEL', 'clusters': [c['cluster_id'] for c in cluster_contexts]}
         write(receipt_file, rec)
         return CropRefinementPatch(verdict='PASS', notes=['crop_review_skipped:no_vision_model']), rec
 
-    actor = vision_actor(job, role='review')
+    if 'role' in inspect.signature(vision_actor).parameters:
+        actor = vision_actor(job, role='crop_review')
+    else:
+        actor = vision_actor(job)
     ctx = {
         'slide_size': [w, h],
         'triptych_image_order': [c['cluster_id'] for c in cluster_contexts],

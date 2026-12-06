@@ -1,4 +1,6 @@
-﻿"""Batched optional SVG recovery; rejected vectors never replace raster assets."""
+
+from ..config import active_config, current_config
+"""Batched optional SVG recovery; rejected vectors never replace raster assets."""
 from pathlib import Path
 from copy import deepcopy
 import re
@@ -291,28 +293,42 @@ def rasterize_svg(svg, width, height):
 def _max_svg_candidates() -> int:
     """Bound optional vectorization without changing the two-icon request size."""
     try:
-        return max(0, int(os.environ.get('IMAGE2PPT_MAX_SVG_CANDIDATES', '12')))
+        return max(0, current_config().synthesis.max_svg_candidates)
     except ValueError:
         return 12
 
 
 def _max_svg_single_retries():
+    # Preserve the historical direct-call budget; configured pipelines use SynthesisParams.
+    if active_config.get() is None:
+        try:
+            return max(0, int(os.environ.get('IMAGE2PPT_MAX_SVG_SINGLE_RETRIES', '4')))
+        except ValueError:
+            return 4
     try:
-        return max(0, int(os.environ.get('IMAGE2PPT_MAX_SVG_SINGLE_RETRIES', '4')))
+        return max(0, current_config().synthesis.max_svg_single_retries)
     except ValueError:
         return 4
 
 
 def _single_svg_max_tokens():
+    if active_config.get() is None:
+        try:
+            return max(256, min(3072, int(os.environ.get('IMAGE2PPT_SVG_SINGLE_MAX_TOKENS', '3072'))))
+        except ValueError:
+            return 3072
     try:
-        return max(256, min(3072, int(os.environ.get('IMAGE2PPT_SVG_SINGLE_MAX_TOKENS', '3072'))))
+        return max(256, min(3072, current_config().synthesis.svg_single_max_tokens))
     except ValueError:
         return 3072
 
 
 def try_vectorize_assets(src_rgb, candidates, ocr_lines, out_dir: Path, *, cache_dir=None, service_url=None, clean_rgb=None, icon_pool=None, settled_mask=None):
     if not candidates or _require_fitz() is None: return {}
-    url=service_url or default_unlimited_svg_url(Path(__file__).resolve().parents[4])
+    cfg = current_config()
+    if service_url is None and not cfg.services.unlimited_svg.enabled:
+        return {}
+    url = service_url or cfg.services.unlimited_svg.url
     if not url: return {}
     out_dir=Path(out_dir); client=UnlimitedSvgClient(url,cache_dir or out_dir/'svg-cache'); generated={}
     valid=[c for c in candidates if len(c['bbox'])==4 and min(c['bbox'][2:])>=14 and c['bbox'][0]>=0 and c['bbox'][1]>=0 and c['bbox'][0]+c['bbox'][2]<=src_rgb.shape[1] and c['bbox'][1]+c['bbox'][3]<=src_rgb.shape[0]]

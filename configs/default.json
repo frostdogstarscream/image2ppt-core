@@ -1,0 +1,147 @@
+{
+  "schema_version": "1.0",
+  "providers": {
+    "moma": {
+      "protocol": "openai_compatible",
+      "base_url": "https://moma.cmecloud.cn/v1",
+      "api_keys": [],
+      "headers": {},
+      "thinking_mode": "enable_thinking",
+      "timeout_s": 300.0,
+      "default_model": "qwen/qwen3.8-max"
+    },
+    "deepseek": {
+      "protocol": "openai_compatible",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_keys": [],
+      "headers": {},
+      "thinking_mode": "thinking",
+      "timeout_s": 300.0,
+      "default_model": "deepseek-flash"
+    },
+    "opencode_go": {
+      "protocol": "openai_compatible",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "api_keys": [],
+      "headers": {},
+      "thinking_mode": "thinking",
+      "timeout_s": 300.0,
+      "default_model": "hy4-flash-free"
+    },
+    "openai": {
+      "protocol": "openai_compatible",
+      "base_url": "https://api.openai.com/v1",
+      "api_keys": [],
+      "headers": {},
+      "thinking_mode": "none",
+      "timeout_s": 300.0,
+      "default_model": "gpt-4.1"
+    },
+    "dashscope": {
+      "protocol": "openai_compatible",
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "api_keys": [],
+      "headers": {},
+      "thinking_mode": "enable_thinking",
+      "timeout_s": 300.0,
+      "default_model": "qwen-vl-max"
+    },
+    "openrouter": {
+      "protocol": "openai_compatible",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_keys": [],
+      "headers": {},
+      "thinking_mode": "none",
+      "timeout_s": 300.0,
+      "default_model": "qwen/qwen-2.5-vl-72b-instruct"
+    },
+    "gemini_openai": {
+      "protocol": "openai_compatible",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api_keys": [],
+      "headers": {},
+      "thinking_mode": "none",
+      "timeout_s": 300.0,
+      "default_model": "gemini-2.5-pro"
+    },
+    "custom": {
+      "protocol": "openai_compatible",
+      "base_url": "",
+      "api_keys": [],
+      "headers": {},
+      "thinking_mode": "none",
+      "timeout_s": 300.0,
+      "default_model": ""
+    }
+  },
+  "models": {
+    "blueprint": {
+      "provider": "moma",
+      "model": "",
+      "max_tokens": 16000
+    },
+    "crop_review": {
+      "provider": "moma",
+      "model": "",
+      "max_tokens": 16000
+    },
+    "agent": {
+      "provider": "moma",
+      "model": "",
+      "max_tokens": 16000
+    },
+    "review": null,
+    "vlm_concurrency": 3
+  },
+  "services": {
+    "layerd": {
+      "enabled": true,
+      "url": "http://127.0.0.1:18847",
+      "timeout_s": 120.0
+    },
+    "unlimited_svg": {
+      "enabled": true,
+      "url": "http://127.0.0.1:18845",
+      "timeout_s": 90.0
+    },
+    "big_lama": {
+      "enabled": true,
+      "url": "http://127.0.0.1:18841",
+      "timeout_s": 60.0
+    },
+    "pp_doclayout": {
+      "enabled": true,
+      "url": "http://127.0.0.1:18849",
+      "timeout_s": 60.0
+    },
+    "sam": {
+      "enabled": false,
+      "url": "http://127.0.0.1:18843",
+      "timeout_s": 90.0
+    },
+    "rmbg_matting": {
+      "enabled": true,
+      "model_dir": null,
+      "python_bin": null,
+      "pythonpath": null
+    },
+    "ocr": {
+      "manifest_path": null
+    },
+    "allow_http_custom_base_url": false
+  },
+  "synthesis": {
+    "canonical_canvas": [
+      1920,
+      1080
+    ],
+    "run_vlm_review": true,
+    "use_matting": true,
+    "fit_spacing": false,
+    "max_office_renders": 3,
+    "max_svg_candidates": 12,
+    "max_svg_single_retries": 3,
+    "svg_single_max_tokens": 1536,
+    "fidelity_tolerance_path": "configs/fidelity_tolerance.json"
+  }
+}

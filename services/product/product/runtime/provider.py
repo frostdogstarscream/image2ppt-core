@@ -37,7 +37,9 @@ DEEPSEEK_MODEL_ALIASES = {
 
 MOMA_BASE_URL = 'https://moma.cmecloud.cn/v1'
 DEFAULT_MOMA_MODEL = 'qwen/qwen3.8-max'
-SUPPORTED_PROVIDERS = ('opencode_go', 'deepseek', 'moma')
+SUPPORTED_PROVIDERS = ('opencode_go', 'deepseek', 'moma', 'openai', 'dashscope', 'openrouter', 'gemini_openai', 'custom')
+
+from ..config import active_config, load_config, resolve_role_spec, redact_secrets
 
 
 def _dedupe_nonempty(values: list[str]) -> list[str]:
@@ -105,7 +107,14 @@ def all_secret_env_values() -> list[str]:
     multi = os.environ.get('MOMA_API_KEYS', '')
     if multi:
         candidates.extend(part.strip() for part in re.split(r'[,;\r\n]+', multi) if part.strip())
-    return _dedupe_nonempty(candidates)
+    from ..config.redact import SECRET_ENV_VARS
+    from ..native_worker.key_pool_adapter import active_pool
+    candidates.extend(os.environ.get(name, '') for name in SECRET_ENV_VARS if name != 'MOMA_API_KEYS')
+    if active_config.get() is not None:
+        candidates.extend(active_config.get().all_raw_secrets())
+    if active_pool.get() is not None:
+        candidates.extend(active_pool.get().secrets)
+    return sorted(_dedupe_nonempty(candidates), key=len, reverse=True)
 
 
 def _read_request(job=None) -> dict:
@@ -116,8 +125,37 @@ def _read_request(job=None) -> dict:
     return {}
 
 
+
+def _configured_spec(role, job=None):
+    cfg = active_config.get()
+    if cfg is None:
+        selected = _read_request(job).get('agent_inference_provider') if role == 'agent' else None
+        selected = selected or os.environ.get('IMAGE2PPT_' + ('VISION' if role in ('vision', 'blueprint', 'crop_review') else role.upper()) + '_PROVIDER', '')
+        cfg = load_config()
+        binding = getattr(cfg.models, 'blueprint' if role == 'vision' else role)
+        selected = selected or (binding.provider if binding is not None else '')
+        if selected not in SUPPORTED_PROVIDERS[3:]:
+            return None
+        if role == 'agent' and _read_request(job):
+            cfg.models.agent.provider = selected
+            cfg.models.agent.model = _read_request(job).get('agent_model') or cfg.models.agent.model
+    return resolve_role_spec(cfg, role)
+
+
+def _configured_actor(spec, session):
+    provider, url, keys, model, thinking, headers, timeout = spec
+    return OpenAICompatReviewer(provider=provider, base_url=url, api_keys=keys, model=model,
+        session=session, thinking_mode=thinking, extra_headers=headers, timeout_s=timeout)
+
 def inspect_agent_spec(job=None) -> tuple[str, str, list[str], str]:
     """Resolve (provider, base_url, api_keys, model_id) without mutating os.environ."""
+    from ..native_worker.key_pool_adapter import active_pool
+    if active_pool.get() is not None:
+        actor = active_pool.get().actor('vision')
+        return actor.provider, actor.base_url, actor.keys, actor.model
+    spec = _configured_spec('agent', job)
+    if spec is not None:
+        return spec[:4]
     request = _read_request(job)
     provider = request.get('agent_inference_provider') or os.environ.get('IMAGE2PPT_AGENT_PROVIDER', 'moma')
     if provider == 'opencode_go':
@@ -198,11 +236,11 @@ class VisionUnavailable(RuntimeError):
 def format_vlm_error(exc: Exception) -> str:
     """Format a secret-redacted error summary safe to persist in JSON artifacts."""
     cls_name = type(exc).__name__
-    msg = str(exc or '')[:200]
+    msg = redact_secrets(str(exc or ''))[:200]
     detail = getattr(exc, 'transport_detail', '')
     combined = f'{cls_name}: {msg}' if msg else cls_name
     if detail:
-        combined = f'{combined} | {str(detail)[:200]}'
+        combined = f'{combined} | {redact_secrets(str(detail))[:200]}'
     for secret in all_secret_env_values():
         if secret and secret in combined:
             combined = combined.replace(secret, '***REDACTED***')
@@ -238,6 +276,8 @@ class OpenAICompatReviewer:
         model: str,
         session: str,
         thinking_mode: str = 'enable_thinking',
+        extra_headers: dict[str, str] | None = None,
+        timeout_s: float = 300.0,
     ):
         self.provider = provider
         self.base_url = base_url.rstrip('/')
@@ -248,6 +288,8 @@ class OpenAICompatReviewer:
         self.model = model
         self.session = str(session)
         self.thinking_mode = thinking_mode
+        self.extra_headers = dict(extra_headers or {})
+        self.timeout_s = timeout_s
         self.last_usage = None
         self.reported_model = None
         self._ssl_context = _build_ssl_context()
@@ -261,6 +303,7 @@ class OpenAICompatReviewer:
         headers_base = {
             'User-Agent': 'image2ppt-product/1.0',
             'x-opencode-session': self.session,
+            **self.extra_headers,
         }
         backoff_waits = (15.0, 30.0, 60.0)
         for backoff_idx in range(len(backoff_waits) + 1):
@@ -272,7 +315,7 @@ class OpenAICompatReviewer:
                         verify=self._ssl_context,
                         trust_env=False,
                         follow_redirects=False,
-                        timeout=httpx.Timeout(300, connect=20),
+                        timeout=httpx.Timeout(self.timeout_s, connect=20),
                     ) as client:
                         response = client.post(
                             self.base_url + '/chat/completions',
@@ -367,6 +410,18 @@ class OpenAICompatReviewer:
 
 def resolve_review_config(job=None, *, mutate_env: bool = False) -> tuple[str, str, list[str], str]:
     """Select independent reviewer (provider, base_url, api_keys, model) distinct from the builder Agent."""
+    from ..native_worker.key_pool_adapter import active_pool
+    if active_pool.get() is not None:
+        actor = active_pool.get().actor('review')
+        return actor.provider, actor.base_url, actor.keys, actor.model
+    spec = _configured_spec('review', job)
+    if spec is not None:
+        if not spec[2]:
+            raise ValueError('independent reviewer credentials unavailable')
+        agent = inspect_agent_spec(job)
+        if (spec[1], spec[3]) == (agent[1], agent[3]):
+            raise ValueError('independent reviewer model must differ from builder agent')
+        return spec[:4]
     if mutate_env:
         agent_provider, cfg = configure_model(job)
         agent_model = cfg.model
@@ -446,7 +501,7 @@ def has_independent_vlm_reviewer(job=None) -> bool:
         return False
     if not rev_keys:
         return False
-    if rev_prov == 'deepseek' and not os.environ.get('IMAGE2PPT_REVIEW_PROVIDER', '').strip():
+    if active_config.get() is None and rev_prov == 'deepseek' and not os.environ.get('IMAGE2PPT_REVIEW_PROVIDER', '').strip():
         return False
     return True
 
@@ -456,6 +511,11 @@ def review_actor(job, session: str):
     pool = active_pool.get()
     if pool is not None:
         actor = pool.actor('review')
+        return actor.provider, actor.model, actor
+    spec = _configured_spec('review', job)
+    if spec is not None:
+        resolve_review_config(job, mutate_env=False)
+        actor = _configured_actor(spec, session)
         return actor.provider, actor.model, actor
     prov, base_url, keys, model = resolve_review_config(job, mutate_env=False)
     thinking_mode = 'thinking' if prov in ('deepseek', 'opencode_go') else 'enable_thinking'
@@ -474,6 +534,11 @@ def resolve_vision_spec(job=None) -> tuple[str, str, list[str], str]:
 
     DeepSeek text models are never automatically routed to multimodal vision calls.
     """
+    spec = _configured_spec('vision', job)
+    if spec is not None:
+        if not spec[2]:
+            raise VisionUnavailable('no_vision_model')
+        return spec[:4]
     request = _read_request(job)
     agent_provider = request.get('agent_inference_provider') or os.environ.get('IMAGE2PPT_AGENT_PROVIDER', 'moma')
     explicit_prov = os.environ.get('IMAGE2PPT_VISION_PROVIDER', '').strip()
@@ -515,11 +580,14 @@ def has_vision_model(job=None, *, role: str = 'vision') -> bool:
     from ..native_worker.key_pool_adapter import active_pool
     pool = active_pool.get()
     if pool is not None:
-        return bool(pool.keys.get(role))
+        return bool(pool.keys.get({'blueprint': 'vision', 'crop_review': 'review', 'agent': 'vision'}.get(role, role)))
     try:
+        spec = _configured_spec(role, job)
+        if spec is not None:
+            return bool(spec[2])
         resolve_vision_spec(job)
         return True
-    except VisionUnavailable:
+    except (VisionUnavailable, ValueError):
         return False
 
 
@@ -528,7 +596,10 @@ def vision_actor(job=None, *, role='vision') -> OpenAICompatReviewer:
     from ..native_worker.key_pool_adapter import active_pool
     pool = active_pool.get()
     if pool is not None:
-        return pool.actor(role)
+        return pool.actor({'blueprint': 'vision', 'crop_review': 'review', 'agent': 'vision'}.get(role, role))
+    spec = _configured_spec(role, job)
+    if spec is not None:
+        return _configured_actor(spec, str(job or role))
     prov, base_url, keys, model = resolve_vision_spec(job)
     thinking_mode = 'thinking' if prov == 'opencode_go' else 'enable_thinking'
     session = Path(job).name if job is not None else 'vision'

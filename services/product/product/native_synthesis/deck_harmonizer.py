@@ -1,6 +1,7 @@
 """Bounded remote planning and conservative, copy-only deck chrome consensus."""
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
+from ..config import current_config
 import contextvars
 import os
 import re
@@ -14,7 +15,7 @@ from .cv_anchors import delta_e_cie2000, hex_to_rgb, matching_logo_bounds, rgb_t
 
 def _vlm_concurrency():
     try:
-        return max(1, min(8, int(os.environ.get('IMAGE2PPT_VLM_CONCURRENCY', '3'))))
+        return max(1, min(8, current_config().models.vlm_concurrency))
     except ValueError:
         return 3
 

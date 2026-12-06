@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from ..materialize import digest, write
 from ..parallel_store import key
+import inspect
 from ..runtime.provider import format_vlm_error, vision_actor
 from .contracts import (
     BackgroundSpec,
@@ -1703,7 +1704,10 @@ def extract_blueprint(
     if not guide_path.is_file():
         render_guide_image(src_rgb, raw_ocr_lines, layout_boxes, guide_path, anchor_pack=anchor_pack)
 
-    actor = vision_actor(job)
+    if 'role' in inspect.signature(vision_actor).parameters:
+        actor = vision_actor(job, role='blueprint')
+    else:
+        actor = vision_actor(job)
     cache_key = key({
         'version': 'native-blueprint/v6',
         'model': actor.model,

@@ -87,13 +87,15 @@ class Runner:
 
     def _reconstruct(self, source, directory, spec):
         from ..native_synthesis.pipeline import reconstruct_page_native, reconstruct_deck_native
+        from ..config import Image2PPTConfig
+        cfg = Image2PPTConfig.from_worker_spec(spec)
         model = spec.get('modelConfig', {})
         if model.get('runVlmReview', False) or resolve_render_backend(self.config.render_backend) != 'preview':
             result = reconstruct_deck_native([source], directory / 'synthesis',
-                canonical_16_9=None, run_vlm_review=model.get('runVlmReview', False),
+                config=cfg, canonical_16_9=None, run_vlm_review=model.get('runVlmReview', False),
                 use_matting=model.get('useMatting', True))
             return Path(result['pages'][0]['ir'])
-        result = reconstruct_page_native(source, directory, use_matting=model.get('useMatting', True))
+        result = reconstruct_page_native(source, directory, config=cfg, use_matting=model.get('useMatting', True))
         return Path(result['ir_path'])
 
     def run(self, spec):

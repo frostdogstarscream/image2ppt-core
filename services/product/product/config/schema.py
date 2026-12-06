@@ -1,0 +1,171 @@
+"""Typed job-local configuration, with credentials kept as SecretStr values."""
+from __future__ import annotations
+
+from typing import Literal
+from urllib.parse import urlsplit
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+
+
+def validate_provider_base_url(url: str, *, allow_http: bool = False) -> str:
+    url = url.strip().rstrip('/')
+    parsed = urlsplit(url)
+    if (parsed.scheme not in (('https', 'http') if allow_http else ('https',))
+            or not parsed.hostname or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment
+            or parsed.hostname.lower().rstrip('.') in
+            ('169.254.169.254', 'fd00:ec2::254', 'metadata.google.internal')):
+        raise ValueError('Invalid provider endpoint')
+    return url
+
+
+class ProviderProfile(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+    protocol: Literal['openai_compatible'] = 'openai_compatible'
+    base_url: str = ''
+    api_keys: list[SecretStr] = Field(default_factory=list)
+    headers: dict[str, str] = Field(default_factory=dict, repr=False)
+    thinking_mode: Literal['none', 'thinking', 'enable_thinking'] = 'none'
+    timeout_s: float = 300.0
+    default_model: str = ''
+
+    def raw_keys(self) -> list[str]:
+        return [key.get_secret_value() for key in self.api_keys]
+
+
+class RoleModelBinding(BaseModel):
+    provider: str = 'moma'
+    model: str = ''
+    max_tokens: int = 16000
+
+
+class ModelsConfig(BaseModel):
+    blueprint: RoleModelBinding = Field(default_factory=RoleModelBinding)
+    crop_review: RoleModelBinding = Field(default_factory=RoleModelBinding)
+    agent: RoleModelBinding = Field(default_factory=RoleModelBinding)
+    review: RoleModelBinding | None = None
+    vlm_concurrency: int = 3
+
+
+class ServiceEndpointConfig(BaseModel):
+    enabled: bool = True
+    url: str
+    timeout_s: float = 90.0
+
+
+class RmbgMattingConfig(BaseModel):
+    enabled: bool = True
+    model_dir: str | None = None
+    python_bin: str | None = None
+    pythonpath: str | None = None
+
+
+class OcrServiceConfig(BaseModel):
+    manifest_path: str | None = None
+
+
+class ServicesConfig(BaseModel):
+    layerd: ServiceEndpointConfig = Field(default_factory=lambda: ServiceEndpointConfig(url='http://127.0.0.1:18847', timeout_s=120))
+    unlimited_svg: ServiceEndpointConfig = Field(default_factory=lambda: ServiceEndpointConfig(url='http://127.0.0.1:18845'))
+    big_lama: ServiceEndpointConfig = Field(default_factory=lambda: ServiceEndpointConfig(url='http://127.0.0.1:18841', timeout_s=60))
+    pp_doclayout: ServiceEndpointConfig = Field(default_factory=lambda: ServiceEndpointConfig(url='http://127.0.0.1:18849', timeout_s=60))
+    sam: ServiceEndpointConfig = Field(default_factory=lambda: ServiceEndpointConfig(url='http://127.0.0.1:18843', enabled=False))
+    rmbg_matting: RmbgMattingConfig = Field(default_factory=RmbgMattingConfig)
+    ocr: OcrServiceConfig = Field(default_factory=OcrServiceConfig)
+    allow_http_custom_base_url: bool = False
+
+
+class SynthesisParams(BaseModel):
+    canonical_canvas: tuple[int, int] | None = (1920, 1080)
+    run_vlm_review: bool = True
+    use_matting: bool = True
+    fit_spacing: bool = False
+    max_office_renders: int = 3
+    max_svg_candidates: int = 12
+    max_svg_single_retries: int = 3
+    svg_single_max_tokens: int = 1536
+    fidelity_tolerance_path: str = 'configs/fidelity_tolerance.json'
+
+
+def default_providers():
+    definitions = {
+        'moma': ('https://moma.cmecloud.cn/v1', 'qwen/qwen3.8-max', 'enable_thinking'),
+        'deepseek': ('https://api.deepseek.com/v1', 'deepseek-flash', 'thinking'),
+        'opencode_go': ('https://opencode.ai/inference/go/openai/v1', 'hy4-flash-free', 'thinking'),
+        'openai': ('https://api.openai.com/v1', 'gpt-4.1', 'none'),
+        'dashscope': ('https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-vl-max', 'enable_thinking'),
+        'openrouter': ('https://openrouter.ai/api/v1', 'qwen/qwen-2.5-vl-72b-instruct', 'none'),
+        'gemini_openai': ('https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-2.5-pro', 'none'),
+        'custom': ('', '', 'none'),
+    }
+    return {name: ProviderProfile(base_url=url, default_model=model, thinking_mode=mode)
+            for name, (url, model, mode) in definitions.items()}
+
+
+class Image2PPTConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+    schema_version: str = '1.0'
+    providers: dict[str, ProviderProfile] = Field(default_factory=default_providers)
+    models: ModelsConfig = Field(default_factory=ModelsConfig)
+    services: ServicesConfig = Field(default_factory=ServicesConfig)
+    synthesis: SynthesisParams = Field(default_factory=SynthesisParams)
+
+    @model_validator(mode='after')
+    def validate_urls(self):
+        for profile in self.providers.values():
+            if profile.base_url:
+                profile.base_url = validate_provider_base_url(profile.base_url,
+                    allow_http=self.services.allow_http_custom_base_url)
+        return self
+
+    def all_raw_secrets(self) -> list[str]:
+        return [key for profile in self.providers.values() for key in profile.raw_keys() if key]
+
+    def redacted_dict(self) -> dict:
+        from .redact import secret_fingerprint, redact_secrets
+        import json
+        data = self.model_dump(mode='json')
+        for name, profile in self.providers.items():
+            data['providers'][name]['api_keys'] = {'count': len(profile.api_keys),
+                'fingerprints': [secret_fingerprint(key) for key in profile.raw_keys()]}
+        return json.loads(redact_secrets(json.dumps(data), self.all_raw_secrets()))
+
+    @classmethod
+    def from_worker_spec(cls, spec: dict, base: Image2PPTConfig | None = None):
+        from .loader import load_config
+        data = (base or load_config()).model_dump()
+        model = spec.get('modelConfig', {})
+        for prefix, roles in (('vision', ('blueprint', 'crop_review')), ('review', ('review',))):
+            if not any(key.startswith(prefix) for key in model) and prefix + 'Keys' not in spec:
+                continue
+            provider = model.get(prefix + 'Provider', 'moma')
+            profile = dict(data['providers'].get(provider, ProviderProfile().model_dump()))
+            if prefix + 'BaseUrl' in model:
+                profile['base_url'] = model[prefix + 'BaseUrl']
+            if prefix + 'Keys' in spec:
+                profile['api_keys'] = [entry['apiKey'] if isinstance(entry, dict) else entry
+                                       for entry in spec[prefix + 'Keys']]
+            if 'visionTimeoutSec' in model:
+                profile['timeout_s'] = model['visionTimeoutSec']
+            if 'thinkingEnabled' in model and not model['thinkingEnabled']:
+                profile['thinking_mode'] = 'none'
+            # Keep independently supplied review credentials isolated even on the same provider.
+            profile_name = provider
+            if prefix == 'review' and profile != data['providers'].get(provider):
+                profile_name = provider + '_review'
+            data['providers'][profile_name] = profile
+            for role in roles:
+                data['models'][role] = {'provider': profile_name, 'model': model.get(prefix + 'Model', '')}
+        for external, internal in {
+            'runVlmReview': 'run_vlm_review', 'useMatting': 'use_matting', 'fitSpacing': 'fit_spacing',
+            'maxOfficeRenders': 'max_office_renders', 'maxSvgCandidates': 'max_svg_candidates',
+            'maxSvgSingleRetries': 'max_svg_single_retries', 'svgSingleMaxTokens': 'svg_single_max_tokens',
+        }.items():
+            if external in model:
+                data['synthesis'][internal] = model[external]
+        if 'vlmConcurrency' in model:
+            data['models']['vlm_concurrency'] = model['vlmConcurrency']
+        for external, internal in {'layerdUrl': 'layerd', 'unlimitedSvgUrl': 'unlimited_svg',
+                                  'bigLamaUrl': 'big_lama', 'doclayoutUrl': 'pp_doclayout'}.items():
+            if external in model:
+                data['services'][internal]['url'] = model[external]
+        return cls.model_validate(data)
