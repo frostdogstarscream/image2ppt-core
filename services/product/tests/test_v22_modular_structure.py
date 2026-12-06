@@ -9,6 +9,21 @@ ROOT = Path(__file__).parents[1] / 'product' / 'native_synthesis'
 
 
 def test_module_size_limits():
+    for path in ROOT.rglob('*.py'):
+        assert len(path.read_text(encoding='utf-8').splitlines()) <= 750, path
+    for name in ('style_measure', 'asset_cutout', 'cv_anchors', 'blueprint',
+                 'clean_canvas', 'regional_gate', 'one_shot_review', 'crop_review',
+                 'synthesizer', 'pipeline'):
+        assert len((ROOT / f'{name}.py').read_text(encoding='utf-8').splitlines()) <= 95
+    modules = list(ROOT.rglob('*.py')) + list((ROOT.parent / 'config').rglob('*.py'))
+    assert len(modules) >= 45
+    orchestration = ROOT / 'orchestration'
+    assert {path.stem for path in orchestration.glob('*.py')} == {
+        '__init__', 'stage_adapters', 'bg_refresh', 'page_runner', 'deck_runner', 'cli',
+    }
+    for path in orchestration.glob('*.py'):
+        assert len(path.read_text(encoding='utf-8').splitlines()) <= 680, path
+    assert len((ROOT / 'pipeline.py').read_text(encoding='utf-8').splitlines()) <= 90
     limits = {'geometry.py': 239, 'color_lab.py': 239,
               'ink_masks.py': 239, 'state.py': 179}
     for package in ('core', 'perception', 'planning'):
@@ -98,6 +113,7 @@ def test_single_geometry_and_color_implementation():
 
 
 @pytest.mark.parametrize('name,package', [
+    ('cli', 'orchestration'),
     ('deck_harmonizer', 'planning'), ('layerd_surface', 'perception'), ('svg_vectorizer', 'assets'),
     ('text_calibration', 'calibration'), ('table_calibration', 'calibration'),
     ('text_spacing', 'calibration'), ('compiler_bridge', 'emit'), ('data_graphics', 'emit'),
