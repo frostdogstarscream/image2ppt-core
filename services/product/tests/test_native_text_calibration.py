@@ -66,6 +66,30 @@ def test_middle_calibration_trims_frame_and_stateless_guard(monkeypatch):
     assert 'caption' in rejected
 
 
+def test_calibration_checks_png_alpha_when_text_moves_into_an_image(tmp_path):
+    from product.native_synthesis import pipeline
+    from product.native_synthesis.contracts import NativeSlideBlueprint
+
+    source = np.full((60, 80, 3), 255, dtype=np.uint8)
+    caption = dict(id='caption', type='text', text='Caption', bbox=[10, 10, 20, 10],
+                   source_text_bbox=[10, 10, 25, 10], font={'size_pt': 10})
+    image = dict(id='photo', type='image', asset_id='photo-asset', bbox=[30, 10, 20, 10])
+    page = dict(
+        ir=dict(nodes=[caption, image], assets=[dict(id='photo-asset', path='photo.png')]),
+        measured=dict(blueprint=NativeSlideBlueprint(), text_nodes=[caption], parent_of={}),
+        source_rgb=source, work_dir=tmp_path,
+    )
+    moved = {**caption, 'bbox': [15, 10, 20, 10]}
+    before = {'caption': [[10, 10, 20, 10]]}
+    after = {'caption': [[15, 10, 20, 10]]}
+    for alpha, expected in ((0, set()), (255, {'caption'})):
+        Image.new('RGBA', (20, 10), (40, 60, 80, alpha)).save(tmp_path / 'photo.png')
+        rejected = pipeline._verify_calibrated_text(
+            page, np.zeros_like(source), source, {'caption': moved}, before, after,
+        )
+        assert rejected == expected
+
+
 def test_single_line_height_and_advance_are_fitted_separately_only_for_owned_real_text():
     text = 'LABEL'
     original = np.full((90, 145, 3), 255, np.uint8)

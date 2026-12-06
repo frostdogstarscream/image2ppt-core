@@ -1,11 +1,54 @@
 """Guard the v22 module boundaries and historical import contracts."""
 import ast
+import builtins
+import dis
 import importlib
 from pathlib import Path
+from types import CodeType
 
 import pytest
 
 ROOT = Path(__file__).parents[1] / 'product' / 'native_synthesis'
+
+
+def test_recursive_bytecode_has_no_unresolved_globals():
+    missing = []
+    paths = sorted([*ROOT.rglob('*.py'), *(ROOT.parent / 'config').rglob('*.py')])
+    for path in paths:
+        parts = path.relative_to(ROOT.parent.parent).with_suffix('').parts
+        module_name = '.'.join(parts[:-1] if parts[-1] == '__init__' else parts)
+        module = importlib.import_module(module_name)
+        available = set(vars(module)) | set(vars(builtins))
+        pending = [compile(path.read_text(encoding='utf-8'), str(path), 'exec')]
+        while pending:
+            code = pending.pop()
+            for instruction in dis.get_instructions(code):
+                if instruction.opname == 'LOAD_GLOBAL' and instruction.argval not in available:
+                    missing.append((module_name, code.co_qualname, instruction.argval))
+            pending.extend(value for value in code.co_consts if isinstance(value, CodeType))
+    assert not missing, missing
+
+
+def test_retained_scripts_do_not_import_deleted_modules():
+    deleted = set('''check_parallel_baseline check_parallel_result diagnose_candidate_assets
+        diagnose_region_baseline freeze_candidate_evidence freeze_parallel_baseline
+        inspect_review_deck object_build object_experiment object_experiment_server
+        object_review package_candidate_report package_region_report package_review_previews
+        prepare_parallel_rebuild probe_go_vision review_region_regression run_batch_assets
+        run_r1205_assets_local run_region_regression run_single_asset summarize_r1205'''.split())
+    violations = []
+    for path in ROOT.parents[1].glob('*.py'):
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8-sig'))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or '', *(alias.name for alias in node.names)]
+            else:
+                continue
+            for name in names:
+                if deleted.intersection(name.split('.')):
+                    violations.append((path.name, node.lineno, name))
+    assert not violations, violations
 
 
 def test_module_size_limits():

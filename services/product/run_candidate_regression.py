@@ -6,8 +6,14 @@ Each safe text candidate is compiled independently over the unchanged baseline.
 import argparse
 import csv
 import json
+import io
+import posixpath
+import re
 import shutil
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
+from PIL import Image
 from product.materialize import digest,write
 from product.parallel_contracts import SceneGraph
 from product.parallel_store import Store
@@ -20,9 +26,45 @@ from product.parallel_office import inspect
 from product.parallel_edit_probe import inspect_text
 from product.parallel_residual_gate import inspect_residuals
 from product.resource_lease import lease
-from diagnose_region_baseline import pptx_inventory
 
 BASELINE='43d6833a293bda10e470173651f4ae65b5739676'
+
+
+def pptx_inventory(pptx):
+    """Count native objects and image transparency in each frozen slide."""
+    namespaces = {
+        'p': 'http://schemas.openxmlformats.org/presentationml/2006/main',
+        'a': 'http://schemas.openxmlformats.org/drawingml/2006/main',
+        'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+    }
+    result = []
+    with zipfile.ZipFile(pptx) as archive:
+        slides = sorted(
+            (name for name in archive.namelist() if re.fullmatch(r'ppt/slides/slide\d+.xml', name)),
+            key=lambda name: int(name.split('slide')[-1].split('.')[0]),
+        )
+        for index, name in enumerate(slides, 1):
+            tree = ET.fromstring(archive.read(name))
+            relationships = ET.fromstring(archive.read(f'ppt/slides/_rels/slide{index}.xml.rels'))
+            targets = {relation.get('Id'): relation.get('Target') for relation in relationships}
+            row = dict(page=index, native_text=0, native_shapes=0, images=0,
+                       transparent_png=0, image_details=[])
+            for shape in tree.findall('.//p:sp', namespaces):
+                has_text = any((text.text or '').strip() for text in shape.findall('.//a:t', namespaces))
+                row['native_text' if has_text else 'native_shapes'] += 1
+            for picture in tree.findall('.//p:pic', namespaces):
+                label = picture.find('p:nvPicPr/p:cNvPr', namespaces).get('name')
+                target = targets[picture.find('.//a:blip', namespaces).get('{' + namespaces['r'] + '}embed')]
+                media = target.lstrip('/') if target.startswith('/') else posixpath.normpath('ppt/slides/' + target)
+                with Image.open(io.BytesIO(archive.read(media))) as image:
+                    alpha = image.convert('RGBA').getchannel('A').getextrema()
+                    transparent = image.format == 'PNG' and alpha[0] < 255 and alpha[1] > 0
+                row['images'] += 1
+                row['transparent_png'] += int(transparent)
+                row['image_details'].append(dict(id=label, transparent_png=transparent, alpha_range=alpha))
+            row['full_raster'] = row['images'] == 1 and row['native_text'] == row['native_shapes'] == 0
+            result.append(row)
+    return result
 
 
 def load(file):return json.loads(Path(file).read_text(encoding='utf-8'))
