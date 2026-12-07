@@ -31,6 +31,7 @@ class NativeWorker:
         self.active_key = None
         self.lock = threading.RLock()
         self.active_lease = None
+        self.keys_bootstrapped = False
         with self.connect() as connection:
             connection.execute('CREATE TABLE IF NOT EXISTS jobs (key TEXT PRIMARY KEY, spec BLOB NOT NULL, state TEXT NOT NULL)')
             columns = {row[1] for row in connection.execute('PRAGMA table_info(jobs)')}
@@ -129,10 +130,34 @@ class NativeWorker:
             raise RuntimeError('Backend rejected worker request')
         return payload.get('data', {})
 
+    def bootstrap_keys_once(self):
+        if self.keys_bootstrapped:
+            return
+        try:
+            from ..config.loader import load_config
+            moma = load_config(worker_defaults=False).providers.get('moma')
+            raw_keys = moma.raw_keys() if moma is not None else []
+            if not raw_keys:
+                self.keys_bootstrapped = True
+                return
+            self.backend('bootstrap-keys', dict(
+                provider='moma',
+                namePrefix='moma-4090',
+                baseUrl=(moma.base_url or 'https://moma.cmecloud.cn/v1'),
+                rawKeysText='\n'.join(raw_keys),
+                weight=100,
+                maxConcurrency=4,
+                dailyLimit=None,
+            ))
+            self.keys_bootstrapped = True
+        except Exception:
+            pass
+
     def heartbeat_loop(self):
         while not self.stop.is_set():
             try:
                 self.backend('heartbeat', self.health())
+                self.bootstrap_keys_once()
                 with self.lock:
                     if self.active_key and self.lease_valid(self.active_key, self.active_lease):
                         snapshot = self.snapshot(self.active_key)
