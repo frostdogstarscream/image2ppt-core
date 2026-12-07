@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 from .overflow_recovery import collision_progress
+from ..core.state import SlideState
 from ...materialize import write
 from .. import pipeline as _pipeline_ns
 from .. import style_measure as _style_measure_mod
@@ -260,10 +261,10 @@ def _calibrate_office_text(
                 and score['ssim'] >= ssim_floor and score['delta_e2000_p95'] <= de_ceiling)
 
     def render(states, phase):
-        ledger[phase + '_renders'] += 1
-        label = f"office_{phase}_{ledger[phase+'_renders']}"
+        label = f"office_{phase}_{ledger[phase+'_renders'] + 1}"
         paths = [s['path'] for s in states.values()]
         package = _pipeline_ns.compile_slide_irs(paths, directory / (label + '_compile'))
+        ledger[phase + '_renders'] += 1
         pictures, method = _pipeline_ns._render_deck_with_provenance(
             package['pptx'], paths, directory / (label + '_render'), package['previews']
         )
@@ -485,7 +486,8 @@ def _calibrate_office_text(
 
 
 def _sync_calibrated_ir_to_measured(page: dict) -> None:
-    measured = page['measured']
+    original_measured = page['measured']
+    measured = page['measured'] = SlideState(original_measured)
     previous = {node['id']: node for node in page['pass1_state']['ir']['nodes']}
     text_nodes = {node['id']: node for node in measured.get('text_nodes', [])}
     for node in page['ir']['nodes']:
@@ -502,6 +504,7 @@ def _sync_calibrated_ir_to_measured(page: dict) -> None:
                 target[field] = copy.deepcopy(node[field])
         measured.setdefault('_locked_fields', {}).setdefault(node['id'], set()).update({'bbox', 'size_pt'})
     measured['text_styles'] = _style_measure_mod._sync_text_styles_dict(measured.get('text_nodes', []))
+    original_measured.update(measured)
     page['pass1_state']['ir'] = copy.deepcopy(page['ir'])
     page['pass1_state']['measured'] = clone_measured_state(measured)
     page['ir_path'] = page['work_dir'] / 'slideir.json'

@@ -3,30 +3,13 @@ stroke-halo scenic text erase, and full source CC + radial drop-shadow footprint
 
 from __future__ import annotations
 
-from ..core.geometry import union_box as _union_box
-
-from ..core.geometry import inter_area as _inter_area
-
-from collections.abc import Sequence
-
-import json
-
 import math
-
-from pathlib import Path
 
 import cv2
 
 import numpy as np
 
-from PIL import Image
-
-from ...materialize import digest
-
-from ..contracts import CVAnchorPack, NativeSlideBlueprint
-
-from ..cv_anchors import delta_e_cie2000, expand_logo_bbox_cc, matching_logo_bounds, rgb_to_lab
-
+from ..cv_anchors import delta_e_cie2000, rgb_to_lab
 
 from .. import clean_canvas as _cc_ns
 
@@ -113,7 +96,6 @@ def _smooth_fill_components(
 
     return np.clip(np.rint(work), 0, 255).astype(np.uint8), rem
 
-
 def _fit_band_plane_rgb(
     work_f32: np.ndarray,
     ry: np.ndarray,
@@ -142,7 +124,6 @@ def _fit_band_plane_rgb(
     gy_n = (gy.astype(np.float32) / float(bh)) - 0.5
     gx_n = (gx.astype(np.float32) / float(bw)) - 0.5
     return np.clip(coefs[0] + gx_n[..., None] * coefs[1] + gy_n[..., None] * coefs[2], 0.0, 255.0)
-
 
 def _band_smooth_fill_large_holes(
     work_rgb: np.ndarray,
@@ -198,7 +179,7 @@ def _band_smooth_fill_large_holes(
                 continue
             if float(np.abs(np.median(left_pts, axis=0) - np.median(right_pts, axis=0)).max()) > 14.0:
                 continue
-            pred = _cc_ns._fit_band_plane_rgb(work, ry, rx, by0, by1, wx0, wx1)
+            pred = _fit_band_plane_rgb(work, ry, rx, by0, by1, wx0, wx1)
             if pred is None:
                 continue
             # A flat majority across a wide band can hide a local horizon.
@@ -219,7 +200,6 @@ def _band_smooth_fill_large_holes(
             rem[by0:by1, wx0:wx1][band_hole] = False
 
     return np.clip(np.rint(work), 0, 255).astype(np.uint8), rem
-
 
 def _guard_lama_bright_band_smudge(
     inpainted: np.ndarray,
@@ -257,7 +237,7 @@ def _guard_lama_bright_band_smudge(
         rx += x0
         if np.percentile(in_lab[ry, rx, 0], 5) < 72 or np.percentile(grad_full[ry, rx], 85) > 5.5:
             continue
-        pred = _cc_ns._fit_band_plane_rgb(out, ry, rx, y0, y1, x0, x1)
+        pred = _fit_band_plane_rgb(out, ry, rx, y0, y1, x0, x1)
         if pred is None:
             continue
         residual = np.abs(out[ry, rx] - pred[ry - y0, rx - x0]).max(axis=1)
@@ -271,7 +251,6 @@ def _guard_lama_bright_band_smudge(
             out[area][repair] = blended[repair]
 
     return np.clip(np.rint(out), 0, 255).astype(np.uint8)
-
 
 def _repair_under_text_residuals(work, source_lab, records, erased, blocked, seeds, lama_client):
     """Validate the recovered surface locally; keep independently owned pixels untouched."""
@@ -293,12 +272,12 @@ def _repair_under_text_residuals(work, source_lab, records, erased, blocked, see
         if len(rx) < 48 or not zone.any():
             continue
         patch = work[roi]
-        plane = _cc_ns._fit_band_plane_rgb(patch, ry, rx, 0, y1 - y0, 0, x1 - x0)
+        plane = _fit_band_plane_rgb(patch, ry, rx, 0, y1 - y0, 0, x1 - x0)
         if plane is None:
             continue
         errors = np.abs(patch[ry, rx] - plane[ry, rx]).max(axis=1)
         keep = errors <= np.percentile(errors, 90)
-        fitted = _cc_ns._fit_band_plane_rgb(patch, ry[keep], rx[keep], 0, y1 - y0, 0, x1 - x0)
+        fitted = _fit_band_plane_rgb(patch, ry[keep], rx[keep], 0, y1 - y0, 0, x1 - x0)
         if fitted is not None:
             plane = fitted
         # A horizontal band continuing on both sides belongs to the backdrop.
@@ -366,7 +345,6 @@ def _repair_under_text_residuals(work, source_lab, records, erased, blocked, see
         weight = alpha[support, None]
         patch[support] = np.rint(weight * replacement[support] + (1 - weight) * patch[support]).astype('uint8')
 
-
 def _fill_highlight_text_bands(work, remaining, forbidden, boxes):
     """Interpolate only marked holes between clean samples on the same scanline."""
     height, width = remaining.shape
@@ -406,6 +384,5 @@ def _fill_highlight_text_bands(work, remaining, forbidden, boxes):
             # Five-pixel median endpoints smooth noise without sampling the highlight vertically.
             work[row, xs] = np.rint(lhs + t * (rhs - lhs)).astype(np.uint8)
             remaining[row, xs] = False
-
 
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_cc_ns"]

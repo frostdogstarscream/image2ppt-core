@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from pathlib import Path
 from PIL import Image
+import numpy as np
 import httpx
 from .bundle import pack_page_bundle, unpack_page_bundle
 from .key_pool_adapter import KeyPool, render_preference
@@ -50,6 +51,27 @@ def validate_spec(spec):
     numbers = [page['originalPage'] for page in spec['pages']]
     if not numbers or len(numbers) != len(set(numbers)) or any(type(n) is not int or n < 1 for n in numbers):
         raise ValueError('Invalid page numbers')
+
+
+def _normalize_source_canvas(source_path, dst_path, target_w, target_h):
+    with Image.open(source_path) as image:
+        image = image.convert('RGB')
+        width, height = image.size
+        if image.size == (target_w, target_h):
+            image.save(dst_path)
+            return
+        if abs((width / height) / (target_w / target_h) - 1) <= .03:
+            image.resize((target_w, target_h), Image.Resampling.LANCZOS).save(dst_path)
+            return
+        pixels = np.asarray(image)
+        border = np.concatenate((pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1]))
+        color = tuple(int(value) for value in np.median(border, axis=0))
+        scale = min(target_w / width, target_h / height)
+        size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        canvas = Image.new('RGB', (target_w, target_h), color)
+        canvas.paste(image.resize(size, Image.Resampling.LANCZOS),
+                     ((target_w - size[0]) // 2, (target_h - size[1]) // 2))
+        canvas.save(dst_path)
 
 
 class Runner:
@@ -97,6 +119,56 @@ class Runner:
         result = reconstruct_page_native(source, directory, config=cfg, use_matting=cfg.synthesis.use_matting)
         return Path(result['ir_path'])
 
+    def _batch_reconstruct(self, spec, root, pool, spec_digest):
+        """Prepare only unfinished pages; failures leave the normal page isolation path intact."""
+        if self.reconstruct != self._reconstruct:
+            return {}
+        prepared = []
+        for page in sorted(spec['pages'], key=lambda item: item['originalPage']):
+            if not page['regenerate']:
+                continue
+            directory = root / f"page-{page['originalPage']:02d}"
+            directory.mkdir(exist_ok=True)
+            try:
+                source = directory / 'source-image'
+                metadata = directory / 'source-meta.json'
+                saved = json.loads(metadata.read_text('utf-8')) if metadata.is_file() else {}
+                data = source.read_bytes() if source.is_file() and saved.get('sourceUrl') == page['sourceUrl'] else self.request('GET', page['sourceUrl']).content
+                atomic_bytes(source, data)
+                atomic_json(metadata, {'sourceUrl': page['sourceUrl']})
+                checkpoint = directory / 'checkpoint-done.json'
+                done = json.loads(checkpoint.read_text('utf-8')) if checkpoint.is_file() else {}
+                if done.get('source_sha256') == hashlib.sha256(data).hexdigest() and done.get('specDigest') == spec_digest and (directory / 'bundle.zip').is_file():
+                    try:
+                        unpack_page_bundle(directory / 'bundle.zip', directory / 'restored')
+                        continue
+                    except (ValueError, OSError):
+                        pass
+                normalized = directory / 'normalized.png'
+                _normalize_source_canvas(source, normalized, spec.get('canvasWidth') or 1920, spec.get('canvasHeight') or 1080)
+                prepared.append((page['originalPage'], normalized))
+            except Exception:
+                continue
+        if len(prepared) < 2:
+            return {}
+        from ..native_synthesis.pipeline import reconstruct_deck_native
+        from ..config import Image2PPTConfig
+        cfg = Image2PPTConfig.from_worker_spec(spec)
+        try:
+            with pool.scope():
+                token = render_preference.set(self.config.render_backend)
+                try:
+                    result = reconstruct_deck_native([path for _, path in prepared], root / 'batch_synthesis',
+                        config=cfg, canonical_16_9=None, run_vlm_review=cfg.synthesis.run_vlm_review,
+                        use_matting=cfg.synthesis.use_matting)
+                finally:
+                    render_preference.reset(token)
+            if len(result['pages']) != len(prepared):
+                return {}
+            return {number: Path(item['ir']) for (number, _), item in zip(prepared, result['pages'])}
+        except Exception:
+            return {}
+
     def run(self, spec):
         with self._run_lock:
             return self._run(spec)
@@ -120,6 +192,7 @@ class Runner:
                 self.request('POST', '/ppt/internal/worker/jobs/' + spec['jobKey'] + '/complete', json=result)
                 return result
         pool = KeyPool(spec)
+        batch_irs = self._batch_reconstruct(spec, root, pool, spec_digest)
         pages = []
         irs = []
         processed = 0
@@ -160,15 +233,16 @@ class Runner:
                         source = directory / 'source-image'
                         atomic_bytes(source, source_bytes)
                         normalized = directory / 'normalized.png'
-                        with Image.open(source) as image:
-                            image.convert('RGB').resize((spec.get('canvasWidth') or 1920,
-                                spec.get('canvasHeight') or 1080)).save(normalized)
-                        with pool.scope():
-                            render_token = render_preference.set(self.config.render_backend)
-                            try:
-                                ir = self.reconstruct(normalized, directory, spec)
-                            finally:
-                                render_preference.reset(render_token)
+                        _normalize_source_canvas(source, normalized, spec.get('canvasWidth') or 1920,
+                                                 spec.get('canvasHeight') or 1080)
+                        ir = batch_irs.get(number)
+                        if ir is None:
+                            with pool.scope():
+                                render_token = render_preference.set(self.config.render_backend)
+                                try:
+                                    ir = self.reconstruct(normalized, directory, spec)
+                                finally:
+                                    render_preference.reset(render_token)
                         pack_page_bundle(directory, ir, bundle)
                         ir = unpack_page_bundle(bundle, directory)
                     self.request('PUT', page['uploadBundleUrl'], content=bundle.read_bytes(),

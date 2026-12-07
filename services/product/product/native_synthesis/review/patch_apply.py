@@ -1,9 +1,6 @@
 """1-shot whole-slide visual self-review & deterministic locked-field patch application."""
 from __future__ import annotations
-from .patch_request import (
-    _canonical_text_for_diff, _is_pure_formatting_edit,
-    _unwrap_refinement_patch, request_one_shot_patch,
-)
+from . import patch_request as _helpers_patch_request
 from ..core.geometry import inter_area as _inter_area
 from ..core.geometry import iou as _iou
 from ..core.color_lab import contrast_ratio_rgb as _contrast_ratio_rgb
@@ -14,7 +11,6 @@ import inspect
 import copy
 import math
 import numpy as np
-import inspect
 from .. import style_measure as _style_measure
 from ..contracts import AssetPatch, CVAnchor, CVAnchorPack, CropRefinementPatch, NativeSlideBlueprint, RefinementPatch, contains_pictograph, strip_hallucinated_pictographs
 from ..cv_anchors import delta_e_cie2000, hex_to_rgb, measure_boundary_de2000, rgb_to_lab
@@ -280,12 +276,12 @@ def apply_refinement_patch(
         if cand_bbox is not None:
             max_delta = max(abs(float(a) - float(b)) for a, b in zip(cand_bbox, target.bbox))
             resolves_overlap = sp.id in overlapping_ids
-            anc_match = matched_anc or _osr_ns._matches_cv_anchor(
+            anc_match = matched_anc or _matches_cv_anchor(
                 cand_bbox, sp.anchor_id, anchor_by_id, anchor_list, src_lab, fg_ink_mask,
                 is_ellipse=(target.geometry == 'ellipse'),
             )
-            old_edge = _osr_ns._box_edge_strength(gray_src, target.bbox)
-            new_edge = _osr_ns._box_edge_strength(gray_src, cand_bbox)
+            old_edge = _box_edge_strength(gray_src, target.bbox)
+            new_edge = _box_edge_strength(gray_src, cand_bbox)
             if (
                 not resolves_overlap
                 and not anc_match
@@ -412,7 +408,7 @@ def apply_refinement_patch(
                 tb_exp = str(tb_t.explicit_text or '') if tb_t is not None else ''
                 old_raw = str((orig_tn or {}).get('source_text') or (orig_tn or {}).get('text') or tb_exp or '')
                 cur_txt = str((orig_tn or {}).get('text') or old_raw)
-                if any(_osr_ns._is_pure_formatting_edit(c_old, new_txt) for c_old in (old_raw, cur_txt, tb_exp) if c_old):
+                if any(_helpers_patch_request._is_pure_formatting_edit(c_old, new_txt) for c_old in (old_raw, cur_txt, tb_exp) if c_old):
                     rejected_patch_items.append(f'text_patch_text:{tp.id}:pure_formatting')
                 else:
                     if tb_t is not None:

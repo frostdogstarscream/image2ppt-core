@@ -1,136 +1,23 @@
 """Phase 5A deterministic regional quality gate & Phase 5C atomic disjoint PatchGroup rollback."""
 
 from __future__ import annotations
+from . import gate_checks as _helpers_gate_checks
 
-from ..core.geometry import inter_area as _inter_area
-
-from ..core.geometry import ioa as _ioa
-
-from ..core.geometry import iou as _iou
-
-from ..core.geometry import center_in as _center_in
-
-from ..core.geometry import clip_xywh as _clip_xywh
-
-from ..core.state import _clone_asset_record
-
-from ..core.state import clone_measured_state
+from ..core.lineage import EntityLineage
 
 from ..core.state import normalize_asset_bundle
-
-from collections.abc import Sequence
-
-import copy
-
-from difflib import SequenceMatcher
 
 import math
 
 from pathlib import Path
 
-import re
-
-import cv2
-
-import numpy as np
-
-from PIL import Image, ImageDraw
-
 from ...parallel_office import _node_bleed_margin_px
 
-from ...scorecard import inspect_pptx, text_layout_conflicts
-
-from ..data_graphics import normalized_label, text_ownership
-
-from ..contracts import (
-    AssetBundle,
-    CVAnchorPack,
-    CropRefinementPatch,
-    FailingRegion,
-    NativeShapeSpec,
-    NativeSlideBlueprint,
-    RefinementPatch,
-    contains_pictograph,
-)
-
-from ..cv_anchors import delta_e_cie2000, hex_to_rgb, rgb_to_lab
-
-_SLIVER_EXEMPT_ROLES = {'accent_bar', 'divider_line', 'connector_arrow', 'arrow_tag'}
-
-_SLIVER_EXEMPT_GEOMS = {'line', 'upArrow', 'downArrow', 'leftArrow', 'rightArrow'}
+from ..contracts import AssetBundle, CropRefinementPatch, NativeSlideBlueprint, RefinementPatch
 
 import json  # noqa: E402
 
-
 from .. import regional_gate as _legacy_ns
-
-def composite_local_preview(
-    bg_rgb: np.ndarray,
-    measured: dict,
-    asset_bundle: AssetBundle | None,
-    work_dir: Path | None,
-    window: tuple[int, int, int, int],
-) -> np.ndarray:
-    """Fast `<50ms` Tier-1 local region compositor pre-filter (bg + shapes + RGBA assets + glyph bars)."""
-    wx0, wy0, wx1, wy1 = window
-    cw, ch = max(1, wx1 - wx0), max(1, wy1 - wy0)
-    canvas = Image.fromarray(bg_rgb[wy0:wy1, wx0:wx1]).convert('RGBA')
-    bp: NativeSlideBlueprint = measured['blueprint']
-    styles: dict[str, dict] = measured.get('shape_styles') or {}
-    bundle = normalize_asset_bundle(asset_bundle, measured)
-    sup_s = set(bundle.suppressed_shape_ids) | set(bundle.preserved_shell_shape_ids)
-    sup_t = set(bundle.suppressed_text_ids)
-
-    for s in list(bp.shapes) + list(bundle.discovered_dividers):
-        if s.id in sup_s or _inter_area(s.bbox, [wx0, wy0, cw, ch]) <= 0.0:
-            continue
-        st = styles.get(s.id) or {}
-        fhex = str(st.get('fill') or s.fill_color or 'FFFFFF')
-        if fhex == 'none':
-            continue
-        op = int(round(255.0 * float(st.get('fill_opacity', s.fill_opacity if s.fill_opacity is not None else 1.0))))
-        rgb = hex_to_rgb(fhex)
-        ov = Image.new('RGBA', (cw, ch), (0, 0, 0, 0))
-        dr = ImageDraw.Draw(ov)
-        rx0, ry0 = s.bbox[0] - wx0, s.bbox[1] - wy0
-        rx1, ry1 = rx0 + s.bbox[2], ry0 + s.bbox[3]
-        if s.geometry == 'ellipse':
-            dr.ellipse([rx0, ry0, rx1, ry1], fill=(*rgb, op))
-        elif s.geometry == 'roundRect':
-            rad = int(round(float(st.get('corner_radius_px') or s.corner_radius_px or 8.0)))
-            dr.rounded_rectangle([rx0, ry0, rx1, ry1], radius=max(1, rad), fill=(*rgb, op))
-        else:
-            dr.rectangle([rx0, ry0, rx1, ry1], fill=(*rgb, op))
-        canvas = Image.alpha_composite(canvas, ov)
-
-    if work_dir is not None:
-        for a in bundle.assets:
-            if not isinstance(a, dict) or a.get('asset_kind') == 'vector_icon' or not a.get('bbox') or not a.get('path'):
-                continue
-            abb = a['bbox']
-            if _inter_area(abb, [wx0, wy0, cw, ch]) <= 0.0:
-                continue
-            fp = work_dir / str(a['path'])
-            if not fp.is_file():
-                continue
-            try:
-                with Image.open(fp) as im:
-                    aw_t = max(1, int(round(float(abb[2]))))
-                    ah_t = max(1, int(round(float(abb[3]))))
-                    rgba_p = im.convert('RGBA').resize((aw_t, ah_t), Image.Resampling.BILINEAR)
-                ov = Image.new('RGBA', (cw, ch), (0, 0, 0, 0))
-                ov.paste(rgba_p, (int(round(float(abb[0]) - wx0)), int(round(float(abb[1]) - wy0))), rgba_p)
-                canvas = Image.alpha_composite(canvas, ov)
-            except Exception:
-                continue
-
-    for tn in (measured.get('text_nodes') or []):
-        if tn['id'] in sup_t:
-            continue
-        # Lightweight proxy leaves text glyphs transparent so shape/asset backdrop error dominates
-        _ = tn
-    return np.asarray(canvas.convert('RGB'))
-
 
 def _unpack_state(state: dict) -> tuple[dict, AssetBundle, dict | None, dict | None, Path | None]:
     measured = state['measured'] if 'measured' in state and isinstance(state['measured'], dict) else state
@@ -139,7 +26,6 @@ def _unpack_state(state: dict) -> tuple[dict, AssetBundle, dict | None, dict | N
     ir = state.get('ir')
     wdir = Path(state['work_dir']) if state.get('work_dir') is not None else None
     return measured, bundle, bg_result, ir, wdir
-
 
 def _collect_object_inventory(measured: dict, bundle: AssetBundle) -> dict[str, dict]:
     bp: NativeSlideBlueprint = measured['blueprint']
@@ -230,7 +116,6 @@ def _collect_object_inventory(measured: dict, bundle: AssetBundle) -> dict[str, 
             }
     return inv
 
-
 def build_disjoint_patch_groups(
     pass1_state: dict,
     pass2_state: dict,
@@ -239,11 +124,11 @@ def build_disjoint_patch_groups(
 ) -> list[dict]:
     """Give each changed source object its own verification window. Replacement layers share a decision."""
     w, h = int(image_size[0]), int(image_size[1])
-    m1, b1, _, _, _ = _legacy_ns._unpack_state(pass1_state)
-    m2, b2, _, _, _ = _legacy_ns._unpack_state(pass2_state)
+    m1, b1, _, _, _ = _unpack_state(pass1_state)
+    m2, b2, _, _, _ = _unpack_state(pass2_state)
 
-    inv1 = _legacy_ns._collect_object_inventory(m1, b1)
-    inv2 = _legacy_ns._collect_object_inventory(m2, b2)
+    inv1 = _collect_object_inventory(m1, b1)
+    inv2 = _collect_object_inventory(m2, b2)
 
     explicit_ids: set[str] = set()
     if patch is not None:
@@ -260,7 +145,7 @@ def build_disjoint_patch_groups(
     verified_text = {}
     for tb in m2['blueprint'].text_blocks:
         if tb.ocr_ids and all(oid in ocr for oid in tb.ocr_ids):
-            verified_text[tb.id] = _legacy_ns._norm_text(''.join(ocr[oid] for oid in tb.ocr_ids))
+            verified_text[tb.id] = _helpers_gate_checks._norm_text(''.join(ocr[oid] for oid in tb.ocr_ids))
 
     src_bbs_1 = m1.get('source_bboxes') or {}
     src_bbs_2 = m2.get('source_bboxes') or {}
@@ -295,8 +180,8 @@ def build_disjoint_patch_groups(
 
         expected = verified_text.get(oid)
         is_tfix = bool(expected and r2 and r2['kind'] == 'text'
-                       and _legacy_ns._norm_text(r2.get('text', '')) == expected
-                       and (r1 is None or _legacy_ns._norm_text(r1.get('text', '')) != expected))
+                       and _helpers_gate_checks._norm_text(r2.get('text', '')) == expected
+                       and (r1 is None or _helpers_gate_checks._norm_text(r1.get('text', '')) != expected))
         changed_items.append((oid, (wx0, wy0, wx1, wy1), is_tfix))
 
     if not changed_items:
@@ -314,7 +199,10 @@ def build_disjoint_patch_groups(
         return oid
 
     for oid in owners:
-        native_id = oid.removeprefix('va_solid_').removeprefix('svec-').removeprefix('shell_')
+        lineage = m2.get('lineage') or EntityLineage()
+        if oid not in lineage.sources and m1.get('lineage'):
+            lineage = m1['lineage']
+        native_id = lineage.source_for(oid)
         if native_id in owners:
             owners[root(oid)] = root(native_id)
         for measured in (m1, m2):
@@ -338,6 +226,5 @@ def build_disjoint_patch_groups(
         out_groups.append({**group, 'group_id': f'pg-{seq:02d}',
                            'bbox': [float(x0), float(y0), float(x1 - x0), float(y1 - y0)]})
     return out_groups
-
 
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]

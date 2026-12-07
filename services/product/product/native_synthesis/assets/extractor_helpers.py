@@ -29,7 +29,6 @@ from .alpha_unmix import _unmix_fg_solid_core
 from .widget_solid_core import evaluate_widget_reconstruction
 from .widget_solid_core import extract_solid_core_widget_png
 
-
 def _extract_asset_pixels(
     *, crop, bw, bh, y1, _has_regular_child_text, _resolve_seed_bbox, _suppress_icon_duplicate_texts, ap,
     base_box, bg_clean_rgb, cleaned_ocr, extracted_assets, extracted_icon_boxes, h_img,
@@ -37,7 +36,7 @@ def _extract_asset_pixels(
     limits, matting_mod, peer_slot, photo_boxes, png_path, quality_by_id, raw_discovered_dividers,
     re_mode, rel_asset_path, shape_recon_suspect, sibling_boxes, sibling_limits, source_bboxes,
     source_lab, source_rgb, suppressed_shape_ids, text_excl, text_free_surface, va, vector_shapes, w_img,
-    work_bp, work_parent_of, work_styles, x0, x1, y0, shape_suppression_owner=None
+    work_bp, work_parent_of, work_styles, x0, x1, y0, shape_suppression_owner=None, lineage=None
 ):
     shape_suppression_owner = {} if shape_suppression_owner is None else shape_suppression_owner
     if va.asset_kind == 'embedded_ui':
@@ -554,6 +553,8 @@ def _extract_asset_pixels(
                     if p_sh.id not in suppressed_shape_ids:
                         suppressed_shape_ids.append(p_sh.id)
                     shape_suppression_owner[p_sh.id] = va.id
+                    if lineage is not None:
+                        lineage.record(p_sh.id, va.id, 'solid_png')
                     handled_shape_widgets.add(p_sh.id)
                     _suppress_icon_duplicate_texts([float(fx), float(fy), float(fw), float(fh)], va.id)
                     extracted_icon_boxes.append([float(fx), float(fy), float(fw), float(fh)])
@@ -715,6 +716,8 @@ def _extract_asset_pixels(
             )
             if vec is not None:
                 vector_shapes.append(vec)
+                if lineage is not None:
+                    lineage.record(va.id, vec.id, 'vector_custom')
                 extracted_icon_boxes.append([float(fx), float(fy), float(fw), float(fh)])
                 quality_by_id[va.id] = {**gate_report, 'mode': 'vector_icon', 'raw_cut_edge_px': 0}
                 extracted_assets.append({

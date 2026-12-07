@@ -2,14 +2,15 @@
 stroke-halo scenic text erase, and full source CC + radial drop-shadow footprint erase."""
 
 from __future__ import annotations
+from . import donor_and_layerd as _helpers_donor_and_layerd
+from . import footprint as _helpers_footprint
+from . import plane_and_lama as _helpers_plane_and_lama
 
 from ..core.geometry import union_box as _union_box
 
 from ..core.geometry import inter_area as _inter_area
 
 from collections.abc import Sequence
-
-import json
 
 import math
 
@@ -26,7 +27,6 @@ from ...materialize import digest
 from ..contracts import CVAnchorPack, NativeSlideBlueprint
 
 from ..cv_anchors import delta_e_cie2000, expand_logo_bbox_cc, matching_logo_bounds, rgb_to_lab
-
 
 from .. import clean_canvas as _cc_ns
 
@@ -71,9 +71,9 @@ def build_clean_background(
         }
 
     src_lab = rgb_to_lab(src_rgb)
-    resolved_master = _cc_ns._resolve_master_plate(master_plate, masks, anchor_pack, (h, w))
-    master_valid = _cc_ns._lookup_mask('master_valid_mask', masks, ink_masks, (h, w))
-    static_master = _cc_ns._resolve_static_master_mask(masks, anchor_pack, (h, w))
+    resolved_master = _helpers_footprint._resolve_master_plate(master_plate, masks, anchor_pack, (h, w))
+    master_valid = _helpers_footprint._lookup_mask('master_valid_mask', masks, ink_masks, (h, w))
+    static_master = _helpers_footprint._resolve_static_master_mask(masks, anchor_pack, (h, w))
 
     # Map CV anchor & solver source bboxes for pre-shrunk footprint union
     anchor_by_id = {a.id: a for a in (anchor_pack.anchors if anchor_pack is not None else [])}
@@ -116,7 +116,7 @@ def build_clean_background(
                 ub = list(matches[0])
         shape_u_boxes[s.id] = ub
         if s.id not in shells:
-            _cc_ns._mask_bbox(all_seed_union, ub, pad=8)
+            _helpers_footprint._mask_bbox(all_seed_union, ub, pad=8)
     for a in blueprint.visual_assets:
         ub = _get_source_union_box(a.id, a.bbox, getattr(a, 'anchor_id', None), getattr(a, 'merge_anchor_ids', ()))
         if a.asset_kind == 'logo':
@@ -124,17 +124,17 @@ def build_clean_background(
                 ub = _union_box(ub, anchor_pack.theme.master_logo_bbox)
             ub = _union_box(ub, expand_logo_bbox_cc(src_rgb, ub))
         asset_u_boxes[a.id] = ub
-        _cc_ns._mask_bbox(all_seed_union, ub, pad=8)
+        _helpers_footprint._mask_bbox(all_seed_union, ub, pad=8)
     for tb in blueprint.text_blocks:
         if not getattr(tb, 'intrinsic', False):
-            _cc_ns._mask_bbox(all_seed_union, tb.bbox, pad=6)
+            _helpers_footprint._mask_bbox(all_seed_union, tb.bbox, pad=6)
 
     # Preserve declared scenery beyond the known foreground footprints. A
     # deck-wide master mask can omit page-specific waves or decorations.
     untouched_scenery = np.zeros((h, w), dtype=bool)
     for kb in bg.scenery_keep_bboxes:
         if len(kb) == 4:
-            _cc_ns._mask_bbox(untouched_scenery, kb, pad=0)
+            _helpers_footprint._mask_bbox(untouched_scenery, kb, pad=0)
     # Only confirmed owners can supersede declared scenery.
     if static_master is None and untouched_scenery.any():
         static_master = untouched_scenery
@@ -143,13 +143,13 @@ def build_clean_background(
     for asset in extracted_assets:
         ub = asset_u_boxes.get(asset['id'], asset['bbox'])
         if asset.get('asset_kind') == 'logo' or any(a.id == asset['id'] and a.asset_kind == 'logo' for a in blueprint.visual_assets):
-            _cc_ns._mask_bbox(excluded_owners, ub, pad=16)
+            _helpers_footprint._mask_bbox(excluded_owners, ub, pad=16)
         elif (confirmed_asset_ids is None or asset['id'] in confirmed_asset_ids) and (ub[1] <= .14*h or (ub[1] >= .72*h and ub[1]+ub[3] >= .75*h)):
-            _cc_ns._mask_bbox(excluded_owners, ub, pad=12)
+            _helpers_footprint._mask_bbox(excluded_owners, ub, pad=12)
     for shape in blueprint.shapes:
         ub = shape_u_boxes.get(shape.id, shape.bbox)
         if shape.id not in shells and (ub[1] <= .14*h or (ub[1] >= .72*h and ub[1]+ub[3] >= .75*h)):
-            _cc_ns._mask_bbox(excluded_owners, ub, pad=12)
+            _helpers_footprint._mask_bbox(excluded_owners, ub, pad=12)
     if static_master is not None:
         static_master = static_master.copy() & ~excluded_owners
     if master_valid is not None:
@@ -193,7 +193,7 @@ def build_clean_background(
         if confirmed_asset_ids is None or aid in confirmed_asset_ids or f'svec-{aid}' in confirmed_asset_ids:
             count_owner(box)
         elif not any(_inter_area(box, ob) >= 0.8 * box[2] * box[3] for ob in opaque_boxes):
-            _cc_ns._mask_bbox(global_protect_mask, box, pad=2)
+            _helpers_footprint._mask_bbox(global_protect_mask, box, pad=2)
     for text in blueprint.text_blocks:
         if not text.intrinsic:
             text_box = _get_source_union_box(text.id, text.bbox)
@@ -273,7 +273,7 @@ def build_clean_background(
                 support = cv2.dilate(support.astype('uint8'), kernel).astype(bool)
                 untouched_scenery &= ~support
             else:
-                support = _cc_ns._expand_footprint_and_shadow(
+                support = _helpers_footprint._expand_footprint_and_shadow(
                     src_rgb,
                     src_lab,
                     ub,
@@ -284,7 +284,7 @@ def build_clean_background(
                     shadow_sweep_px=0,
                     base_pad=3,
                 )
-                support &= _cc_ns._compute_scenic_text_halo_mask(src_rgb, src_lab, ub, ub[3], blocked=global_protect_mask)
+                support &= _helpers_footprint._compute_scenic_text_halo_mask(src_rgb, src_lab, ub, ub[3], blocked=global_protect_mask)
             shell_asset_support[a.id] = support
             support &= ~global_protect_mask
             if a.asset_kind == 'logo':
@@ -299,13 +299,13 @@ def build_clean_background(
                 icon_repairs.append(([x, y, w_icon, h_icon], None, support[y : y + h_icon, x : x + w_icon].copy()))
             continue
         if a.asset_kind == 'logo':
-            logo_erase_mask |= _cc_ns._expand_footprint_and_shadow(
+            logo_erase_mask |= _helpers_footprint._expand_footprint_and_shadow(
                 src_rgb, src_lab, ub, all_seed_union, **protection,
                 grow_x=80, grow_y=24, shadow_sweep_px=16, base_pad=10,
                 static_guard=static_master, master_plate=resolved_master,
             )
         else:
-            non_logo_erase_mask |= _cc_ns._expand_footprint_and_shadow(
+            non_logo_erase_mask |= _helpers_footprint._expand_footprint_and_shadow(
                 src_rgb, src_lab, ub, all_seed_union, **protection,
                 grow_x=28, grow_y=24, shadow_sweep_px=24, base_pad=12,
                 static_guard=static_master, master_plate=resolved_master,
@@ -369,7 +369,7 @@ def build_clean_background(
             if not has_native_shadow or has_support:
                 sw_px = 0
         style = shape_styles.get(s.id) or {}
-        non_logo_erase_mask |= _cc_ns._expand_footprint_and_shadow(
+        non_logo_erase_mask |= _helpers_footprint._expand_footprint_and_shadow(
             src_rgb, src_lab, ub, all_seed_union, **protection,
             geometry=s.geometry, line_color=(style.get('line') or {}).get('color') or s.stroke_color,
             radius=style.get('corner_radius_px', s.corner_radius_px),
@@ -407,17 +407,17 @@ def build_clean_background(
         if asset.asset_kind != 'logo' and (confirmed_asset_ids is None or asset.id in confirmed_asset_ids):
             support = _asset_alpha_support(extracted_by_id.get(asset.id, {}), asset.bbox, out_root, (h, w))
             if support is None:
-                _cc_ns._mask_bbox(neighbor_cores, asset_u_boxes.get(asset.id, asset.bbox))
+                _helpers_footprint._mask_bbox(neighbor_cores, asset_u_boxes.get(asset.id, asset.bbox))
             else:
                 neighbor_cores |= support
     for shape in blueprint.shapes:
         if shape.id not in shells:
-            _cc_ns._mask_bbox(neighbor_cores, shape_u_boxes.get(shape.id, shape.bbox))
+            _helpers_footprint._mask_bbox(neighbor_cores, shape_u_boxes.get(shape.id, shape.bbox))
     for asset in extracted_assets:
         if (confirmed_asset_ids is None or asset['id'] in confirmed_asset_ids) and asset['id'].removeprefix('shell_').removeprefix('va_solid_') not in shells:
             support = _asset_alpha_support(asset, asset['bbox'], out_root, (h, w))
             if support is None:
-                _cc_ns._mask_bbox(neighbor_cores, asset['bbox'])
+                _helpers_footprint._mask_bbox(neighbor_cores, asset['bbox'])
             else:
                 neighbor_cores |= support
     work_src, layerd_settled_mask, settled_ids = _cc_ns._pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, global_protect_mask, all_seed_union, neighbor_cores)
@@ -427,7 +427,7 @@ def build_clean_background(
     if anchor_pack is not None:
         for sb_b in anchor_pack.stripped_bullet_boxes:
             if len(sb_b) == 4:
-                _cc_ns._mask_bbox(erase_mask, sb_b, pad=6)
+                _helpers_footprint._mask_bbox(erase_mask, sb_b, pad=6)
 
     scenic_text_boxes = []
     scenic_records = []
@@ -437,20 +437,20 @@ def build_clean_background(
         if s.id in shells:
             continue
         if s.id in opaque_shape_ids:
-            _cc_ns._mask_bbox(blocked_text, shape_u_boxes[s.id], pad=0)
+            _helpers_footprint._mask_bbox(blocked_text, shape_u_boxes[s.id], pad=0)
         elif s.geometry == 'line':
-            _cc_ns._mask_bbox(blocked_text, shape_u_boxes[s.id], pad=1)
+            _helpers_footprint._mask_bbox(blocked_text, shape_u_boxes[s.id], pad=1)
     for aid, box in asset_u_boxes.items():
-        support = _cc_ns._asset_alpha_support(extracted_by_id.get(aid, {}), box, out_root, (h, w))
+        support = _helpers_donor_and_layerd._asset_alpha_support(extracted_by_id.get(aid, {}), box, out_root, (h, w))
         if support is not None:
             blocked_text |= support
         elif aid in shell_asset_support:
             blocked_text |= shell_asset_support[aid]
         else:
-            _cc_ns._mask_bbox(blocked_text, box, pad=0)
+            _helpers_footprint._mask_bbox(blocked_text, box, pad=0)
     for intrinsic in blueprint.text_blocks:
         if intrinsic.intrinsic:
-            _cc_ns._mask_bbox(blocked_text, intrinsic.bbox, pad=2)
+            _helpers_footprint._mask_bbox(blocked_text, intrinsic.bbox, pad=2)
     for tb in blueprint.text_blocks:
         if getattr(tb, 'intrinsic', False) or tb.id in settled_ids:
             continue
@@ -459,7 +459,7 @@ def build_clean_background(
         is_inside_erased_shape = any(_inter_area(t_ub, box) >= 0.85 * t_area for box in opaque_boxes)
         if is_inside_erased_shape:
             # Parent container's full interior is already erased; add tight margin for any overhanging stroke
-            _cc_ns._mask_bbox(erase_mask, t_ub, pad=6)
+            _helpers_footprint._mask_bbox(erase_mask, t_ub, pad=6)
             continue
 
         # Unparented scenic/background text: erase exact glyph stroke CCs + max(6, round(0.18 * h_line)) halo
@@ -468,9 +468,9 @@ def build_clean_background(
         handled_by_ocr = False
         for oid in (tb.ocr_ids or []):
             s_oid = str(oid)
-            m_ink = _cc_ns._lookup_mask(f'ink:{s_oid}', masks, ink_masks, (h, w))
+            m_ink = _helpers_footprint._lookup_mask(f'ink:{s_oid}', masks, ink_masks, (h, w))
             if m_ink is None:
-                m_ink = _cc_ns._lookup_mask(s_oid, masks, ink_masks, (h, w))
+                m_ink = _helpers_footprint._lookup_mask(s_oid, masks, ink_masks, (h, w))
             if s_oid in clean_ocr_by_id:
                 ln_box = clean_ocr_by_id[s_oid].clean_bbox
                 raw_box = clean_ocr_by_id[s_oid].raw_bbox
@@ -481,13 +481,13 @@ def build_clean_background(
             else:
                 scan_box = t_ub
                 ln_box = t_ub
-            text_mask |= _cc_ns._compute_scenic_text_halo_mask(src_rgb, src_lab, scan_box, float(ln_box[3]), m_ink, blocked_text)
+            text_mask |= _helpers_footprint._compute_scenic_text_halo_mask(src_rgb, src_lab, scan_box, float(ln_box[3]), m_ink, blocked_text)
             handled_by_ocr = True
 
         if not handled_by_ocr:
             n_lines = max(1, str(tb.explicit_text or '').count('\n') + 1)
             est_h_line = float(t_ub[3]) / float(n_lines)
-            text_mask |= _cc_ns._compute_scenic_text_halo_mask(src_rgb, src_lab, t_ub, est_h_line, None, blocked_text)
+            text_mask |= _helpers_footprint._compute_scenic_text_halo_mask(src_rgb, src_lab, t_ub, est_h_line, None, blocked_text)
         ys, xs = np.where(text_mask)
         glyph_lab = None
         if xs.size:
@@ -529,7 +529,7 @@ def build_clean_background(
             if im.size == (w, h):
                 donors.append(np.asarray(im.convert('RGB')))
 
-    work, rem_mask = _cc_ns._try_donor_fill(
+    work, rem_mask = _helpers_donor_and_layerd._try_donor_fill(
         work,
         erase_mask,
         donors,
@@ -543,7 +543,7 @@ def build_clean_background(
         work, rem_mask = _cc_ns._try_layerd_base_fill(work, rem_mask, Path(layer_dir) if layer_dir is not None else None, prefixes=prefixes)
 
     if bg.mode == 'scenery_cleanplate':
-        _cc_ns._fill_highlight_text_bands(work, rem_mask, erase_mask | global_protect_mask, scenic_text_boxes)
+        _helpers_plane_and_lama._fill_highlight_text_bands(work, rem_mask, erase_mask | global_protect_mask, scenic_text_boxes)
     smooth_excl = erase_mask.copy()
     restored = erase_mask & ~rem_mask
     if restored.any():
@@ -575,7 +575,7 @@ def build_clean_background(
                 dil &= (erase_mask | (~static_master))
             dil &= ~global_protect_mask
             inpainted = lama_client(work.copy(), dil)
-            inpainted = _cc_ns._guard_lama_bright_band_smudge(inpainted, dil, erase_mask)
+            inpainted = _helpers_plane_and_lama._guard_lama_bright_band_smudge(inpainted, dil, erase_mask)
             work[dil] = inpainted[dil]
         else:
             work = cv2.inpaint(work, rem_mask.astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
@@ -585,7 +585,7 @@ def build_clean_background(
     work[preserve] = work_src[preserve]
     settled_restore = layerd_settled_mask & ~non_logo_erase_mask
     work[settled_restore] = work_src[settled_restore]
-    _cc_ns._repair_under_text_residuals(
+    _helpers_plane_and_lama._repair_under_text_residuals(
         work,
         src_lab,
         icon_repairs,
@@ -594,7 +594,7 @@ def build_clean_background(
         all_seed_union,
         lama_client,
     )
-    _cc_ns._repair_under_text_residuals(work, src_lab, scenic_records, erase_mask, blocked_text, all_seed_union, lama_client)
+    _helpers_plane_and_lama._repair_under_text_residuals(work, src_lab, scenic_records, erase_mask, blocked_text, all_seed_union, lama_client)
     rel_out = Path(out_filename)
     bg_file = out_root / rel_out
     bg_file.parent.mkdir(parents=True, exist_ok=True)
@@ -606,6 +606,5 @@ def build_clean_background(
         'asset_path': rel_out.as_posix(),
         'sha256': digest(bg_file),
     }
-
 
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_cc_ns"]

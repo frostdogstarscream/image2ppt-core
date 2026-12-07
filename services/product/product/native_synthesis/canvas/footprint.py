@@ -3,13 +3,7 @@ stroke-halo scenic text erase, and full source CC + radial drop-shadow footprint
 
 from __future__ import annotations
 
-from ..core.geometry import union_box as _union_box
-
-from ..core.geometry import inter_area as _inter_area
-
 from collections.abc import Sequence
-
-import json
 
 import math
 
@@ -21,12 +15,9 @@ import numpy as np
 
 from PIL import Image
 
-from ...materialize import digest
+from ..contracts import CVAnchorPack
 
-from ..contracts import CVAnchorPack, NativeSlideBlueprint
-
-from ..cv_anchors import delta_e_cie2000, expand_logo_bbox_cc, matching_logo_bounds, rgb_to_lab
-
+from ..cv_anchors import delta_e_cie2000, rgb_to_lab
 
 from .. import clean_canvas as _cc_ns
 
@@ -38,7 +29,6 @@ def _mask_bbox(mask: np.ndarray, box: Sequence[float], pad: int = 0) -> None:
     y1 = min(h, int(math.ceil(float(box[1]) + float(box[3]))) + pad)
     if x1 > x0 and y1 > y0:
         mask[y0:y1, x0:x1] = True
-
 
 def _lookup_mask(
     key: str | None,
@@ -54,7 +44,6 @@ def _lookup_mask(
             if isinstance(arr, np.ndarray) and arr.shape[:2] == shape_hw:
                 return arr.astype(bool) if arr.ndim == 2 else None
     return None
-
 
 def _resolve_master_plate(
     master_plate: np.ndarray | None,
@@ -82,7 +71,6 @@ def _resolve_master_plate(
                 return arr
     return None
 
-
 def _resolve_static_master_mask(
     masks: dict[str, np.ndarray] | None,
     anchor_pack: CVAnchorPack | None,
@@ -105,7 +93,6 @@ def _resolve_static_master_mask(
             if arr.shape == (h, w):
                 return arr >= 128
     return None
-
 
 def _fit_local_exterior_plane(
     src_rgb: np.ndarray,
@@ -163,7 +150,6 @@ def _fit_local_exterior_plane(
     bg_rgb = np.clip(coefs[0] + gx_n[..., None] * coefs[1] + gy_n[..., None] * coefs[2], 0.0, 255.0)
     return bg_rgb, rgb_to_lab(bg_rgb)
 
-
 def _expand_footprint_and_shadow(
     src_rgb: np.ndarray,
     src_lab: np.ndarray,
@@ -198,11 +184,11 @@ def _expand_footprint_and_shadow(
     wy1 = min(h, int(math.ceil(uy1)) + margin_y)
     if wx1 <= wx0 + 2 or wy1 <= wy0 + 2:
         out = np.zeros((h, w), dtype=bool)
-        _cc_ns._mask_bbox(out, ubox, pad=0)
+        _mask_bbox(out, ubox, pad=0)
         return out
 
     wh, ww = wy1 - wy0, wx1 - wx0
-    bg_rgb, bg_lab = _cc_ns._fit_local_exterior_plane(src_rgb, src_lab, ubox, (wx0, wy0, wx1, wy1), excl_other_seeds)
+    bg_rgb, bg_lab = _fit_local_exterior_plane(src_rgb, src_lab, ubox, (wx0, wy0, wx1, wy1), excl_other_seeds)
     win_rgb = src_rgb[wy0:wy1, wx0:wx1].astype(np.float32)
     win_lab = src_lab[wy0:wy1, wx0:wx1]
 
@@ -361,7 +347,6 @@ def _expand_footprint_and_shadow(
     out[wy0:wy1, wx0:wx1] = local_erase
     return out
 
-
 def _compute_scenic_text_halo_mask(
     src_rgb: np.ndarray,
     src_lab: np.ndarray,
@@ -400,7 +385,7 @@ def _compute_scenic_text_halo_mask(
     exclude[local] |= allowed
     if blocked is not None:
         allowed &= ~blocked[local]
-    _, background = _cc_ns._fit_local_exterior_plane(src_rgb, src_lab, tbox, (wx0, wy0, wx1, wy1), exclude)
+    _, background = _fit_local_exterior_plane(src_rgb, src_lab, tbox, (wx0, wy0, wx1, wy1), exclude)
     lab = src_lab[local]
     contrast = delta_e_cie2000(lab, background)
     seed = np.zeros_like(allowed)
@@ -433,6 +418,5 @@ def _compute_scenic_text_halo_mask(
     _, fringes = cv2.connectedComponents((halo | (fringe & allowed)).astype('uint8'), connectivity=8)
     out[local] = (fringe | halo) & allowed & np.isin(fringes, np.unique(fringes[strokes]))
     return out
-
 
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_cc_ns"]

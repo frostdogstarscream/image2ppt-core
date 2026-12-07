@@ -20,7 +20,7 @@ import numpy as np
 import re
 
 
-PX_PER_PT = 96.0 / 72.0
+from ..core.units import PX_PER_PT, snap_half_pt
 
 
 def _hex(rgb: Sequence[float] | np.ndarray) -> str:
@@ -101,7 +101,7 @@ def _fit_size_pt(
             pt = 0.72 * pt_h + 0.28 * med_pw
     else:
         pt = pt_h
-    size = round(max(5.5, min(72.0, pt)), 1)
+    size = snap_half_pt(pt)
     if parent_height and count and role != 'main_title':
         size = min(size, max(0.1, math.floor(10 * parent_height / (count * PX_PER_PT * 1.2)) / 10))
     return size

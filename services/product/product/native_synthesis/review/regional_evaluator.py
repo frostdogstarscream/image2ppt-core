@@ -1,10 +1,9 @@
 """Phase 5A deterministic regional quality gate & Phase 5C atomic disjoint PatchGroup rollback."""
 
 from __future__ import annotations
+from . import gate_checks as _helpers_gate_checks
 
 from ..core.geometry import inter_area as _inter_area
-
-from ..core.geometry import ioa as _ioa
 
 from ..core.geometry import iou as _iou
 
@@ -12,15 +11,9 @@ from ..core.geometry import center_in as _center_in
 
 from ..core.geometry import clip_xywh as _clip_xywh
 
-from ..core.state import _clone_asset_record
-
-from ..core.state import clone_measured_state
-
 from ..core.state import normalize_asset_bundle
 
 from collections.abc import Sequence
-
-import copy
 
 from difflib import SequenceMatcher
 
@@ -34,33 +27,15 @@ import cv2
 
 import numpy as np
 
-from PIL import Image, ImageDraw
-
 from ...parallel_office import _node_bleed_margin_px
 
-from ...scorecard import inspect_pptx, text_layout_conflicts
+from ...scorecard import inspect_pptx
 
 from ..data_graphics import normalized_label, text_ownership
 
-from ..contracts import (
-    AssetBundle,
-    CVAnchorPack,
-    CropRefinementPatch,
-    FailingRegion,
-    NativeShapeSpec,
-    NativeSlideBlueprint,
-    RefinementPatch,
-    contains_pictograph,
-)
+from ..contracts import AssetBundle, CVAnchorPack, FailingRegion, NativeSlideBlueprint, contains_pictograph
 
 from ..cv_anchors import delta_e_cie2000, hex_to_rgb, rgb_to_lab
-
-_SLIVER_EXEMPT_ROLES = {'accent_bar', 'divider_line', 'connector_arrow', 'arrow_tag'}
-
-_SLIVER_EXEMPT_GEOMS = {'line', 'upArrow', 'downArrow', 'leftArrow', 'rightArrow'}
-
-import json  # noqa: E402
-
 
 from .. import regional_gate as _legacy_ns
 
@@ -138,7 +113,7 @@ def evaluate_regional_gate(
     fg_ink_union = masks.get('fg_ink_union')
     polarity_failures = 0
     pictograph_failures = 0
-    source_rows = _legacy_ns._source_text_rows(bp, pack) if office_text_lines else {}
+    source_rows = _helpers_gate_checks._source_text_rows(bp, pack) if office_text_lines else {}
     office_wrap_ids = []
     card_overflows = _legacy_ns._office_card_overflows(solved_measured, office_text_lines, pack)
     ir_nodes_by_id = {str(n.get('id', '')): n for n in ((ir or {}).get('nodes') or [])}
@@ -164,7 +139,7 @@ def evaluate_regional_gate(
         if tid in invalid_text:
             _emit_region(src_bb, ['unmatched_ocr'], [tid])
         if tid not in active:
-            _, _, strokes, region = _legacy_ns._text_ink_region(src_lab, src_bb)
+            _, _, strokes, region = _helpers_gate_checks._text_ink_region(src_lab, src_bb)
             glyph_mask[region] |= cv2.dilate(strokes.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
             continue
         t_trigs: list[str] = []
@@ -180,13 +155,13 @@ def evaluate_regional_gate(
 
         glyph_regions = []
         if min(src_bb[2:]) >= 6 and min(rnd_bb[2:]) >= 6:
-            L_fg_s, L_bg_s, src_strokes, src_region = _legacy_ns._text_ink_region(src_lab, src_bb)
-            L_fg_r, L_bg_r, rnd_strokes, rnd_region = _legacy_ns._text_ink_region(rnd_lab, src_bb, tn)
+            L_fg_s, L_bg_s, src_strokes, src_region = _helpers_gate_checks._text_ink_region(src_lab, src_bb)
+            L_fg_r, L_bg_r, rnd_strokes, rnd_region = _helpers_gate_checks._text_ink_region(rnd_lab, src_bb, tn)
             glyph_regions = [(src_region, src_strokes), (rnd_region, rnd_strokes)]
             src_delta = L_fg_s - L_bg_s
             if abs(src_delta) >= 14.0:
                 pol_s = 1 if src_delta > 0 else -1
-                contrast = _legacy_ns._visible_text_contrast(tn, L_fg_r, L_bg_r, pol_s)
+                contrast = _helpers_gate_checks._visible_text_contrast(tn, L_fg_r, L_bg_r, pol_s)
                 if contrast < min(18.0, 0.50 * abs(src_delta)):
                     polarity_failures += 1
                     t_trigs.append('contrast_polarity_inversion')
@@ -242,7 +217,7 @@ def evaluate_regional_gate(
         if (a_rec or {}).get('border_clipped') is True:
             raw_cut_px = max(raw_cut_px, 3)
         if va.asset_kind in ('logo', 'icon') and raw_cut_px == 0:
-            raw_cut_px = _legacy_ns._check_source_cut_edge_px(src_lab, cur_bb, fg_ink_union=fg_ink_union)
+            raw_cut_px = _helpers_gate_checks._check_source_cut_edge_px(src_lab, cur_bb, fg_ink_union=fg_ink_union)
         if raw_cut_px > 0:
             cut_edge_count += 1
             a_trigs.append('raw_cut_edge')
@@ -380,7 +355,7 @@ def evaluate_regional_gate(
                 _emit_region(t_box, ['high_tile_visual_error'], ov_ids, mae_val=t_mae, de_val=t_de95)
 
     # 5. Sibling `IoA > 0.08` Overlaps
-    sibling_overlaps = _legacy_ns.compute_sibling_overlaps(solved_measured, bundle, ir=ir)
+    sibling_overlaps = _helpers_gate_checks.compute_sibling_overlaps(solved_measured, bundle, ir=ir)
     for ov in sibling_overlaps:
         _emit_region(ov['bbox'], [ov['kind']], ov['ids'])
 
@@ -437,7 +412,7 @@ def evaluate_regional_gate(
                 _emit_region(lbb, ['unmatched_ocr'], [ln.id])
 
     # 7. `exploded_view` & Sliver Checks (`inspect_pptx` + IR/PNG direct check)
-    ev_info = _legacy_ns._inspect_ir_and_assets_exploded_view(ir, bp, bundle, wdir)
+    ev_info = _helpers_gate_checks._inspect_ir_and_assets_exploded_view(ir, bp, bundle, wdir)
     ev_info.setdefault('occluded_text_count', 0)
     ev_info.setdefault('occluded_text_names', [])
     if pptx_path is not None and Path(pptx_path).is_file():
@@ -538,6 +513,5 @@ def evaluate_regional_gate(
         'global_mae': round(global_mae, 3),
         'checks': checks,
     }
-
 
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]

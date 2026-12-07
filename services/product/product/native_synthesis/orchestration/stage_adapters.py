@@ -447,45 +447,13 @@ def _run_stage6_synthesize_ir(
                 if div.parent_id:
                     m_for_ir['parent_of'][div.id] = div.parent_id
 
-    if ir_filename == 'slideir.json':
-        ir, ir_path = _compatible_stage(fn)(
-            source_path=source_path,
-            source_sha256=source_sha256,
-            image_size=image_size,
-            target_size=image_size,
-            measured=m_for_ir,
-            bg_result=bg_result,
-            extracted_assets=asset_bundle.assets,
-            asset_bundle=asset_bundle,
-            ocr_lines=ocr_lines,
-            layout_data=layout_data,
-            out_dir=out_dir,
-        )
-        return ir, ir_path
-
-    # Preserve existing `out_dir / 'slideir.json'` when synthesizing a candidate IR file in `out_dir`
-    main_ir = out_dir / 'slideir.json'
-    saved_bytes = main_ir.read_bytes() if main_ir.is_file() else None
-    try:
-        ir, tmp_ir_path = _compatible_stage(fn)(
-            source_path=source_path,
-            source_sha256=source_sha256,
-            image_size=image_size,
-            target_size=image_size,
-            measured=m_for_ir,
-            bg_result=bg_result,
-            extracted_assets=asset_bundle.assets,
-            asset_bundle=asset_bundle,
-            ocr_lines=ocr_lines,
-            layout_data=layout_data,
-            out_dir=out_dir,
-        )
-        cand_path = out_dir / ir_filename
-        shutil.copy2(tmp_ir_path, cand_path)
-    finally:
-        if saved_bytes is not None:
-            main_ir.write_bytes(saved_bytes)
-    return ir, cand_path
+    return _compatible_stage(fn)(
+        source_path=source_path, source_sha256=source_sha256,
+        image_size=image_size, target_size=image_size, measured=m_for_ir,
+        bg_result=bg_result, extracted_assets=asset_bundle.assets,
+        asset_bundle=asset_bundle, ocr_lines=ocr_lines, layout_data=layout_data,
+        out_dir=out_dir, output_ir_path=out_dir / ir_filename,
+    )
 
 
 def _decode_zip_name(info: zipfile.ZipInfo) -> str:

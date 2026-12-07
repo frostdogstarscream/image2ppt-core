@@ -6,23 +6,13 @@ from ..core.geometry import inter_area as _inter_area
 
 from ..core.geometry import ioa as _ioa
 
-from ..core.geometry import iou as _iou
-
 from ..core.geometry import center_in as _center_in
 
 from ..core.geometry import clip_xywh as _clip_xywh
 
-from ..core.state import _clone_asset_record
-
-from ..core.state import clone_measured_state
-
 from ..core.state import normalize_asset_bundle
 
 from collections.abc import Sequence
-
-import copy
-
-from difflib import SequenceMatcher
 
 import math
 
@@ -34,24 +24,11 @@ import cv2
 
 import numpy as np
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
-from ...parallel_office import _node_bleed_margin_px
+from ...scorecard import text_layout_conflicts
 
-from ...scorecard import inspect_pptx, text_layout_conflicts
-
-from ..data_graphics import normalized_label, text_ownership
-
-from ..contracts import (
-    AssetBundle,
-    CVAnchorPack,
-    CropRefinementPatch,
-    FailingRegion,
-    NativeShapeSpec,
-    NativeSlideBlueprint,
-    RefinementPatch,
-    contains_pictograph,
-)
+from ..contracts import AssetBundle, NativeSlideBlueprint
 
 from ..cv_anchors import delta_e_cie2000, hex_to_rgb, rgb_to_lab
 
@@ -59,14 +36,10 @@ _SLIVER_EXEMPT_ROLES = {'accent_bar', 'divider_line', 'connector_arrow', 'arrow_
 
 _SLIVER_EXEMPT_GEOMS = {'line', 'upArrow', 'downArrow', 'leftArrow', 'rightArrow'}
 
-import json  # noqa: E402
-
-
 from .. import regional_gate as _legacy_ns
 
 def _norm_text(t: str) -> str:
     return re.sub(r'\s+', '', t or '')
-
 
 def _lab_otsu_fg_bg(crop_lab: np.ndarray) -> tuple[float, float, np.ndarray]:
     """Separate local foreground strokes vs background surface via CIE L* Otsu bimodality.
@@ -121,7 +94,6 @@ def _lab_otsu_fg_bg(crop_lab: np.ndarray) -> tuple[float, float, np.ndarray]:
         return bg_ref_L, bg_ref_L, np.zeros((ch, cw), dtype=bool)
     return L_fg, L_bg, fg_mask
 
-
 def _text_ink_region(lab, source_box, node=None):
     """Sample the OCR ink and its immediate surface, independently of text-box padding."""
     h, w = lab.shape[:2]
@@ -142,14 +114,12 @@ def _text_ink_region(lab, source_box, node=None):
         x, y, width, height = x - 2.0, y - 2.0, width + 4.0, height + 4.0
     x, y, width, height = _clip_xywh([x, y, width, height], w, h)
     region = np.s_[int(y):int(math.ceil(y + height)), int(x):int(math.ceil(x + width))]
-    fg, bg, strokes = _legacy_ns._lab_otsu_fg_bg(lab[region])
+    fg, bg, strokes = _lab_otsu_fg_bg(lab[region])
     return fg, bg, strokes, region
-
 
 def _visible_text_contrast(node, fg, bg, sign):
     nominal = float(rgb_to_lab(np.array(hex_to_rgb(str(node.get('color') or '1F2937')), dtype=np.float32))[0])
     return min(sign * (nominal - bg), sign * (fg - bg))
-
 
 def _is_ancestor(cid: str, anc_id: str, parent_of: dict[str, str]) -> bool:
     cur = parent_of.get(cid)
@@ -160,7 +130,6 @@ def _is_ancestor(cid: str, anc_id: str, parent_of: dict[str, str]) -> bool:
         seen.add(cur)
         cur = parent_of.get(cur)
     return False
-
 
 def compute_sibling_overlaps(
     measured: dict,
@@ -231,7 +200,7 @@ def compute_sibling_overlaps(
             if explicit_nested:
                 continue
             if not comparable_h:
-                if _legacy_ns._is_ancestor(sa.id, sb.id, parent_of) or _legacy_ns._is_ancestor(sb.id, sa.id, parent_of):
+                if _is_ancestor(sa.id, sb.id, parent_of) or _is_ancestor(sb.id, sa.id, parent_of):
                     continue
                 if parent_of.get(sa.id) != parent_of.get(sb.id):
                     continue
@@ -304,7 +273,6 @@ def compute_sibling_overlaps(
 
     return overlaps
 
-
 def _check_source_cut_edge_px(
     src_lab: np.ndarray,
     bbox: Sequence[float],
@@ -366,7 +334,6 @@ def _check_source_cut_edge_px(
         if 2 <= int(seam.sum()) < int(0.80 * (rx1 - rx0)):
             cut_px += int(seam.sum())
     return cut_px
-
 
 def _inspect_ir_and_assets_exploded_view(
     ir: dict | None,
@@ -484,7 +451,6 @@ def _inspect_ir_and_assets_exploded_view(
         'text_punch_hole_names': punch_ids,
     }
 
-
 def _source_text_rows(bp, pack):
     """Count physical source rows; an OCR engine can split one row into several words."""
     if pack is None:
@@ -502,7 +468,6 @@ def _source_text_rows(bp, pack):
         counts[block.id] = len(bands)
     return counts
 
-
 def _native_layout_conflicts(measured, ir, office_lines):
     nodes = (ir or {}).get('nodes', measured.get('text_nodes', []))
     frames = {n['id']: n['bbox'] for n in nodes if n.get('type', 'text') == 'text'}
@@ -518,7 +483,6 @@ def _native_layout_conflicts(measured, ir, office_lines):
         if (parent := (measured.get('parent_of') or {}).get(t.id) or t.parent_id) in cards
     }
     return text_layout_conflicts(frames, office_lines, hosts)
-
 
 def _office_card_overflows(measured, office_lines, pack):
     """Compare the actual multi-line text footprint with its source-backed card."""
@@ -549,7 +513,6 @@ def _office_card_overflows(measured, office_lines, pack):
         if spill > tolerance:
             overflows[block.id] = round(float(spill), 2)
     return overflows
-
 
 def _office_text_regressions(old_nodes, new_nodes, old_lines, new_lines, source_rows):
     """Protect the drawn text footprint; PowerPoint may wrap outside the IR frame."""
@@ -588,9 +551,6 @@ def _office_text_regressions(old_nodes, new_nodes, old_lines, new_lines, source_
                 regressions[tid] = f'rendered_line_overlap:{tid}/{peer}'
                 break
     return regressions
-
-
-
 
 def detect_unpeeled_plate_containers(bg_clean_rgb: np.ndarray, ir: dict, *, source_rgb: np.ndarray | None = None) -> list[dict]:
     """Find bounded raster containers whose editable text has no editable backing."""

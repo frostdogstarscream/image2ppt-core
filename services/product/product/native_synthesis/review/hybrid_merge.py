@@ -1,14 +1,11 @@
 """Phase 5A deterministic regional quality gate & Phase 5C atomic disjoint PatchGroup rollback."""
 
 from __future__ import annotations
+from . import gate_checks as _helpers_gate_checks
+from . import patch_groups as _helpers_patch_groups
+from ..core.lineage import EntityLineage
 
 from ..core.geometry import inter_area as _inter_area
-
-from ..core.geometry import ioa as _ioa
-
-from ..core.geometry import iou as _iou
-
-from ..core.geometry import center_in as _center_in
 
 from ..core.geometry import clip_xywh as _clip_xywh
 
@@ -16,51 +13,25 @@ from ..core.state import _clone_asset_record
 
 from ..core.state import clone_measured_state
 
-from ..core.state import normalize_asset_bundle
-
-from collections.abc import Sequence
-
 import copy
-
-from difflib import SequenceMatcher
 
 import math
 
 from pathlib import Path
 
-import re
-
 import cv2
 
 import numpy as np
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
-from ...parallel_office import _node_bleed_margin_px
-
-from ...scorecard import inspect_pptx, text_layout_conflicts
+from ...scorecard import inspect_pptx
 
 from ..data_graphics import normalized_label, text_ownership
 
-from ..contracts import (
-    AssetBundle,
-    CVAnchorPack,
-    CropRefinementPatch,
-    FailingRegion,
-    NativeShapeSpec,
-    NativeSlideBlueprint,
-    RefinementPatch,
-    contains_pictograph,
-)
+from ..contracts import AssetBundle, CropRefinementPatch, NativeSlideBlueprint, RefinementPatch, contains_pictograph
 
-from ..cv_anchors import delta_e_cie2000, hex_to_rgb, rgb_to_lab
-
-_SLIVER_EXEMPT_ROLES = {'accent_bar', 'divider_line', 'connector_arrow', 'arrow_tag'}
-
-_SLIVER_EXEMPT_GEOMS = {'line', 'upArrow', 'downArrow', 'leftArrow', 'rightArrow'}
-
-import json  # noqa: E402
-
+from ..cv_anchors import rgb_to_lab
 
 from .. import regional_gate as _legacy_ns
 
@@ -72,8 +43,8 @@ def _merge_accepted_groups_into_state(
 ) -> dict:
     """Atomically merge ONLY `accepted_ids` from `pass2_state` onto immutable `pass1_state`,
     reverting all rejected groups cleanly to `pass1_state`."""
-    m1_orig, b1_orig, bg1, _, wdir = _legacy_ns._unpack_state(pass1_state)
-    m2_orig, b2_orig, bg2, _, wdir2 = _legacy_ns._unpack_state(pass2_state)
+    m1_orig, b1_orig, bg1, _, wdir = _helpers_patch_groups._unpack_state(pass1_state)
+    m2_orig, b2_orig, bg2, _, wdir2 = _helpers_patch_groups._unpack_state(pass2_state)
     eff_wdir = wdir2 or wdir
 
     m_merged = clone_measured_state(m1_orig)
@@ -213,17 +184,22 @@ def _merge_accepted_groups_into_state(
     ]
     # Only undo suppression attributable to a replacement lost in this merge.
     # An accepted removal without a Pass-2 replacement is intentional (drop).
+    lineage = m_merged.setdefault('lineage', EntityLineage())
+    for state in (m1_orig, m2_orig):
+        registry = state.get('lineage') or EntityLineage()
+        for representation, source in registry.sources.items():
+            lineage.record(source, representation, registry.kinds[representation])
     rejected_replacements = {
         aid for aid in a2_by_id if aid not in accepted_ids
-        and aid.removeprefix('shell_').removeprefix('va_solid_') in accepted_ids
+        and lineage.source_for(aid) in accepted_ids
     }
     replacement_ids = {aid for aid in duplicates | rejected_replacements
-                       if aid.startswith(('shell_', 'va_solid_'))}
+                       if lineage.source_for(aid) != aid}
     surviving_ids = {a['id'] for a in merged_assets}
-    restored_ids = {aid.removeprefix('shell_').removeprefix('va_solid_')
+    restored_ids = {lineage.source_for(aid)
                     for aid in replacement_ids - surviving_ids}
-    restored_ids -= {aid.removeprefix('shell_').removeprefix('va_solid_')
-                     for aid in surviving_ids if aid.startswith(('shell_', 'va_solid_'))}
+    restored_ids -= {lineage.source_for(aid)
+                     for aid in surviving_ids if lineage.source_for(aid) != aid}
     restored_ids &= set(sup_s_merged)
     merged_shapes = {shape.id: shape for shape in bp1.shapes}
     restored_ids = {sid for sid in restored_ids if sid in merged_shapes and not any(
@@ -315,7 +291,6 @@ def _merge_accepted_groups_into_state(
         'work_dir': eff_wdir,
     }
 
-
 def verify_and_merge_patch_groups(
     src_rgb: np.ndarray,
     pass1_render_rgb: np.ndarray,
@@ -333,18 +308,18 @@ def verify_and_merge_patch_groups(
     r1 = cv2.resize(pass1_render_rgb, (w, h), interpolation=cv2.INTER_AREA) if pass1_render_rgb.shape[:2] != (h, w) else pass1_render_rgb
     r2 = cv2.resize(pass2_render_rgb, (w, h), interpolation=cv2.INTER_AREA) if pass2_render_rgb.shape[:2] != (h, w) else pass2_render_rgb
 
-    m1, b1, bg1, ir1, wdir1 = _legacy_ns._unpack_state(pass1_state)
-    m2, b2, bg2, ir2, wdir2 = _legacy_ns._unpack_state(pass2_state)
+    m1, b1, bg1, ir1, wdir1 = _helpers_patch_groups._unpack_state(pass1_state)
+    m2, b2, bg2, ir2, wdir2 = _helpers_patch_groups._unpack_state(pass2_state)
 
     patch_hint: CropRefinementPatch | RefinementPatch | None = pass2_state.get('patch')
     if isinstance(patch_groups, (CropRefinementPatch, RefinementPatch)):
         patch_hint = patch_groups
-        groups = _legacy_ns.build_disjoint_patch_groups(pass1_state, pass2_state, (w, h), patch=patch_hint)
+        groups = _helpers_patch_groups.build_disjoint_patch_groups(pass1_state, pass2_state, (w, h), patch=patch_hint)
     elif isinstance(patch_groups, list):
         groups = copy.deepcopy(patch_groups)
     else:
         patch_hint = pass2_state.get('patch') if isinstance(pass2_state, dict) else None
-        groups = _legacy_ns.build_disjoint_patch_groups(pass1_state, pass2_state, (w, h), patch=patch_hint)
+        groups = _helpers_patch_groups.build_disjoint_patch_groups(pass1_state, pass2_state, (w, h), patch=patch_hint)
 
     if not groups:
         return {
@@ -364,13 +339,13 @@ def verify_and_merge_patch_groups(
         }
 
     # Evaluate exploded_view violations on pass2 candidate
-    ev2 = _legacy_ns._inspect_ir_and_assets_exploded_view(ir2, m2['blueprint'], b2, wdir2 or wdir1)
+    ev2 = _helpers_gate_checks._inspect_ir_and_assets_exploded_view(ir2, m2['blueprint'], b2, wdir2 or wdir1)
     ev2.setdefault('occluded_text_count', 0)
     ev2.setdefault('occluded_text_names', [])
     sc2 = None
     pev1 = None
     pev2 = {}
-    ev1 = _legacy_ns._inspect_ir_and_assets_exploded_view(ir1, m1['blueprint'], b1, wdir1)
+    ev1 = _helpers_gate_checks._inspect_ir_and_assets_exploded_view(ir1, m1['blueprint'], b1, wdir1)
     if (pass1_pptx_path is not None and pass2_pptx_path is not None
             and Path(pass1_pptx_path).is_file() and Path(pass2_pptx_path).is_file()):
         try:
@@ -422,8 +397,8 @@ def verify_and_merge_patch_groups(
     missing2 -= set(b2.suppressed_text_ids)
     layout1 = pass1_state.get('office_text_lines') or {}
     layout2 = pass2_state.get('office_text_lines') or {}
-    source_rows = _legacy_ns._source_text_rows(m1['blueprint'], m1.get('anchor_pack')) if layout1 and layout2 else {}
-    layout_regressions = _legacy_ns._office_text_regressions(active1, active2, layout1, layout2, source_rows)
+    source_rows = _helpers_gate_checks._source_text_rows(m1['blueprint'], m1.get('anchor_pack')) if layout1 and layout2 else {}
+    layout_regressions = _helpers_gate_checks._office_text_regressions(active1, active2, layout1, layout2, source_rows)
     layout_regressions.update({tid: f'unmatched_ocr:{tid}' for tid in missing2})
     before_layout = _legacy_ns._native_layout_conflicts(m1, ir1, layout1)
     after_layout = _legacy_ns._native_layout_conflicts(m2, ir2, layout2)
@@ -460,8 +435,8 @@ def verify_and_merge_patch_groups(
         if s.id not in b2.suppressed_shape_ids and s.id not in b2.preserved_shell_shape_ids
     }
     lost_assets = {aid for aid in lost_assets if not (aid.startswith('va_solid_') and aid[9:] in active_shapes)}
-    inventory1 = _legacy_ns._collect_object_inventory(m1, b1)
-    inventory2 = _legacy_ns._collect_object_inventory(m2, b2)
+    inventory1 = _helpers_patch_groups._collect_object_inventory(m1, b1)
+    inventory2 = _helpers_patch_groups._collect_object_inventory(m2, b2)
     before_errors = np.abs(src_rgb.astype(np.float32) - r1).mean(axis=2)
     after_errors = np.abs(src_rgb.astype(np.float32) - r2).mean(axis=2)
     damaged_references = []
@@ -481,17 +456,17 @@ def verify_and_merge_patch_groups(
             continue
         old_text = tn1_by_id.get(tid) if tid in active1 else None
         src_box = new_text.get('source_text_bbox') or new_text.get('orig_bbox') or new_text['bbox']
-        fg, bg, _, _ = _legacy_ns._text_ink_region(src_lab, src_box)
+        fg, bg, _, _ = _helpers_gate_checks._text_ink_region(src_lab, src_box)
         if abs(fg - bg) < 14.0:
             continue
         sign = 1.0 if fg > bg else -1.0
         minimum = min(18.0, abs(fg - bg) * 0.5)
-        new_fg, new_bg, _, _ = _legacy_ns._text_ink_region(r2_lab, src_box, new_text)
-        after = _legacy_ns._visible_text_contrast(new_text, new_fg, new_bg, sign)
+        new_fg, new_bg, _, _ = _helpers_gate_checks._text_ink_region(r2_lab, src_box, new_text)
+        after = _helpers_gate_checks._visible_text_contrast(new_text, new_fg, new_bg, sign)
         before = minimum
         if old_text is not None:
-            old_fg, old_bg, _, _ = _legacy_ns._text_ink_region(r1_lab, src_box, old_text)
-            before = _legacy_ns._visible_text_contrast(old_text, old_fg, old_bg, sign)
+            old_fg, old_bg, _, _ = _helpers_gate_checks._text_ink_region(r1_lab, src_box, old_text)
+            before = _helpers_gate_checks._visible_text_contrast(old_text, old_fg, old_bg, sign)
         if after < minimum and after < min(before, minimum) - 1.0:
             polarity_regressions[tid] = new_text['bbox']
 
@@ -524,8 +499,8 @@ def verify_and_merge_patch_groups(
         mae_before = float(before_errors[win[1]:win[3], win[0]:win[2]].mean())
         mae_after = float(after_errors[win[1]:win[3], win[0]:win[2]].mean())
 
-        ov_before_list = _legacy_ns.compute_sibling_overlaps(m1, b1, window=win, ir=ir1)
-        ov_after_list = _legacy_ns.compute_sibling_overlaps(m2, b2, window=win, ir=ir2)
+        ov_before_list = _helpers_gate_checks.compute_sibling_overlaps(m1, b1, window=win, ir=ir1)
+        ov_after_list = _helpers_gate_checks.compute_sibling_overlaps(m2, b2, window=win, ir=ir2)
         overlap_before = len(ov_before_list)
         overlap_after = len(ov_after_list)
         patched_overlap_after = sum(1 for ov in ov_after_list if any(oid in oids_set for oid in ov['ids']))
@@ -651,6 +626,9 @@ def verify_and_merge_patch_groups(
             'mae_after': round(mae_after, 3),
             'mae_delta': round(mae_after - mae_before, 3),
             'overlap_before': overlap_before,
+            'exploded_view_before': sum(
+                sum(name in oids_set for name in ev1.get(key, []))
+                for key in ('duplicate_backing_names', 'ghost_png_names', 'sliver_ids', 'text_punch_hole_names')),
             'overlap_after': overlap_after,
             'patched_overlap_after': patched_overlap_after,
             'exploded_view_violations': backing_cnt + ghost_cnt + sliver_cnt + nogrp_cnt + punch_cnt + picto_cnt,
@@ -682,7 +660,7 @@ def verify_and_merge_patch_groups(
             'work_dir': wdir1,
         }
     else:
-        merged_state = _legacy_ns._merge_accepted_groups_into_state(pass1_state, pass2_state, accepted_obj_ids, accepted_wins)
+        merged_state = _merge_accepted_groups_into_state(pass1_state, pass2_state, accepted_obj_ids, accepted_wins)
 
     return {
         'accepted_groups': accepted_groups,
@@ -694,6 +672,5 @@ def verify_and_merge_patch_groups(
         'patch_groups': evaluated,
         'checks': {'inspect_pptx_error': [ev.get('inspect_pptx_error') for ev in (ev1, ev2) if ev.get('inspect_pptx_error')]},
     }
-
 
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]

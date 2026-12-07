@@ -2,16 +2,9 @@
 stroke-halo scenic text erase, and full source CC + radial drop-shadow footprint erase."""
 
 from __future__ import annotations
-
-from ..core.geometry import union_box as _union_box
-
-from ..core.geometry import inter_area as _inter_area
-
-from collections.abc import Sequence
+from . import footprint as _helpers_footprint
 
 import json
-
-import math
 
 from pathlib import Path
 
@@ -21,12 +14,7 @@ import numpy as np
 
 from PIL import Image
 
-from ...materialize import digest
-
-from ..contracts import CVAnchorPack, NativeSlideBlueprint
-
-from ..cv_anchors import delta_e_cie2000, expand_logo_bbox_cc, matching_logo_bounds, rgb_to_lab
-
+from ..cv_anchors import delta_e_cie2000, rgb_to_lab
 
 from .. import clean_canvas as _cc_ns
 
@@ -87,7 +75,6 @@ def _blend_donor_component(
     res[py0:py1, px0:px1][upd] = blended[upd]
     return res
 
-
 def _consistent_donor_interior(cand_d, comp, ring, bbox):
     h, w = comp.shape
     x0, y0, bw, bh = bbox
@@ -124,7 +111,6 @@ def _consistent_donor_interior(cand_d, comp, ring, bbox):
         and in_dev_p99 <= max(24.0, 2.6 * ring_dev_p90 + 10.0)
         and max_out_cc < 16
     )
-
 
 def _try_donor_fill(
     work: np.ndarray,
@@ -247,8 +233,8 @@ def _try_donor_fill(
                 agree_p90 = float(np.percentile(np.abs((dc[comp_sub] + off_dc[None, :]) - d0[comp_sub]).mean(axis=1), 90))
                 agree_p99 = float(np.percentile(np.abs((dc[comp_sub] + off_dc[None, :]) - d0[comp_sub]).mean(axis=1), 99))
                 if (agree_p90 <= 6.0 and agree_p99 <= 10.0
-                        and _cc_ns._consistent_donor_interior(matching[0][1], comp, ring, (x0, y0, bw, bh))
-                        and _cc_ns._consistent_donor_interior(cand_d, comp, ring, (x0, y0, bw, bh))):
+                        and _consistent_donor_interior(matching[0][1], comp, ring, (x0, y0, bw, bh))
+                        and _consistent_donor_interior(cand_d, comp, ring, (x0, y0, bw, bh))):
                     med_patch = np.clip(np.rint(0.5 * (d0 + dc + off_dc[None, None, :])), 0, 255).astype(np.uint8)
                     full_d = matching[0][1].copy()
                     full_d[y0:y0 + bh, x0:x0 + bw] = med_patch
@@ -259,17 +245,16 @@ def _try_donor_fill(
         # while rejecting isolated high-contrast sibling text/cards/lines/pins absent from the ring
         if chosen_donor is None:
             cand_d = matching[0][1]
-            if _cc_ns._consistent_donor_interior(cand_d, comp, ring, (x0, y0, bw, bh)):
+            if _consistent_donor_interior(cand_d, comp, ring, (x0, y0, bw, bh)):
                 chosen_donor = cand_d
 
         if chosen_donor is not None:
-            out = _cc_ns._blend_donor_component(out, chosen_donor, comp, ring, (x0, y0, bw, bh))
+            out = _blend_donor_component(out, chosen_donor, comp, ring, (x0, y0, bw, bh))
             rem[comp] = False
 
     if forbidden_donor_mask is not None:
         rem |= forbidden_donor_mask & original_mask
     return out, rem
-
 
 def _load_layerd_prefix_composites(layer_dir, src_rgb):
     """Only trust prefixes of a stack that reconstructs the supplied source."""
@@ -292,7 +277,6 @@ def _load_layerd_prefix_composites(layer_dir, src_rgb):
         return prefixes[::-1]
     except (OSError, ValueError, KeyError, TypeError):
         return []
-
 
 def _try_layerd_base_fill(work, mask, layer_dir, *, prefixes=None, excluded=None, prefix_rgb=None, background_cache=None):
     prefixes = _cc_ns._load_layerd_prefix_composites(layer_dir, work) if prefixes is None else prefixes
@@ -354,7 +338,6 @@ def _try_layerd_base_fill(work, mask, layer_dir, *, prefixes=None, excluded=None
             break
     return out, rem
 
-
 def _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, protect, seeds, neighbor_cores=None):
     work = src_rgb.copy()
     settled = np.zeros(src_rgb.shape[:2], bool)
@@ -375,10 +358,10 @@ def _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, protect
     prefix_rgb = {id(rgba): pref for _, rgba, pref, _, _ in prepared}
     for ident, box, pad in candidates:
         candidate = np.zeros_like(settled)
-        _cc_ns._mask_bbox(candidate, box, pad=pad)
+        _helpers_footprint._mask_bbox(candidate, box, pad=pad)
         candidate &= ~protect
         seed = np.zeros_like(settled)
-        _cc_ns._mask_bbox(seed, box)
+        _helpers_footprint._mask_bbox(seed, box)
         if neighbor_cores is not None:
             candidate &= ~neighbor_cores
         if not candidate.any():
@@ -444,9 +427,6 @@ def _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, protect
             if not (seed & ~candidate).any():
                 settled_ids.add(ident)
     return work, settled, settled_ids
-
-
-
 
 def _asset_alpha_support(asset, box, out_root, canvas_shape):
     """Resolve sparse cutout support in canvas coordinates, including stored masks."""

@@ -4,7 +4,6 @@ from ..contracts import AssetBundle, CVAnchorPack, NativeShapeSpec, NativeSlideB
 import copy
 import numpy as np
 
-
 def _clone_asset_record(rec: dict) -> dict:
     out = {}
     for k, v in rec.items():
@@ -15,7 +14,6 @@ def _clone_asset_record(rec: dict) -> dict:
         else:
             out[k] = v
     return out
-
 def clone_measured_state(measured: dict) -> dict:
     """Deep-clone mutable solver fields without duplicating large read-only Stage-0 boolean masks."""
     out: dict = {}
@@ -44,10 +42,8 @@ def clone_measured_state(measured: dict) -> dict:
             out[k] = copy.deepcopy(v)
     locks = measured.get('_locked_fields') or measured.get('locked_fields')
     if locks is not None:
-        out['_locked_fields'] = copy.deepcopy(locks)
-        out['locked_fields'] = out['_locked_fields']
-    return out
-
+        out['locked_fields'] = out['_locked_fields'] = copy.deepcopy(locks)
+    return SlideState(out)
 def normalize_asset_bundle(
     asset_bundle: AssetBundle | dict | list[dict] | None,
     measured: dict | None = None,
@@ -93,16 +89,89 @@ def normalize_asset_bundle(
         )
     return AssetBundle(preserved_shell_shape_ids=list(measured_shells))
 
+from enum import Enum
+from .lineage import EntityLineage
+class FieldLock(str, Enum):
+    BBOX = 'bbox'
+    SIZE_PT = 'size_pt'
+    COLOR = 'color'
+    ALIGN = 'align'
+    BOLD = 'bold'
+    FILL = 'fill'
+    GEOMETRY = 'geometry'
+    TEXT = 'text'
 
-from dataclasses import dataclass
-from pathlib import Path
+def normalize_lock_field(name: str) -> str:
+    return 'size_pt' if name == 'font_size' else str(name.value if isinstance(name, FieldLock) else name)
 
-@dataclass
-class PageSynthesisContext:
-    """Inputs and directories shared by page synthesis stages."""
-    source_rgb: np.ndarray
-    source_sha256: str
-    image_size: tuple[int, int]
-    config: object
-    work_dir: Path
-    cache_dir: Path | None
+class SlideState(dict):
+    """Dictionary-compatible state with a single canonical lock registry."""
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        values = dict(*args, **kwargs)
+        locks = {}
+        for key in ('locked_fields', '_locked_fields'):
+            for identity, fields in (values.pop(key, None) or {}).items():
+                locks.setdefault(identity, set()).update(fields)
+        self.update(values)
+        self['locked_fields'] = locks
+        self.setdefault('lineage', EntityLineage())
+    def __setitem__(self, key, value):
+        if key in ('locked_fields', '_locked_fields'):
+            value = {identity: {normalize_lock_field(f) for f in fields} for identity, fields in value.items()}
+            super().__setitem__('locked_fields', value)
+            super().__setitem__('_locked_fields', value)
+        else:
+            super().__setitem__(key, value)
+    def update(self, *args, **kwargs):
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self[key]
+    def __delitem__(self, key):
+        if key in ('locked_fields', '_locked_fields'):
+            self['locked_fields'] = {}
+        else:
+            super().__delitem__(key)
+    def pop(self, key, *default):
+        if key in self:
+            value = self[key]
+            del self[key]
+            return value
+        if default:
+            return default[0]
+        raise KeyError(key)
+    def popitem(self):
+        for key in reversed(self):
+            if key not in ('locked_fields', '_locked_fields', 'lineage'):
+                return key, self.pop(key)
+        raise KeyError('SlideState has no removable fields')
+    def clear(self):
+        super().clear()
+        self['locked_fields'] = {}
+        self['lineage'] = EntityLineage()
+    def __ior__(self, other):
+        self.update(other)
+        return self
+    blueprint: NativeSlideBlueprint
+    parent_of: dict[str, str]
+    host_of: dict[str, str]
+    shape_styles: dict[str, dict]
+    text_nodes: list[dict]
+    locked_fields: dict[str, set[str]]
+    suppressed_shape_ids: list[str]
+    suppressed_text_ids: list[str]
+    lineage: EntityLineage
+    blueprint = property(lambda self: self.get('blueprint'))
+    parent_of = property(lambda self: self.setdefault('parent_of', {}))
+    host_of = property(lambda self: self.setdefault('host_of', {}))
+    shape_styles = property(lambda self: self.setdefault('shape_styles', {}))
+    text_nodes = property(lambda self: self.setdefault('text_nodes', []))
+    locked_fields = property(lambda self: self['locked_fields'])
+    suppressed_shape_ids = property(lambda self: self.setdefault('suppressed_shape_ids', []))
+    suppressed_text_ids = property(lambda self: self.setdefault('suppressed_text_ids', []))
+    lineage = property(lambda self: self['lineage'])
+
+PageSynthesisContext = SlideState

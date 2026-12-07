@@ -15,6 +15,7 @@ from PIL import Image
 
 from .. import pipeline as _pipe_ns
 from .stage_adapters import _compatible_stage, _override_signature
+from .render_budget import nondegradation_tolerance
 
 
 def _render_deck_with_provenance(
@@ -77,6 +78,12 @@ def reconstruct_deck_native(
         use_matting = cfg.synthesis.use_matting
     if fit_spacing is _pipe_ns._UNSET:
         fit_spacing = cfg.synthesis.fit_spacing
+    total_deck_renders = 0
+    def render(*args, **kwargs):
+        nonlocal total_deck_renders
+        total_deck_renders += 1
+        return _pipe_ns._render_deck_with_provenance(*args, **kwargs)
+
     with _pipe_ns.config_scope(cfg):
         out_root = Path(output_dir).resolve()
         out_root.mkdir(parents=True, exist_ok=True)
@@ -171,7 +178,7 @@ def reconstruct_deck_native(
 
         pass1_ir_paths = [r['ir_path'] for r in page_results]
         draft_comp = _pipe_ns.compile_slide_irs(pass1_ir_paths, out_root / 'draft_compile')
-        draft_renders, draft_render_backend = _pipe_ns._render_deck_with_provenance(
+        draft_renders, draft_render_backend = render(
             draft_comp['pptx'],
             pass1_ir_paths,
             out_root / 'draft_render',
@@ -375,7 +382,7 @@ def reconstruct_deck_native(
                 for i in range(1, len(page_results) + 1)
             ]
             cand_comp = _pipe_ns.compile_slide_irs(cand_deck_irs, out_root / 'pass2_cand_compile')
-            cand_renders, cand_render_backend = _pipe_ns._render_deck_with_provenance(
+            cand_renders, cand_render_backend = render(
                 cand_comp['pptx'],
                 cand_deck_irs,
                 out_root / 'pass2_cand_render',
@@ -453,56 +460,10 @@ def reconstruct_deck_native(
                 final_renders = cand_renders
                 final_render_backend = cand_render_backend
             else:
-                iteration = 0
-                while True:
-                    final_ir_paths = [r['ir_path'] for r in page_results]
-                    label = 'final' if iteration == 0 else f'final_verified_{iteration}'
-                    final_comp = _pipe_ns.compile_slide_irs(final_ir_paths, out_root / f'{label}_compile')
-                    final_renders, final_render_backend = _pipe_ns._render_deck_with_provenance(
-                        final_comp['pptx'], final_ir_paths, out_root / f'{label}_render',
-                        fallback_previews=final_comp['previews'],
-                    )
-                    if len(final_renders) != len(page_results):
-                        raise RuntimeError('Missing page render for merged native repair')
-                    final_lines = _pipe_ns._office_text_layouts(final_renders, final_render_backend, final_comp['pptx'], page_results)
-                    reduced = False
-                    for idx, info in candidates_by_page.items():
-                        if not info.get('hybrid') or not info['kept_groups']:
-                            continue
-                        page = page_results[idx - 1]
-                        page['office_text_lines'] = final_lines.get(idx, {})
-                        with Image.open(final_renders[idx - 1]) as rendered:
-                            pixels = np.asarray(rendered.convert('RGB'))
-                        verification = _pipe_ns.verify_and_merge_patch_groups(
-                            page['source_rgb'], info['pass1_render_rgb'], pixels,
-                            page['pass1_state'], page, info['kept_groups'],
-                            pass2_pptx_path=final_comp['pptx'], slide=idx,
-                            pass1_pptx_path=draft_comp['pptx'],
-                        )
-                        if not verification['any_rejected']:
-                            continue
-                        reduced = True
-                        info['kept_groups'] = verification['accepted_groups']
-                        review = info['review_entry']
-                        pruned = {g['group_id']:g['reject_reasons'] for g in verification['rejected_groups']}
-                        review.setdefault('merged_render_rejections', {}).update(pruned)
-                        for group in review['patch_groups']:
-                            if group['group_id'] in pruned:
-                                group.update(accepted=False, reject_reasons=pruned[group['group_id']])
-                        review['accepted_group_count'] = len(info['kept_groups'])
-                        review['rejected_group_count'] = len(review['patch_groups']) - len(info['kept_groups'])
-                        if info['kept_groups']:
-                            _pipe_ns._stage_verified_subset(page, verification['merged_state'], iteration + 1)
-                        else:
-                            _pipe_ns._restore_first_pass(page)
-                    if not reduced:
-                        break
-                    revised_any = any(info['kept_groups'] for info in candidates_by_page.values())
-                    if not revised_any:
-                        final_comp, final_renders, final_render_backend = draft_comp, draft_renders, draft_render_backend
-                        break
-                    # Every iteration removes at least one group, so retries terminate.
-                    iteration += 1
+                from .render_budget import verify_hybrid_deck
+                final_comp, final_renders, final_render_backend, revised_any = verify_hybrid_deck(
+                    _pipe_ns, page_results, candidates_by_page, out_root,
+                    draft_comp, draft_renders, draft_render_backend, render)
 
             # Final Full-Slide Non-Degradation Guarantee: strictly forbid global MAE regression on REVISE pages!
             if revised_any and len(final_renders) == len(page_results):
@@ -529,7 +490,7 @@ def reconstruct_deck_native(
                         ((cand_info['review_entry'].get('gate_checks') or {}).get('hallucinated_pictograph_count', 0))
                     )
                     if (
-                        final_p_mae > p1_p_mae + 0.05
+                        final_p_mae > p1_p_mae + nondegradation_tolerance(cand_info.get('kept_groups', []))
                         and p1_picto == 0
                         and cand_info['review_entry'].get('accepted_group_count', 0) > 0
                     ):
@@ -551,7 +512,7 @@ def reconstruct_deck_native(
                     else:
                         nondeg_ir_paths = [r['ir_path'] for r in page_results]
                         final_comp = _pipe_ns.compile_slide_irs(nondeg_ir_paths, out_root / 'final_compile_nondeg')
-                        final_renders, final_render_backend = _pipe_ns._render_deck_with_provenance(
+                        final_renders, final_render_backend = render(
                             final_comp['pptx'],
                             nondeg_ir_paths,
                             out_root / 'final_render_nondeg',
@@ -634,6 +595,7 @@ def reconstruct_deck_native(
         for index, page in enumerate(page_results, 1):
             page['office_text_lines'] = delivery_lines.get(index, {})
         summary = {
+            'total_deck_renders': total_deck_renders + ledger.get('candidate_renders', 0) + ledger.get('final_verify_renders', 0),
             'hard_gate_summary': evaluate_delivery_hard_gate(pages=page_results),
             'deck_harmonizer': harmonizer_report,
             'pptx': str(final_pptx),

@@ -1,5 +1,6 @@
 """Style layout: solver."""
 from __future__ import annotations
+from ..core.state import SlideState
 
 from ..contracts import CVAnchorPack
 from ..contracts import CleanedOCRLine
@@ -677,7 +678,7 @@ def solve_style_and_layout(
         host_of = {k: v for k, v in host_of.items() if k not in bullet_dot_drop_ids}
         parent_of = {k: v for k, v in parent_of.items() if k not in bullet_dot_drop_ids}
 
-    measured: dict = {
+    measured: dict = SlideState({
         'blueprint': bp,
         'parent_of': parent_of,
         'host_of': host_of,
@@ -691,7 +692,7 @@ def solve_style_and_layout(
         'masks': local_masks,
         'anchor_pack': pack,
         '_locked_fields': lf,
-    }
+    })
     return _finalize_layout(measured, (w_img, h_img), source_rgb=src_rgb, surface_rgb=surf_rgb, surface_ink_mask=surf_ink_mask, locked_fields=lf)
 
 

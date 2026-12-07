@@ -1,6 +1,7 @@
 """Conservative proposals for excess Office wrapping and rendered collisions."""
 from copy import deepcopy
 import math
+from ..core.units import snap_half_pt
 from ..core.geometry import inter_area
 
 
@@ -13,7 +14,7 @@ def _reduced_font_size(old_size, requested):
     if old_size <= 5.5:
         return old_size
     ceiling = old_size - .5 if old_size >= 6 else 5.5
-    return max(5.5, math.floor(min(ceiling, requested) * 2) / 2)
+    return snap_half_pt(math.floor(min(ceiling, requested) * 2) / 2, ceiling=ceiling)
 
 
 def collision_progress(key, before, after):

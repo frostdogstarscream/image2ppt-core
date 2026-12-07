@@ -1,5 +1,6 @@
 """Stage 6 SlideIR 0.1 DAG-topological emitter synchronized with `scripts/ir.mjs` & `scripts/pptx_xml.py`."""
 from __future__ import annotations
+from . import group_order as _helpers_group_order
 from ..core.geometry import clamp_canvas_bbox as _clamp_canvas_bbox
 from ..core.geometry import square_canvas_bbox as _square_canvas_bbox
 from ..core.geometry import inter_area as _inter_area
@@ -43,15 +44,16 @@ def synthesize_slide_ir(
     asset_bundle: AssetBundle | dict | None = None,
     layout_data: dict | None = None,
     promotion_report: list[dict] | None = None,
+    output_ir_path: str | Path | None = None,
 ) -> tuple[dict, Path]:
     """Assemble validated SlideIR 0.1 JSON via topological DFS over the unified
     `shapes | host_photos` DAG without mutating `measured` or `extracted_assets`."""
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
-    staged_source = _legacy_ns._stage_source(Path(source_path), source_sha256, out_root)
+    staged_source = _helpers_group_order._stage_source(Path(source_path), source_sha256, out_root)
     cw, ch = int(image_size[0]), int(image_size[1])
     eff_bundle = asset_bundle if asset_bundle is not None else measured.get('_asset_bundle')
-    assets_list, suppressed_shape_ids, suppressed_text_ids, discovered_dividers = _legacy_ns._unpack_asset_bundle(
+    assets_list, suppressed_shape_ids, suppressed_text_ids, discovered_dividers = _helpers_group_order._unpack_asset_bundle(
         eff_bundle, extracted_assets
     )
     for asset in assets_list:
@@ -412,7 +414,7 @@ def synthesize_slide_ir(
                 ir_groups.append({'id': group, 'member_ids': members})
                 return group
             st = local_shape_styles.get(s.id) or {'fill': s.fill_color or 'FFFFFF', 'fill_opacity': s.fill_opacity}
-            ir_node = _legacy_ns._shape_to_ir_node(s, st, z_seq, f'ev-{s.id}', (cw, ch))
+            ir_node = _helpers_group_order._shape_to_ir_node(s, st, z_seq, f'ev-{s.id}', (cw, ch))
             record = measured.get('decorations', {}).get(s.id, {})
             rgba = record.get('card_rgba')
             if rgba is not None:
@@ -619,7 +621,7 @@ def synthesize_slide_ir(
                         p_clean['align'] = t_align
                     p_clean['line_spacing_pt'] = round(max(1.0, float(p_clean.get('line_spacing_pt') or default_lsp)), 1)
                     if 'runs' in p_clean:
-                        norm_r = _legacy_ns._normalize_paragraph_runs(p_clean.get('runs'), line_s, p_clean['bold'])
+                        norm_r = _helpers_group_order._normalize_paragraph_runs(p_clean.get('runs'), line_s, p_clean['bold'])
                         if norm_r:
                             p_clean['runs'] = norm_r
                         else:
@@ -681,7 +683,7 @@ def synthesize_slide_ir(
         return tn['id']
     for tk, tid in children.get(None, []):
         _emit_subtree(tk, tid)
-    _legacy_ns._order_visible_text(ir_nodes, ir_groups, assets_list)
+    _helpers_group_order._order_visible_text(ir_nodes, ir_groups, assets_list)
     for new_z, node_item in enumerate(ir_nodes, 1):
         node_item['z'] = new_z
     node_idx_map = {n['id']: idx for idx, n in enumerate(ir_nodes)}
@@ -741,7 +743,8 @@ def synthesize_slide_ir(
             for field in ('bbox', 'column_tracks', 'row_heights', 'cell_styles'):
                 if field in calibrated:
                     node[field] = copy.deepcopy(calibrated[field])
-    ir_path = out_root / 'slideir.json'
+    ir_path = Path(output_ir_path) if output_ir_path is not None else out_root / 'slideir.json'
+    ir_path.parent.mkdir(parents=True, exist_ok=True)
     write(ir_path, ir)
     return ir, ir_path
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]
