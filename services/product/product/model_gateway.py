@@ -1,10 +1,11 @@
 """Shared HTTP transport with scoped credentials, safe logs and usage accounting."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+import base64
 import logging
 import re
 from threading import RLock
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit, unquote, unquote_plus, quote, quote_plus
 import httpx
 
 _active_secrets = ContextVar('model_gateway_secrets', default=())
@@ -13,12 +14,19 @@ _filter_lock = RLock()
 
 def redact_transport(value):
     text = str(value)
-    text = re.sub(r'(?i)(https?://)[^/\s@]+@', r'\1***@', text)
-    text = re.sub(r'(?i)([?&](?:key|api_key|token|secret|access_token)=)[^&\s\"\']+', r'\1***', text)
-    text = re.sub(r'(?i)(bearer\s+)[^\s\"\']+', r'\1***', text)
-    for secret in sorted(set(_active_secrets.get()), key=len, reverse=True):
+    variants = set(_active_secrets.get())
+    for secret in tuple(variants):
+        if len(secret) >= 4:
+            variants.update((quote(secret, safe=''), quote(secret, safe='/'), quote_plus(secret)))
+    for secret in sorted(variants, key=len, reverse=True):
         if secret:
             text = text.replace(secret, '***')
+    text = re.sub(r'(?i)(https?://)[^/\s@]+@', r'\1***@', text)
+    def query(match):
+        sensitive = {'key', 'api_key', 'apikey', 'token', 'access_token', 'secret', 'password', 'auth', 'api-key'}
+        return match[1] + match[2] + '=***' if unquote_plus(match[2]).lower() in sensitive else match[0]
+    text = re.sub(r"([?&])([^=&\s]+)=([^&\s\"']*)", query, text)
+    text = re.sub(r"(?i)(bearer\s+)[^\s\"']+", r'\1***', text)
     return text
 
 
@@ -36,9 +44,19 @@ class TransportLogFilter(logging.Filter):
 
 def install_log_filters():
     with _filter_lock:
+        previous = logging.getLogRecordFactory()
+        if not getattr(previous, '_image2ppt_transport_redactor', False):
+            # Parent logger filters do not run for dynamically created children.
+            def factory(*args, **kwargs):
+                record = previous(*args, **kwargs)
+                if record.name in ('httpx', 'httpcore') or record.name.startswith(('httpx.', 'httpcore.')):
+                    TransportLogFilter().filter(record)
+                return record
+            factory._image2ppt_transport_redactor = True
+            logging.setLogRecordFactory(factory)
         names = {'httpx', 'httpcore', 'httpcore.connection', 'httpcore.http11',
                  'httpcore.http2', 'httpcore.proxy', 'httpcore.socks', 'httpcore.connection_pool'}
-        names.update(name for name in logging.Logger.manager.loggerDict if name.startswith(('httpx.', 'httpcore.')))
+        names.update(name for name in list(logging.Logger.manager.loggerDict) if name.startswith(('httpx.', 'httpcore.')))
         for name in names:
             logger = logging.getLogger(name)
             if not any(isinstance(item, TransportLogFilter) for item in logger.filters):
@@ -46,11 +64,11 @@ def install_log_filters():
 
 
 @contextmanager
-def credential_scope(headers):
+def credential_scope(headers, secrets=()):
     values = tuple(str(value) for key, value in headers.items()
                    if any(word in key.lower() for word in ('authorization', 'key', 'token', 'secret')))
     tokens = tuple(value[7:] for value in values if value.lower().startswith('bearer '))
-    marker = _active_secrets.set((*_active_secrets.get(), *values, *tokens))
+    marker = _active_secrets.set((*_active_secrets.get(), *values, *tokens, *secrets))
     try:
         install_log_filters()
         yield
@@ -84,19 +102,40 @@ class ModelGateway:
                 with httpx.Client(**options) as transport:
                     return self.post(transport, base_url, json=json, headers=headers, **kwargs)
             except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
-                raise httpx.TransportError(redact_transport(error)) from None
+                message = redact_transport(error)
+            # Raising in the handler would retain the raw error in __context__.
+            raise httpx.TransportError(message)
 
     def post(self, client, base_url, *, json, headers, **kwargs):
         with self.lock:
             self.calls += 1
         client_headers = getattr(client, 'headers', {})
-        scoped_headers = dict(client_headers) if isinstance(client_headers, (dict, httpx.Headers)) else {}
+        scoped_headers = httpx.Headers(client_headers) if isinstance(client_headers, (dict, httpx.Headers)) else httpx.Headers()
         scoped_headers.update(headers)
+        outgoing_headers = dict(headers)
+        failure = None
         with credential_scope(scoped_headers):
             try:
-                response = client.post(completion_url(base_url), json=json, headers=headers, **kwargs)
+                parsed = urlsplit(str(base_url))
+                password = unquote(parsed.password or '')
+                user = unquote(parsed.username or '')
+                url_secrets = ()
+                has_userinfo = parsed.username is not None or parsed.password is not None
+                if has_userinfo:
+                    basic_token = base64.b64encode(f'{user}:{password}'.encode('utf-8')).decode('ascii')
+                    url_secrets = (password, basic_token)
+                if has_userinfo and not scoped_headers.get('authorization'):
+                    outgoing_headers = {key: value for key, value in outgoing_headers.items() if key.lower() != 'authorization'}
+                    outgoing_headers['Authorization'] = 'Basic ' + basic_token
+                with credential_scope(outgoing_headers, url_secrets):
+                    try:
+                        response = client.post(completion_url(base_url), json=json, headers=outgoing_headers, **kwargs)
+                    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
+                        failure = redact_transport(error)
             except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
-                raise httpx.TransportError(redact_transport(error)) from None
+                failure = redact_transport(error)
+        if failure is not None:
+            raise httpx.TransportError(failure)
         with self.lock:
             if response.status_code == 200:
                 try:

@@ -13,10 +13,12 @@ from uuid import uuid4
 from ...office_host import ROOT, _final_json, compiler_runtime
 
 
-from ...office_host import resolve_render_backend as _resolve_render_backend, _terminate_process_tree as _host_terminate_process_tree
+from ... import office_host
+from ...office_host import _terminate_process_tree as _host_terminate_process_tree
 
-def resolve_render_backend(preference='auto'):
-    return _resolve_render_backend(preference, platform=os.name)
+def resolve_render_backend(*args, **kwargs):
+    kwargs.setdefault('platform', os.name)
+    return office_host.resolve_render_backend(*args, **kwargs)
 
 
 def _run_compose_once(cmd, compile_dir, compile_timeout):

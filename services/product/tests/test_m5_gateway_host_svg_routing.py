@@ -1,14 +1,18 @@
 """M5 shared infrastructure and isolation regressions; all inference is mocked."""
 import ast
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
 import sys
 from threading import Barrier
 from unittest.mock import Mock
+from urllib.parse import quote, quote_plus
+from uuid import uuid4
 from zipfile import ZipFile
 import xml.etree.ElementTree as ET
 
@@ -273,6 +277,110 @@ def test_client_construction_value_error_is_redacted(monkeypatch):
     with pytest.raises(httpx.TransportError) as caught:
         model_gateway.gateway.request('https://fixture.test', json={}, headers={'Authorization': 'Bearer fixture-constructor-secret'})
     assert 'fixture-constructor-secret' not in str(caught.value)
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize('namespace', ['httpx', 'httpcore'])
+def test_dynamic_transport_logger_and_encoded_secrets(namespace, caplog, monkeypatch):
+    from product import model_gateway
+    previous_factory = logging.getLogRecordFactory()
+    calls = []
+    def prior_factory(*args, **kwargs):
+        record = previous_factory(*args, **kwargs)
+        record.prior_factory_marker = True
+        calls.append(record.name)
+        return record
+    monkeypatch.setattr(logging, '_logRecordFactory', prior_factory)
+    secret = 'fixture/encoded+ secret'
+    variants = (secret, quote(secret, safe=''), quote(secret, safe='/'), quote_plus(secret))
+    logger_name = namespace + '.late_' + uuid4().hex
+    def handle(request):
+        logger = logging.getLogger(logger_name)
+        logger.warning('transport %s', ' '.join(variants))
+        try:
+            raise ValueError(' '.join(variants))
+        except ValueError:
+            logger.exception('https://fixture.test?api%5Fkey=unscoped%2Fquery&visible=keep')
+        return httpx.Response(401)
+    with caplog.at_level(logging.INFO), httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model_gateway.gateway.request('https://fixture.test/v1?api%5Fkey=' + quote(secret, safe=''),
+            json={}, headers={'Authorization': 'Bearer ' + secret}, client=client)
+    factory = logging.getLogRecordFactory()
+    model_gateway.install_log_filters()
+    model_gateway.install_log_filters()
+    assert logging.getLogRecordFactory() is factory
+    records = [record for record in caplog.records if record.name == logger_name]
+    assert len(records) == 2 and logger_name in calls
+    assert all(record.prior_factory_marker and record.args == () and record.exc_info is None for record in records)
+    assert all(value not in caplog.text for value in (*variants, 'unscoped%2Fquery'))
+    assert 'visible=keep' in caplog.text
+    assert model_gateway._active_secrets.get() == ()
+
+
+@pytest.mark.parametrize('key', ['key', 'api_key', 'apikey', 'token', 'access_token', 'secret', 'password', 'auth', 'api-key'])
+def test_percent_encoded_query_keys_are_redacted(key):
+    from product.model_gateway import redact_transport
+    encoded_key = ''.join('%' + format(ord(char), '02X') for char in key.upper())
+    assert redact_transport('https://fixture.test?' + encoded_key + '=unscoped%2Fsecret&visible=keep') == (
+        'https://fixture.test?' + encoded_key + '=***&visible=keep')
+
+
+@pytest.mark.parametrize('kind', ['gateway', 'pool', 'provider', 'go'])
+@pytest.mark.parametrize('error_type', [httpx.InvalidURL, httpx.ConnectError, ValueError])
+def test_transport_errors_have_no_retained_exception_chain(kind, error_type, monkeypatch):
+    from product import model_gateway, go_provider
+    secret = 'fixture/raw+chain secret'
+    encoded = quote(secret, safe='')
+    def handle(request):
+        raise error_type('raw ' + secret + ' encoded ' + encoded)
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, 'Client', lambda **kwargs: real_client(transport=httpx.MockTransport(handle)))
+    monkeypatch.setattr(go_provider, '_profile', Mock(get=lambda: {
+        'api_key': secret, 'model': 'fixture', 'base_url': 'https://opencode.ai/inference/go/openai/v1'}))
+    with real_client(transport=httpx.MockTransport(handle)) as client, pytest.raises((RuntimeError, httpx.TransportError)) as caught:
+        if kind == 'gateway':
+            model_gateway.gateway.request('https://fixture.test', json={}, headers={'Authorization': 'Bearer ' + secret}, client=client)
+        elif kind == 'pool':
+            KeyPool({'modelConfig': {'visionModel': 'fixture', 'visionBaseUrl': 'https://fixture.test'},
+                     'visionKeys': [{'apiKey': secret, 'keyId': 1, 'fingerprint': 'fixture'}]}, client).post('vision', {})
+        elif kind == 'provider':
+            OpenAICompatReviewer(provider='fixture', base_url='https://fixture.test', api_keys=[secret],
+                                 model='fixture', session='fixture')._post({})
+        else:
+            contract = Mock(model_json_schema=lambda: {})
+            go_provider.GoProvider('fixture').ask('', {}, [], contract)
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+    detail = str(caught.value) + getattr(caught.value, 'transport_detail', '')
+    assert secret not in detail and encoded not in detail
+
+
+@pytest.mark.parametrize('explicit,client_auth', [('', ''), ('Bearer explicit-key', ''), ('Basic caller-token', ''), ('', 'Bearer client-key')])
+def test_url_basic_auth_and_explicit_header_precedence(explicit, client_auth):
+    token = base64.b64encode(b'user@name:pass/word:123').decode('ascii')
+    observed = []
+    def handle(request):
+        observed.append(request)
+        return httpx.Response(200, json={})
+    with httpx.Client(transport=httpx.MockTransport(handle), headers={'Authorization': client_auth}) as client:
+        headers = {'aUtHoRiZaTiOn': explicit} if explicit or not client_auth else {}
+        ModelGateway().request('https://user%40name:pass%2Fword%3A123@fixture.test/v1///?visible=keep',
+                               json={}, headers=headers, client=client)
+    assert observed[0].headers['Authorization'] == (explicit or client_auth or 'Basic ' + token)
+    assert str(observed[0].url) == 'https://fixture.test/v1/chat/completions?visible=keep'
+
+
+@pytest.mark.parametrize('explicit', ['', 'Bearer explicit-key'])
+def test_basic_password_and_token_are_redacted(explicit, caplog):
+    token = base64.b64encode(b'user@name:pass/word:123').decode('ascii')
+    secrets = ('pass/word:123', 'pass%2Fword%3A123', token)
+    def handle(request):
+        logging.getLogger('httpcore.late_' + uuid4().hex).warning('credentials %s', ' '.join(secrets))
+        raise httpx.ConnectError('credentials ' + ' '.join(secrets))
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client, pytest.raises(httpx.TransportError) as caught:
+        ModelGateway().request('https://user%40name:pass%2Fword%3A123@fixture.test/v1',
+            json={}, headers={'Authorization': explicit}, client=client)
+    assert all(secret not in caplog.text + str(caught.value) for secret in secrets)
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
 
 
 def test_bridge_renderer_uses_current_resolver(tmp_path, monkeypatch):
@@ -281,6 +389,39 @@ def test_bridge_renderer_uses_current_resolver(tmp_path, monkeypatch):
     monkeypatch.setattr(compiler_bridge, 'resolve_render_backend', resolver)
     assert compiler_bridge.render_pptx_slides_once(tmp_path / 'absent.pptx', [], tmp_path / 'render') == []
     resolver.assert_called_once()
+
+
+def test_bridge_renderer_delegates_to_current_host_resolver(tmp_path, monkeypatch):
+    from product.native_synthesis.emit import compiler_bridge
+    resolver = Mock(return_value='preview')
+    monkeypatch.setattr(office_host, 'resolve_render_backend', resolver)
+    assert compiler_bridge.render_pptx_slides_once(tmp_path / 'absent.pptx', [], tmp_path / 'render') == []
+    resolver.assert_called_once_with('auto', platform=os.name)
+    resolver.reset_mock()
+    assert compiler_bridge.resolve_render_backend('auto', platform='posix') == 'preview'
+    resolver.assert_called_once_with('auto', platform='posix')
+
+
+@pytest.mark.parametrize('with_ir', [True, False])
+def test_svg_noop_validates_existing_media_without_writing(tmp_path, monkeypatch, with_ir):
+    deck, ir = svg_fixture(tmp_path)
+    assert svg_ooxml.attach_svg_blips_to_pptx(deck, [ir]) == 1
+    valid_bytes = deck.read_bytes()
+    modified = deck.stat().st_mtime_ns
+    replace = Mock(side_effect=AssertionError('No-op must not replace the package'))
+    monkeypatch.setattr(svg_ooxml.os, 'replace', replace)
+    assert svg_ooxml.attach_svg_blips_to_pptx(deck, [ir] if with_ir else []) == 0
+    assert deck.read_bytes() == valid_bytes and deck.stat().st_mtime_ns == modified
+    with ZipFile(deck) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist() if not name.endswith('.svg')}
+    with ZipFile(deck, 'w') as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    damaged_bytes = deck.read_bytes()
+    with pytest.raises(ValueError, match='Missing SVG relationship target'):
+        svg_ooxml.attach_svg_blips_to_pptx(deck, [ir] if with_ir else [])
+    assert deck.read_bytes() == damaged_bytes
+    replace.assert_not_called()
 
 
 def test_svg_external_relationship_with_svg_id_is_preserved(tmp_path):

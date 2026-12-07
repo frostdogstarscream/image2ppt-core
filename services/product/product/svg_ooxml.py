@@ -76,9 +76,8 @@ def attach_svg_blips_to_pptx(pptx_path: Path, ir_paths: list[str | Path]) -> int
                 entries['ppt/media/' + media_name] = vector; count += 1
         entries[slide_name] = ET.tostring(slide,encoding='utf-8',xml_declaration=True)
         entries[rel_name] = _default_xml(rels)
-    if not count: return 0
     content = ET.fromstring(entries['[Content_Types].xml'])
-    if not any(e.get('Extension') == 'svg' for e in content):
+    if count and not any(e.get('Extension') == 'svg' for e in content):
         ET.SubElement(content,'{http://schemas.openxmlformats.org/package/2006/content-types}Default',{'Extension':'svg','ContentType':'image/svg+xml'})
     entries['[Content_Types].xml'] = _default_xml(content)
     for name, data in entries.items():
@@ -92,6 +91,7 @@ def attach_svg_blips_to_pptx(pptx_path: Path, ir_paths: list[str | Path]) -> int
                     target = relationship.get('Target', '')
                     if not target.startswith('../media/') or 'ppt/' + target[3:] not in entries:
                         raise ValueError('Missing SVG relationship target')
+    if not count: return 0
     if not any(item.get('Extension') == 'svg' and item.get('ContentType') == 'image/svg+xml' for item in content):
         raise ValueError('Missing SVG content type')
     temporary = pptx_path.with_suffix('.' + uuid4().hex + '.tmp')

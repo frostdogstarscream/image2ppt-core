@@ -62,4 +62,4 @@ class GoProvider:
             error=PipelineError('opencode_'+type(exc).__name__)
             detail=str(exc)
             error.transport_detail=detail[:500] if self.key not in detail else 'credential_redacted'
-            raise error from None
+        raise error
