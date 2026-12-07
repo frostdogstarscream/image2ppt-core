@@ -3,6 +3,10 @@ from copy import deepcopy
 from ..core.geometry import inter_area
 
 
+class OverflowRecovery(dict):
+    """In-memory proposal tag; JSON serialization contains only SlideIR fields."""
+
+
 def collision_progress(key, before, after):
     old_total = new_total = 0.0
     boxes = []
@@ -60,9 +64,8 @@ def recover_overflow(node, rows, layouts, nodes, canvas, observed_rows):
     new_size = round(max(5.5, min(size - .4, size * ratio)), 1)
     if new_size >= size:
         return None
-    update = deepcopy(node)
+    update = OverflowRecovery(deepcopy(node))
     update['font']['size_pt'] = new_size
-    update['_office_overflow_recovery'] = True
     if extra_wrap and node.get('align', 'left') == 'left':
         update['bbox'][2] = max(width, min(max_right - x, width * 1.22))
     for target in [update, *update.get('paragraphs', [])]:
@@ -74,6 +77,6 @@ def recover_overflow(node, rows, layouts, nodes, canvas, observed_rows):
             target.setdefault('font', {})['size_pt'] = new_size
         if target.get('line_spacing_pt'):
             target['line_spacing_pt'] = round(max(new_size * 1.12, target['line_spacing_pt'] * new_size / size), 1)
-        if vertical:
+        if vertical and target is not update:
             target['space_after_pt'] = min(target.get('space_after_pt', 0), round(new_size * .2, 1))
     return update

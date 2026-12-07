@@ -6,7 +6,7 @@ from copy import deepcopy
 
 import cv2
 import numpy as np
-from .overflow_recovery import recover_overflow
+from .overflow_recovery import OverflowRecovery, recover_overflow
 
 
 def center_locked_text_ids(measured):
@@ -178,7 +178,7 @@ def lock_office_peer_sizes(updates, ir, groups, locks):
     from ..style_measure import _set_text_size
 
     nodes = {n['id']: n for n in ir['nodes'] if n.get('type') == 'text'}
-    recoveries = {key for key, node in updates.items() if node.pop('_office_overflow_recovery', False)}
+    recoveries = {key for key, node in updates.items() if isinstance(node, OverflowRecovery)}
     for ids in groups:
         peers = [nodes[k] for k in ids if k in nodes]
         if len(peers) < 2:

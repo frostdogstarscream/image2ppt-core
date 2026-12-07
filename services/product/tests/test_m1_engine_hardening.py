@@ -267,3 +267,47 @@ def test_office_loop_keeps_recovery_and_nested_run_sizes(tmp_path, monkeypatch, 
     pipeline._calibrate_office_text(pages, package, images, backend, tmp_path, max_office_renders=1)
     assert pages[0]['ir']['nodes'][0]['font']['size_pt'] < 18
     assert pages[0]['ir']['nodes'][1]['font']['size_pt'] == 18
+
+
+@pytest.mark.parametrize('format_kind', ['plain', 'paragraphs', 'runs'])
+@pytest.mark.parametrize('scenario', ['wrap', 'collision', 'wrap_collision'])
+def test_recovery_candidates_pass_real_slideir_validator(format_kind, scenario):
+    import json
+    import subprocess
+    from product.native_synthesis.calibration.text_calibration import lock_office_peer_sizes
+    font = dict(latin='Arial', ea='Arial', size_pt=18)
+    text = 'one two three' if format_kind == 'runs' else 'one\ntwo\nthree'
+    node = dict(id='t', type='text', text=text, font=deepcopy(font), color='000000', bold=False,
+                bbox=[10, 10, 150, 60], source_text_bbox=[10, 10, 150, 60], z=1, evidence_ids=['e1'])
+    if format_kind == 'paragraphs':
+        node['paragraphs'] = [dict(text=line, font=deepcopy(font), color='000000', bold=False,
+            line_spacing_pt=24, space_after_pt=12,
+            runs=[dict(text=line, font=deepcopy(font), color='123456', bold=True)]) for line in text.splitlines()]
+    elif format_kind == 'runs':
+        node['runs'] = [dict(text=text, color='123456', bold=True)]
+    peer = dict(id='peer', type='text', text='lower', font=deepcopy(font), color='000000', z=2,
+                bbox=[10, 75, 150, 20], source_text_bbox=[10, 75, 150, 20], evidence_ids=['e2'])
+    ir = dict(schema_version='0.1', canvas=dict(source_px=[300, 200], target_px=[300, 200]),
+        background=dict(color='FFFFFF'), review_status='needs_review', review_notes=[], assets=[], groups=[],
+        unresolved_evidence_ids=[], nodes=[node, peer], evidence=[dict(id='e1', kind='text', bbox=node['bbox'], text=text),
+        dict(id='e2', kind='text', bbox=peer['bbox'], text='lower')])
+    def validate(candidate):
+        result = subprocess.run(['node', '--input-type=module', '-e',
+            "import fs from 'node:fs'; import {validateIR} from './scripts/ir.mjs'; validateIR(JSON.parse(fs.readFileSync(0,'utf8'))); console.log('VALID');"],
+            input=json.dumps(candidate), text=True, capture_output=True, cwd=Path(__file__).resolve().parents[3], timeout=30)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == 'VALID'
+    validate(ir)
+    expected = len(text.splitlines())
+    count = expected + 2 if 'wrap' in scenario else expected
+    rows = [[10, (70 if count == 1 else 10 + i * 60 / (count-1)) if 'collision' in scenario else 10 + i*10, 140, 14] for i in range(count)]
+    image = np.full((200, 300, 3), 255, np.uint8)
+    proposals = propose_text_calibration(image, image, ir, {'t': rows, 'peer': [[10, 75, 140, 14]]})
+    assert proposals['t']['font']['size_pt'] < 18
+    candidate = {**ir, 'nodes': [proposals.get(n['id'], n) for n in ir['nodes']]}
+    validate(candidate)  # Even before normalization, proposal dictionaries contain only protocol keys.
+    lock_office_peer_sizes(proposals, ir, [['t', 'peer']], {})
+    validate(candidate)
+    assert 'space_after_pt' not in proposals['t']
+    if format_kind == 'paragraphs' and 'collision' in scenario:
+        assert all(p['space_after_pt'] < 12 for p in proposals['t']['paragraphs'])
