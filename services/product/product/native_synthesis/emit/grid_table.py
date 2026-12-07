@@ -11,7 +11,7 @@ def _inside(box, frame):
     return x >= a - 1 and y >= b - 1 and x + w <= a + c + 1 and y + h <= b + d + 1
 
 
-def _grid_table(frame, nodes, roles, scale):
+def _grid_table(frame, nodes, roles, scale, *, explicit_table=False, shapes=()):
     texts = [n for n in nodes if n['type'] == 'text' and intersection(n['bbox'], frame) > 0]
     if len(texts) < 9 or any(not _inside(n['bbox'], frame) for n in texts):
         return None
@@ -38,6 +38,18 @@ def _grid_table(frame, nodes, roles, scale):
     if any(a['bbox'][0] + a['bbox'][2] >= b['bbox'][0] for a, b in zip(headers, headers[1:])):
         return None
     x, y, w, h = frame
+    # Independent column cards retain their own editing hierarchy even if a
+    # detector mistakenly labels the enclosing panel as a table.
+    column_cards = set()
+    for shape in shapes:
+        if (shape.role not in ('card', 'subcard', 'header_pill', 'banner', 'section_tag')
+                or not _inside(shape.bbox, frame) or shape.bbox[2] >= 0.75 * w):
+            continue
+        contained_headers = [c for c, header in enumerate(headers) if _inside(header['bbox'], shape.bbox)]
+        if len(contained_headers) == 1:
+            column_cards.update(contained_headers)
+    if len(column_cards) >= 2:
+        return None
     # Prefer measured vertical dividers; otherwise use the gaps between headers.
     dividers = sorted(n['bbox'][0] + n['bbox'][2] / 2 for n in nodes
                       if roles.get(n['id']) == 'divider_line' and _inside(n['bbox'], frame)
@@ -67,6 +79,18 @@ def _grid_table(frame, nodes, roles, scale):
             return None
     if len(rows) < 3:
         return None
+    if not explicit_table:
+        header_band = any(shape.role in ('subcard', 'header_pill')
+                          and shape.bbox[2] >= 0.75 * w and shape.bbox[3] <= 0.35 * h
+                          and all(_inside(header['bbox'], shape.bbox) for header in headers)
+                          and not any(_inside(n['bbox'], shape.bbox) for n in rows[1])
+                          for shape in shapes)
+        vertical_rules = [n for n in nodes if roles.get(n['id']) == 'divider_line'
+                          and _inside(n['bbox'], frame) and n['bbox'][3] >= 0.75 * h
+                          and n['bbox'][2] < 0.05 * n['bbox'][3]]
+        if not (len(horizontal) >= 2 or len(vertical_rules) >= columns - 1
+                or header_band and len(rows) >= 4):
+            return None
     if any(max(n['bbox'][1] + n['bbox'][3] for n in a) > min(n['bbox'][1] for n in b)
            for a, b in zip(rows, rows[1:])):
         return None
@@ -93,6 +117,15 @@ def _grid_table(frame, nodes, roles, scale):
             fragments.sort(key=lambda n: (n['bbox'][1], n['bbox'][0]))
             if len(fragments) > 2 or any(a['bbox'][1] + a['bbox'][3] > b['bbox'][1] + 1 for a, b in zip(fragments, fragments[1:])):
                 return None
+            if len(fragments) == 2:
+                first, second = fragments
+                if (first.get('color', '000000').upper() != second.get('color', '000000').upper()
+                        or bool(first.get('bold')) != bool(second.get('bold'))
+                        or first.get('align', 'left') != second.get('align', 'left')
+                        or first['font']['latin'] != second['font']['latin']
+                        or abs(first['font']['size_pt'] - second['font']['size_pt']) > 1
+                        or first.get('line_spacing_pt') != second.get('line_spacing_pt')):
+                    return None
             text = '\n'.join(n['text'] for n in fragments)
             values[-1].append(text)
             consumed.extend(fragments)
@@ -127,14 +160,16 @@ def _grid_table(frame, nodes, roles, scale):
 def _discover_grid_tables(ir, blueprint, layout, scale):
     """Return candidate replacements without mutating source nodes or evidence."""
     roles = {s.id: s.role for s in blueprint.shapes}
-    frames = [r['bbox'] for r in layout.get('regions', ())
+    frames = [(r['bbox'], True) for r in layout.get('regions', ())
               if r.get('label') == 'table' and r.get('score', 0) >= 0.45 and len(r.get('bbox', ())) == 4]
-    frames.extend(s.bbox for s in blueprint.shapes if s.role in ('card', 'subcard'))
+    frames.extend((s.bbox, False) for s in blueprint.shapes if s.role in ('card', 'subcard'))
     for shape in blueprint.shapes:
         if shape.role in ('subcard', 'header_pill'):
             x, y, w, h = shape.bbox
             below = [n['bbox'] for n in ir['nodes'] if n['type'] == 'text'
                      and n['bbox'][0] >= x and n['bbox'][0] + n['bbox'][2] <= x+w and n['bbox'][1] >= y]
             if below:
-                frames.append([x, y, w, max(b[1]+b[3] for b in below)-y+2])
-    return [candidate for frame in frames if (candidate := _grid_table(frame, ir['nodes'], roles, scale))]
+                frames.append(([x, y, w, max(b[1]+b[3] for b in below)-y+2], False))
+    return [candidate for frame, explicit in frames
+            if (candidate := _grid_table(frame, ir['nodes'], roles, scale,
+                                         explicit_table=explicit, shapes=blueprint.shapes))]

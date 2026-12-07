@@ -52,7 +52,9 @@ def enterprise_table(empty=False, fragments=False):
     ir = dict(schema_version='0.1', canvas=dict(source_px=[1280,720], target_px=[1280,720]),
               background=dict(color='FFFFFF'), review_status='source_checked', review_notes=['Synthetic M2 regression'],
               nodes=nodes, groups=[], assets=[], evidence=evidence, unresolved_evidence_ids=[])
-    bp = NativeSlideBlueprint.model_validate({'shapes': [dict(id='s_table_frame', role='card', bbox=[35,75,1040,550])]})
+    bp = NativeSlideBlueprint.model_validate({'shapes': [
+        dict(id='s_table_frame', role='card', bbox=[35,75,1040,550]),
+        dict(id='s_table_thead', role='subcard', bbox=[40,80,1030,60], parent_id='s_table_frame')]})
     measured = dict(text_nodes=deepcopy(nodes[2:]), blueprint=bp)
     layout = dict(regions=[dict(label='table', score=0.95, bbox=[40,80,1030,540])])
     return ir, bp, measured, layout
@@ -161,3 +163,91 @@ def test_delivery_gate_root_causes_and_aggregation():
     ir['nodes'].remove(first)
     assert evaluate_delivery_hard_gate(measured, ir, receipt)['invalid_text_owner_ids'] == [first['id']]
     assert evaluate_delivery_hard_gate(pages=[dict(measured=measured, ir=ir, blueprint_receipt=receipt)])['failed_pages']==[1]
+
+
+@pytest.mark.parametrize('columns', [3, 4])
+@pytest.mark.parametrize('explicit_table', [False, True])
+def test_independent_feature_cards_keep_text_and_groups(columns, explicit_table):
+    ir, _, _, _ = enterprise_table()
+    ir['nodes'] = [dict(id='host', type='shape', geometry='rect', bbox=[30,70,1200,400],
+                        fill='FFFFFF', z=1, evidence_ids=[])]
+    shapes = [dict(id='host', role='card', bbox=[30,70,1200,400])]
+    for c in range(columns):
+        name = f'card{c}'
+        box = [50+c*280,80,260,340]
+        shapes.append(dict(id=name, role='subcard', bbox=box, parent_id='host'))
+        ir['nodes'].append(dict(id=name, type='shape', geometry='roundRect', bbox=box,
+                                fill='DDEEFF', z=len(ir['nodes'])+1, evidence_ids=[]))
+        members = [name]
+        for r, text in enumerate(['Feature', 'Benefit', 'Footer']):
+            tid = f'f{c}_{r}'
+            ir['nodes'].append(dict(id=tid, type='text', text=text, bbox=[70+c*280,100+r*70,180,30],
+                                    font=dict(ea='Arial', latin='Arial', size_pt=16), align='center',
+                                    z=len(ir['nodes'])+1, evidence_ids=['ev-'+tid]))
+            members.append(tid)
+        ir['groups'].append(dict(id='group'+name, member_ids=members))
+    bp = NativeSlideBlueprint.model_validate(dict(shapes=shapes))
+    layout = dict(regions=[dict(label='table', score=0.9, bbox=[30,70,1200,400])]) if explicit_table else None
+    original = deepcopy(ir)
+    promote_data_graphics(ir, bp, layout)
+    assert ir == original
+
+
+def test_unconfirmed_grid_requires_header_band_or_rules():
+    ir, bp, _, layout = enterprise_table()
+    bp.shapes = bp.shapes[:1]
+    original = deepcopy(ir)
+    promote_data_graphics(ir, bp)
+    assert ir == original
+    promote_data_graphics(ir, bp, layout)
+    assert any(n['type']=='table' for n in ir['nodes'])
+    ir, bp, _, _ = enterprise_table()
+    bp.shapes = bp.shapes[:1]
+    for index, y in enumerate(range(140, 620, 60)):
+        name = f'rule{index}'
+        box = [40,y,1030,1]
+        bp.shapes.append(type(bp.shapes[0]).model_validate(dict(id=name, role='divider_line', bbox=box)))
+        ir['nodes'].append(dict(id=name, type='shape', geometry='rect', bbox=box, z=0, evidence_ids=[]))
+    promote_data_graphics(ir, bp)
+    assert any(n['type']=='table' for n in ir['nodes'])
+
+
+@pytest.mark.parametrize('change', [dict(color='FF0000'), dict(bold=True), dict(align='center'),
+                                    dict(size=9.5), dict(line_spacing_pt=12), dict(latin='Arial')])
+def test_distinct_fragment_style_is_never_flattened(change):
+    ir, bp, _, layout = enterprise_table(fragments=True)
+    second = next(n for n in ir['nodes'] if n['id']=='t2_1_1')
+    if 'size' in change:
+        second['font']['size_pt'] = change['size']
+    elif 'latin' in change:
+        second['font']['latin'] = change['latin']
+    else:
+        second.update(change)
+    original = deepcopy(ir)
+    promote_data_graphics(ir, bp, layout)
+    assert ir == original
+
+
+def test_fragment_size_within_one_point_can_merge():
+    ir, bp, measured, layout = enterprise_table(fragments=True)
+    next(n for n in ir['nodes'] if n['id']=='t2_1_1')['font']['size_pt'] = 9
+    promote_data_graphics(ir, bp, layout)
+    assert any(n['type']=='table' for n in ir['nodes'])
+    assert not text_ownership(measured, ir)[2]
+
+
+@pytest.mark.parametrize('wrapper', ['records', 'objects', 'page', 'two_pages'])
+def test_office_receipt_layouts_detect_overlap_without_cross_page_pairs(wrapper):
+    records = {'a': dict(lines=[dict(left=0, top=0, right=10, bottom=10)]),
+               'b': dict(lines=[dict(left=5, top=0, right=15, bottom=10)])}
+    layouts = {'records':records, 'objects':dict(objects=records), 'page':{1:dict(objects=records)},
+               'two_pages':{1:dict(objects=records), 2:dict(objects={'c':[[0,0,10,10]]})}}
+    result = evaluate_delivery_hard_gate({}, {'nodes':[]}, dict(status='READY'), layouts[wrapper])
+    assert result['status']=='FAIL'
+    assert result['rendered_text_overlap_pairs'] == [('a','b')]
+    pages = [dict(measured={}, ir={'nodes':[]}, blueprint_receipt=dict(status='READY')) for _ in range(2)]
+    result = evaluate_delivery_hard_gate(pages=pages, office_text_lines=layouts['two_pages'])
+    assert result['failed_pages'] == [1]
+    for page in pages:
+        page['office_text_lines'] = layouts['two_pages']
+    assert evaluate_delivery_hard_gate(pages=pages)['failed_pages'] == [1]
