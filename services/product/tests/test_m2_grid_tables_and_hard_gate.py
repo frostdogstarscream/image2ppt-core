@@ -167,7 +167,7 @@ def test_delivery_gate_root_causes_and_aggregation():
 
 @pytest.mark.parametrize('columns', [3, 4])
 @pytest.mark.parametrize('explicit_table', [False, True])
-@pytest.mark.parametrize('card_mode', ['full', 'body', 'cell'])
+@pytest.mark.parametrize('card_mode', ['full', 'body', 'cell', 'overlap', 'outside', 'wide'])
 def test_independent_feature_cards_keep_text_and_groups(columns, explicit_table, card_mode):
     ir, _, _, _ = enterprise_table()
     ir['nodes'] = [dict(id='host', type='shape', geometry='rect', bbox=[30,70,1200,400],
@@ -176,12 +176,21 @@ def test_independent_feature_cards_keep_text_and_groups(columns, explicit_table,
     for c in range(columns):
         name = f'card{c}'
         # Body mode is the reviewer's exact external-title counterexample.
-        top, height = {'full': (80, 340), 'body': (150, 270), 'cell': (160, 50)}[card_mode]
-        box = [50+c*280,top,260,height]
-        shapes.append(dict(id=name, role='subcard', bbox=box, parent_id='host'))
-        ir['nodes'].append(dict(id=name, type='shape', geometry='roundRect', bbox=box,
-                                fill='DDEEFF', z=len(ir['nodes'])+1, evidence_ids=[]))
-        members = [name]
+        if card_mode == 'overlap':
+            box = [50+c*280,150,310,270] if c < 2 else None
+        elif card_mode == 'outside':
+            box = [50+c*280,150,260,340]
+        elif card_mode == 'wide':
+            box = [50+c*200,150,560,270]
+        else:
+            top, height = {'full': (80, 340), 'body': (150, 270), 'cell': (160, 50)}[card_mode]
+            box = [50+c*280,top,260,height]
+        members = []
+        if box is not None:
+            shapes.append(dict(id=name, role='subcard', bbox=box, parent_id='host'))
+            ir['nodes'].append(dict(id=name, type='shape', geometry='roundRect', bbox=box,
+                                    fill='DDEEFF', z=len(ir['nodes'])+1, evidence_ids=[]))
+            members.append(name)
         for r, text in enumerate(['Feature', 'Benefit', 'Footer']):
             tid = f'f{c}_{r}'
             ir['nodes'].append(dict(id=tid, type='text', text=text, bbox=[70+c*280,100+r*70,180,30],
@@ -225,6 +234,25 @@ def test_full_width_header_and_row_bands_are_not_column_cards(row_count, column_
     assert len(table['rows']) == row_count and all(len(row)==column_count for row in table['rows'])
     assert not text_ownership(measured, ir)[2]
     assert len([n for n in ir['nodes'] if n['type']=='shape']) == row_count+1
+
+
+@pytest.mark.parametrize('box,accepted', [
+    ([50,125,100,10], False),       # One container, no text center: substantial interior overlap.
+    ([20,125,25,10], True),         # 20% overlap, no text center: unrelated edge decoration.
+    ([19,125,30,10], False),        # Exact 30% overlap threshold.
+    ([40,125,824,10], True),        # Exact 80% of the 1030px table width.
+    ([40,125,823,10], False),       # Partial-width surface just below the threshold.
+    ([50,-1000,20,1100], False),    # Hosts a text center despite less than 30% area overlap.
+    ([0,0,1280,720], True),         # Ancestral outer frame.
+])
+def test_single_container_obeys_full_width_invariant(box, accepted):
+    from types import SimpleNamespace
+    from product.native_synthesis.emit.grid_table import _grid_table
+    ir, bp, _, layout = enterprise_table()
+    shapes = [*bp.shapes, SimpleNamespace(role='subcard', bbox=box)]
+    candidate = _grid_table(layout['regions'][0]['bbox'], ir['nodes'], {}, [1,1],
+                            explicit_table=True, shapes=shapes)
+    assert (candidate is not None) == accepted
 
 
 def test_unconfirmed_grid_requires_header_band_or_rules():

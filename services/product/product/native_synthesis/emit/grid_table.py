@@ -15,6 +15,23 @@ def _grid_table(frame, nodes, roles, scale, *, explicit_table=False, shapes=()):
     texts = [n for n in nodes if n['type'] == 'text' and intersection(n['bbox'], frame) > 0]
     if len(texts) < 9 or any(not _inside(n['bbox'], frame) for n in texts):
         return None
+    x, y, w, h = frame
+    # A pure table can retain full-width surfaces and an enclosing outer frame,
+    # but any relevant partial-width container is contradictory card evidence.
+    for shape in shapes:
+        if shape.role not in ('card', 'subcard', 'header_pill', 'banner', 'section_tag'):
+            continue
+        left, top, width, height = shape.bbox
+        hosts_text = any(left <= n['bbox'][0] + n['bbox'][2] / 2 <= left + width
+                         and top <= n['bbox'][1] + n['bbox'][3] / 2 <= top + height for n in texts)
+        overlap = intersection(shape.bbox, frame)
+        if not hosts_text and overlap < 0.30 * min(width * height, w * h):
+            continue
+        overlap_width = max(0, min(left + width, x + w) - max(left, x))
+        outer_frame = (width >= 0.85 * w and height >= 0.85 * h
+                       and left <= x and top <= y and left + width >= x + w and top + height >= y + h)
+        if overlap_width < 0.80 * w and not outer_frame:
+            return None
     widgets = {'dropdown_box', 'circle_badge', 'arrow_tag', 'homePlate', 'checkbox', 'checkbox_box'}
     for node in nodes:
         if intersection(node['bbox'], frame) <= 0:
@@ -37,7 +54,6 @@ def _grid_table(frame, nodes, roles, scale, *, explicit_table=False, shapes=()):
         return None
     if any(a['bbox'][0] + a['bbox'][2] >= b['bbox'][0] for a, b in zip(headers, headers[1:])):
         return None
-    x, y, w, h = frame
     # Prefer measured vertical dividers; otherwise use the gaps between headers.
     dividers = sorted(n['bbox'][0] + n['bbox'][2] / 2 for n in nodes
                       if roles.get(n['id']) == 'divider_line' and _inside(n['bbox'], frame)
@@ -67,27 +83,6 @@ def _grid_table(frame, nodes, roles, scale, *, explicit_table=False, shapes=()):
             return None
     if len(rows) < 3:
         return None
-    # Column ownership comes from both header and body rows. External titles
-    # must not hide the independent cards beneath them, even with a table label.
-    column_cards = []
-    for shape in shapes:
-        if (shape.role not in ('card', 'subcard', 'header_pill', 'banner', 'section_tag')
-                or not _inside(shape.bbox, frame) or shape.bbox[2] >= 0.75 * w):
-            continue
-        left, _, width, _ = shape.bbox
-        contained = [(r, n) for r, row in enumerate(rows) for n in row if _inside(n['bbox'], shape.bbox)]
-        column_hits = {c for _, node in contained for c in range(columns)
-                       if node['bbox'][0] >= edges[c] - 1
-                       and node['bbox'][0] + node['bbox'][2] <= edges[c + 1] + 1}
-        covered_rows = {r for r, _ in contained}
-        if len(column_hits) == 1 and covered_rows:
-            column_cards.append((left, left + width, next(iter(column_hits)), covered_rows))
-    for index, (left, right, column, covered) in enumerate(column_cards):
-        for other_left, other_right, other_column, other_rows in column_cards[index + 1:]:
-            separated = right <= other_left or other_right <= left
-            tall_columns = len(covered - {0}) >= 2 and len(other_rows - {0}) >= 2
-            if separated and column != other_column and (covered & other_rows or tall_columns):
-                return None
     if not explicit_table:
         header_band = any(shape.role in ('subcard', 'header_pill')
                           and shape.bbox[2] >= 0.75 * w and shape.bbox[3] <= 0.35 * h
