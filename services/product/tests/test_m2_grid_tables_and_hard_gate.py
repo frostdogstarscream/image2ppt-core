@@ -167,14 +167,17 @@ def test_delivery_gate_root_causes_and_aggregation():
 
 @pytest.mark.parametrize('columns', [3, 4])
 @pytest.mark.parametrize('explicit_table', [False, True])
-def test_independent_feature_cards_keep_text_and_groups(columns, explicit_table):
+@pytest.mark.parametrize('card_mode', ['full', 'body', 'cell'])
+def test_independent_feature_cards_keep_text_and_groups(columns, explicit_table, card_mode):
     ir, _, _, _ = enterprise_table()
     ir['nodes'] = [dict(id='host', type='shape', geometry='rect', bbox=[30,70,1200,400],
                         fill='FFFFFF', z=1, evidence_ids=[])]
     shapes = [dict(id='host', role='card', bbox=[30,70,1200,400])]
     for c in range(columns):
         name = f'card{c}'
-        box = [50+c*280,80,260,340]
+        # Body mode is the reviewer's exact external-title counterexample.
+        top, height = {'full': (80, 340), 'body': (150, 270), 'cell': (160, 50)}[card_mode]
+        box = [50+c*280,top,260,height]
         shapes.append(dict(id=name, role='subcard', bbox=box, parent_id='host'))
         ir['nodes'].append(dict(id=name, type='shape', geometry='roundRect', bbox=box,
                                 fill='DDEEFF', z=len(ir['nodes'])+1, evidence_ids=[]))
@@ -191,6 +194,37 @@ def test_independent_feature_cards_keep_text_and_groups(columns, explicit_table)
     original = deepcopy(ir)
     promote_data_graphics(ir, bp, layout)
     assert ir == original
+
+
+@pytest.mark.parametrize('row_count,column_count', [(9, 7), (6, 10)])
+@pytest.mark.parametrize('explicit_table', [False, True])
+def test_full_width_header_and_row_bands_are_not_column_cards(row_count, column_count, explicit_table):
+    ir, _, _, _ = enterprise_table()
+    frame = [40,80,1200,row_count*60]
+    shapes = [dict(id='frame', role='card', bbox=frame)]
+    ir['nodes'] = [dict(id='frame', type='shape', geometry='rect', bbox=frame,
+                        fill='FFFFFF', z=1, evidence_ids=[])]
+    for r in range(row_count):
+        box = [40,80+r*60,1200,60]
+        name = f'band{r}'
+        shapes.append(dict(id=name, role='header_pill' if r==0 else 'subcard', bbox=box, parent_id='frame'))
+        ir['nodes'].append(dict(id=name, type='shape', geometry='rect', bbox=box,
+                                fill='DDEEFF', z=len(ir['nodes'])+1, evidence_ids=[]))
+        for c in range(column_count):
+            name = f't{r}_{c}'
+            ir['nodes'].append(dict(id=name, type='text', text=f'Column {c}' if r==0 else f'{r}-{c}\nvalue',
+                                    bbox=[45+c*1200/column_count,90+r*60,1200/column_count-10,28],
+                                    font=dict(ea='Arial', latin='Arial', size_pt=9), color='123456',
+                                    z=len(ir['nodes'])+1, evidence_ids=['ev-'+name]))
+    ir.pop('evidence')
+    bp = NativeSlideBlueprint.model_validate(dict(shapes=shapes))
+    measured = dict(text_nodes=deepcopy([n for n in ir['nodes'] if n['type']=='text']))
+    layout = dict(regions=[dict(label='table', score=0.95, bbox=frame)]) if explicit_table else None
+    promote_data_graphics(ir, bp, layout)
+    table, = [n for n in ir['nodes'] if n['type']=='table']
+    assert len(table['rows']) == row_count and all(len(row)==column_count for row in table['rows'])
+    assert not text_ownership(measured, ir)[2]
+    assert len([n for n in ir['nodes'] if n['type']=='shape']) == row_count+1
 
 
 def test_unconfirmed_grid_requires_header_band_or_rules():
