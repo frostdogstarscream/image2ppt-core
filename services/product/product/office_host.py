@@ -62,11 +62,27 @@ def _terminate_process_tree(proc, *, platform=None, killpg=None):
         pass
 
 
+def run_process_tree(command, *, timeout, check=False, **options):
+    """Run a contained child and clean its descendants on every interrupted wait."""
+    options.setdefault('start_new_session', os.name != 'nt')
+    options.setdefault('creationflags', subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+    process = subprocess.Popen(command, **options)
+    try:
+        returncode = process.wait(timeout=timeout)
+    except BaseException:
+        _terminate_process_tree(process)
+        raise
+    if check and returncode:
+        raise subprocess.CalledProcessError(returncode, command)
+    return subprocess.CompletedProcess(command, returncode)
+
+
 def render_pptx_slides_once(
     pptx_path: str | Path,
     ir_paths: list[str | Path],
     out_dir: str | Path,
     fallback_previews: list[Path] = (),
+    *, backend_resolver=None, command_runner=None,
 ) -> list[Path]:
     """Export each slide through the selected renderer; surface native-render failures."""
     out_root = Path(out_dir)
@@ -75,7 +91,7 @@ def render_pptx_slides_once(
         shutil.rmtree(out_root, ignore_errors=True)
     try:
         from .native_worker.key_pool_adapter import render_preference
-        backend = resolve_render_backend(render_preference.get())
+        backend = (backend_resolver or resolve_render_backend)(render_preference.get())
         if backend == 'libreoffice':
             import fitz
             executable = shutil.which('soffice') or shutil.which('libreoffice')
@@ -84,7 +100,7 @@ def render_pptx_slides_once(
             out_root.mkdir(parents=True, exist_ok=True)
             profile = (out_root / ('profile-' + uuid4().hex)).resolve()
             try:
-                subprocess.run([executable, '-env:UserInstallation=' + profile.as_uri(), '--headless',
+                (command_runner or run_process_tree)([executable, '-env:UserInstallation=' + profile.as_uri(), '--headless',
                                 '--convert-to', 'pdf', '--outdir', str(out_root.resolve()),
                                 str(Path(pptx_path).resolve())], check=True, timeout=180)
                 rendered = []
@@ -179,7 +195,7 @@ def compile_pages(irs, output, pages):
     for attempt in range(3):
         with (output/'compiler.stdout').open('w',encoding='utf-8') as stdout, (output/'compiler.stderr').open('w',encoding='utf-8') as stderr:
             try:
-                result=subprocess.run(command,cwd=ROOT,stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,timeout=1800,
+                result=run_process_tree(command,cwd=ROOT,stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,timeout=1800,
                                       creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
             except subprocess.TimeoutExpired:
                 raise PipelineError('compiler_timeout') from None

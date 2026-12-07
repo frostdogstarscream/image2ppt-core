@@ -86,7 +86,9 @@ def attach_svg_blips_to_pptx(pptx_path: Path, ir_paths: list[str | Path]) -> int
             ET.fromstring(data)
         if name.endswith('.xml.rels') and name.startswith('ppt/slides/'):
             for relationship in ET.fromstring(data):
-                if relationship.get('Id', '').startswith('rIdSvg'):
+                if (relationship.get('TargetMode') != 'External'
+                        and relationship.get('Type') == namespaces['r'] + '/image'
+                        and relationship.get('Target', '').lower().endswith('.svg')):
                     target = relationship.get('Target', '')
                     if not target.startswith('../media/') or 'ppt/' + target[3:] not in entries:
                         raise ValueError('Missing SVG relationship target')

@@ -212,3 +212,134 @@ def test_missing_provider_key_cannot_inherit_planner_credentials(provider, monke
     with pytest.raises(RuntimeError):
         runtime.configure_model()
     assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize('kind', ['gateway', 'pool', 'provider'])
+def test_invalid_url_redacts_scoped_key(kind, monkeypatch):
+    from product import model_gateway
+    secret = 'fixture-invalid-port-secret'
+    base = 'https://fixture.test:' + secret
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: pytest.fail('Invalid URL dispatched')))
+    with client, pytest.raises((RuntimeError, httpx.HTTPError)) as caught:
+        if kind == 'gateway':
+            model_gateway.gateway.request(base, json={}, headers={'Authorization': 'Bearer ' + secret}, client=client)
+        elif kind == 'pool':
+            KeyPool({'modelConfig': {'visionModel': 'x', 'visionBaseUrl': base}, 'visionKeys': [
+                {'apiKey': secret, 'keyId': 1, 'fingerprint': 'fixture'}]}, client).post('vision', {})
+        else:
+            OpenAICompatReviewer(provider='fixture', base_url=base, api_keys=[secret], model='x', session='x')._post({})
+    import traceback
+    assert secret not in ''.join(traceback.format_exception(caught.value))
+
+
+def test_http_logging_redacts_userinfo_query_and_scoped_secrets():
+    import logging
+    from product import model_gateway
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    loggers = [logging.getLogger(name) for name in ('httpx', 'httpcore', 'httpcore.connection')]
+    levels = [logger.level for logger in loggers]
+    for logger in loggers:
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+    observed = []
+    def handle(request):
+        observed.append(str(request.url))
+        for logger in loggers:
+            logger.info('transport %s', 'fixture-scoped-secret https://u:fixture-password@host?api_key=fixture-query&token=fixture-token')
+        return httpx.Response(401)
+    try:
+        with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+            model_gateway.gateway.request('https://u:fixture-password@fixture.test/v1?access_token=fixture-access',
+                json={}, headers={'Authorization': 'Bearer fixture-scoped-secret'}, client=client)
+        model_gateway.install_log_filters()
+        model_gateway.install_log_filters()
+        for logger in loggers:
+            assert sum(isinstance(f, model_gateway.TransportLogFilter) for f in logger.filters) == 1
+        output = stream.getvalue()
+        assert '***' in output
+        for secret in ('fixture-password', 'fixture-query', 'fixture-token', 'fixture-scoped-secret', 'fixture-access'):
+            assert secret not in output
+        assert '@' not in observed[0]
+    finally:
+        for logger, level in zip(loggers, levels):
+            logger.removeHandler(handler)
+            logger.setLevel(level)
+
+
+def test_client_construction_value_error_is_redacted(monkeypatch):
+    from product import model_gateway
+    monkeypatch.setattr(httpx, 'Client', Mock(side_effect=ValueError('Bearer fixture-constructor-secret')))
+    with pytest.raises(httpx.TransportError) as caught:
+        model_gateway.gateway.request('https://fixture.test', json={}, headers={'Authorization': 'Bearer fixture-constructor-secret'})
+    assert 'fixture-constructor-secret' not in str(caught.value)
+
+
+def test_bridge_renderer_uses_current_resolver(tmp_path, monkeypatch):
+    from product.native_synthesis.emit import compiler_bridge
+    resolver = Mock(return_value='preview')
+    monkeypatch.setattr(compiler_bridge, 'resolve_render_backend', resolver)
+    assert compiler_bridge.render_pptx_slides_once(tmp_path / 'absent.pptx', [], tmp_path / 'render') == []
+    resolver.assert_called_once()
+
+
+def test_svg_external_relationship_with_svg_id_is_preserved(tmp_path):
+    deck, ir = svg_fixture(tmp_path)
+    rel_name = 'ppt/slides/_rels/slide1.xml.rels'
+    with ZipFile(deck) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    links = ET.fromstring(entries[rel_name])
+    ET.SubElement(links, '{http://schemas.openxmlformats.org/package/2006/relationships}Relationship', {
+        'Id': 'rIdSvg5', 'Type': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink',
+        'TargetMode': 'External', 'Target': 'https://fixture.test'})
+    entries[rel_name] = ET.tostring(links)
+    with ZipFile(deck, 'w') as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    assert svg_ooxml.attach_svg_blips_to_pptx(deck, [ir]) == 1
+    assert svg_ooxml.attach_svg_blips_to_pptx(deck, [ir]) == 0
+    with ZipFile(deck) as archive:
+        links = ET.fromstring(archive.read(rel_name))
+        link = next(link for link in links if link.get('Id') == 'rIdSvg5')
+        assert link.get('TargetMode') == 'External' and link.get('Target') == 'https://fixture.test'
+
+
+@pytest.mark.parametrize('route', ['compile', 'libreoffice'])
+def test_host_timeout_removes_real_grandchild(tmp_path, monkeypatch, route):
+    import psutil
+    import time
+    child = tmp_path / 'child.py'
+    pidfile = tmp_path / 'grandchild.txt'
+    child.write_text("import subprocess,sys,time\nfrom pathlib import Path\np=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)'])\nPath(sys.argv[1]).write_text(str(p.pid))\ntime.sleep(120)\n")
+    real_popen = subprocess.Popen
+    def popen(command, **options):
+        if command[0] == 'taskkill':
+            return real_popen(command, **options)
+        process = real_popen([sys.executable, str(child), str(pidfile)], **options)
+        wait = process.wait
+        process.wait = lambda timeout=None: wait(timeout=min(timeout or 2, 2))
+        return process
+    monkeypatch.setattr(office_host.subprocess, 'Popen', popen)
+    monkeypatch.setattr(office_host, 'compiler_runtime', lambda: (tmp_path, Path(sys.executable)))
+    monkeypatch.setattr(office_host, '_release_compile_headroom', lambda: None)
+    try:
+        with pytest.raises(RuntimeError, match='compiler_timeout|libreoffice rendering failed'):
+            if route == 'compile':
+                office_host.compile_pages([], tmp_path / 'compile', [])
+            else:
+                monkeypatch.setattr(office_host.shutil, 'which', lambda name: sys.executable)
+                office_host.render_pptx_slides_once(tmp_path / 'deck.pptx', [], tmp_path / 'render',
+                                                  backend_resolver=lambda _: 'libreoffice')
+        assert pidfile.is_file(), 'The real grandchild must have started'
+        pid = int(pidfile.read_text())
+        deadline = time.monotonic() + 3
+        while psutil.pid_exists(pid) and time.monotonic() < deadline:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                break
+            time.sleep(.05)
+        assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+    finally:
+        if pidfile.is_file():
+            pid = int(pidfile.read_text())
+            if psutil.pid_exists(pid):
+                psutil.Process(pid).kill()

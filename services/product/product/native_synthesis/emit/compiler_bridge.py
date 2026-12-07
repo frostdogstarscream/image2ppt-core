@@ -111,7 +111,15 @@ def compile_slide_irs(ir_paths: list[str | Path], output_dir: str | Path, *,
 
 from ...svg_ooxml import attach_svg_blips_to_pptx, _default_xml
 
-from ...office_host import render_pptx_slides_once
+from ...office_host import render_pptx_slides_once as _host_render_pptx_slides_once
+_original_subprocess_run = subprocess.run
+
+
+def render_pptx_slides_once(pptx_path, ir_paths, out_dir, fallback_previews=()):
+    # Retain the historical injected subprocess.run hook for renderer fixtures.
+    runner = subprocess.run if subprocess.run is not _original_subprocess_run else None
+    return _host_render_pptx_slides_once(pptx_path, ir_paths, out_dir, fallback_previews,
+                                       backend_resolver=resolve_render_backend, command_runner=runner)
 
 def _terminate_process_tree(proc):
     return _host_terminate_process_tree(proc, platform=os.name, killpg=getattr(os, "killpg", None))
