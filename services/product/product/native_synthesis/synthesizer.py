@@ -6,7 +6,8 @@ from .emit.group_order import *  # noqa: F403
 from .emit import ir_emitter as _ir_emitter
 from .emit.ir_emitter import *  # noqa: F403
 
-_modules = (_group_order, _ir_emitter,)
+from .emit import ir_normalize as _ir_normalize, ir_nodes as _ir_nodes
+_modules = (_group_order, _ir_emitter, _ir_normalize, _ir_nodes)
 
 class _Facade(_ModuleType):
     """Forward legacy monkeypatches to the implementation globals."""

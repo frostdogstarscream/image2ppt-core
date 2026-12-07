@@ -142,4 +142,5 @@ from ..cv_anchors import rgb_to_hex
 from ..cv_anchors import rgb_to_lab
 from ..blueprint import has_visible_ellipse_surface
 from ..blueprint import _ground_compact_children
+from .font_metrics import resolve_font_path, _load_metrics_font, measure_text_width_px, estimate_wrapped_lines
 __all__ = [name for name in globals() if not name.startswith("__")]

@@ -244,9 +244,6 @@ def _calibrate_text_block(
     if not raw_lines_txt:
         raw_lines_txt = [' ']
         line_boxes = [[float(tb.bbox[0]), float(tb.bbox[1]), float(tb.bbox[2]), max(10.0, float(tb.bbox[3]))]]
-    elif not tb.intrinsic and not text_locked:
-        from ..blueprint import _correct_domain_ocr
-        raw_lines_txt = [_correct_domain_ocr(s) for s in raw_lines_txt]
 
     orig_source_text = '\n'.join(
         str(ocr_by_id[oid].get('text', '')).strip()
@@ -691,7 +688,7 @@ def _calibrate_text_block(
         line_spacing = round(size_pt * 1.42, 1)
         if source_pitch_pt is not None and size_pt <= source_pitch_pt <= 2.5 * size_pt:
             line_spacing = round(source_pitch_pt - after_pt, 1)
-        cleaned = [(t if t.startswith(('\u2009', ' ')) else ('\u2009' + t)) for t, _ in bullet_lines if t]
+        cleaned = [t.lstrip('\u2009') for t, _ in bullet_lines if t]
         # Theme-aware bullet dot color (samples top theme accent if contrasting, else fg_hex)
         dot_color = fg_hex
         for acc_hex in (theme.accent_colors or []):
@@ -704,7 +701,7 @@ def _calibrate_text_block(
             override_reasons.append('bullet_prefix_to_native')
         out['paragraphs'] = [
             {
-                'text': line_txt if line_txt.startswith(('\u2009', ' ')) else ('\u2009' + line_txt),
+                'text': line_txt.lstrip('\u2009'),
                 'font': {'latin': latin_font, 'ea': ea_font, 'size_pt': size_pt},
                 'bold': False,
                 'color': fg_hex,

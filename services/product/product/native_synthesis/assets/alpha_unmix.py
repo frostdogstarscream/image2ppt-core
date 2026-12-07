@@ -5,6 +5,7 @@ from PIL import Image
 from PIL import ImageDraw
 from collections.abc import Sequence
 from ..core.geometry import inter_area as _inter_area_box
+from ..core.planar_fit import fit_planar_rgb, render_planar_rgb
 import cv2
 from ..cv_anchors import delta_e_cie2000
 import math
@@ -78,15 +79,10 @@ def _fit_bg_plane(crop_rgb: np.ndarray, rim_px: int = 2) -> np.ndarray:
     if int(keep.sum()) >= 8:
         ry, rx, pts = ry[keep], rx[keep], pts[keep]
 
-    ny = (ry.astype(np.float32) / max(1, h)) - 0.5
-    nx = (rx.astype(np.float32) / max(1, w)) - 0.5
-    A = np.column_stack([np.ones_like(nx), nx, ny])
-    coefs, *_ = np.linalg.lstsq(A, pts, rcond=None)
-    gy, gx = np.mgrid[0:h, 0:w]
-    gy_n = (gy.astype(np.float32) / max(1, h)) - 0.5
-    gx_n = (gx.astype(np.float32) / max(1, w)) - 0.5
-    plane = coefs[0] + gx_n[..., None] * coefs[1] + gy_n[..., None] * coefs[2]
-    return np.clip(plane, 0.0, 255.0)
+    samples = np.zeros((h, w), bool)
+    samples[ry, rx] = True
+    coefficients, _, _ = fit_planar_rgb(crop_rgb, samples)
+    return render_planar_rgb(coefficients, (h, w)).astype(np.float32)
 
 
 def _count_raw_cut_edge_px(
@@ -302,15 +298,8 @@ def measure_icon_cutout_quality(
     else:
         bg_m = sub[..., 3] == 0
         if int(bg_m.sum()) >= 12:
-            by_m, bx_m = np.nonzero(bg_m)
-            ny = (by_m.astype(np.float32) / max(1, sh)) - 0.5
-            nx = (bx_m.astype(np.float32) / max(1, sw)) - 0.5
-            A = np.column_stack([np.ones_like(nx), nx, ny])
-            coefs, *_ = np.linalg.lstsq(A, crop[by_m, bx_m], rcond=None)
-            gy, gx = np.mgrid[0:sh, 0:sw]
-            gy_n = (gy.astype(np.float32) / max(1, sh)) - 0.5
-            gx_n = (gx.astype(np.float32) / max(1, sw)) - 0.5
-            bg_plane = np.clip(coefs[0] + gx_n[..., None] * coefs[1] + gy_n[..., None] * coefs[2], 0.0, 255.0)
+            coefficients, _, _ = fit_planar_rgb(crop, bg_m)
+            bg_plane = render_planar_rgb(coefficients, crop.shape[:2]).astype(np.float32)
         else:
             bg_plane = _fit_bg_plane(source_rgb[iy0:iy1, ix0:ix1], rim_px=2)
 

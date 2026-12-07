@@ -75,62 +75,6 @@ def _is_dark_or_vivid_surface(
     return float(med_l[0]) < 60.0 or (chroma >= 30.0 and float(med_l[0]) < 72.0)
 
 
-def _has_composite_disc_core(
-    source_rgb: np.ndarray,
-    source_lab: np.ndarray,
-    slot_bounds: tuple[int, int, int, int],
-    parent_lab_med: np.ndarray,
-    text_excl: np.ndarray,
-    inner_mask: np.ndarray | None = None,
-) -> bool:
-    """Detect multi-polar composite sub-widgets (e.g. solid white circular disc enclosing a colored
-    inner icon over a dark/blue pill) while keeping hollow white outline icons (`P09` museum, `P05`
-    hexagon) transparent in the center."""
-    ex0, ey0, ex1, ey1 = slot_bounds
-    if ex1 - ex0 < 14 or ey1 - ey0 < 14:
-        return False
-    sub_lab = source_lab[ey0:ey1, ex0:ex1]
-    t_sub = text_excl[ey0:ey1, ex0:ex1]
-    valid_in = inner_mask if (inner_mask is not None and inner_mask.shape == sub_lab.shape[:2]) else np.ones(sub_lab.shape[:2], dtype=bool)
-    disc_m = valid_in & (~t_sub) & (sub_lab[..., 0] >= max(78.0, float(parent_lab_med[0]) + 18.0)) & (delta_e_cie2000(sub_lab, parent_lab_med) >= 14.0)
-    white_area = int(disc_m.sum())
-    if white_area < 48:
-        return False
-    closed_d = cv2.morphologyEx(disc_m.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) > 0
-    inv = (~closed_d).astype(np.uint8)
-    pad_i = np.pad(inv, 1, constant_values=1)
-    cv2.floodFill(pad_i, None, (0, 0), 2)
-    enclosed_hole = (pad_i[1:-1, 1:-1] == 1) & (~t_sub)
-    hole_area = int(enclosed_hole.sum())
-    if hole_area < 14:
-        return False
-    disc_med = np.median(sub_lab[disc_m], axis=0)
-    hole_pts = sub_lab[enclosed_hole]
-    hole_de = delta_e_cie2000(hole_pts, disc_med)
-    if int((hole_de >= 16.0).sum()) < 12:
-        return False
-
-    # Case 1: Enclosed core is a distinct 3rd color different from parent pill background
-    hole_med = np.median(hole_pts, axis=0)
-    if float(delta_e_cie2000(hole_med, parent_lab_med)) >= 8.5:
-        return True
-
-    # Case 2: Solid white circular/rounded disc pad enclosing a parent-colored stencil icon (`P07` 11 pills),
-    # vs a thin 2-3px hollow white outline (`P09` museum icon, `P05` hexagon) where 3x3 erosion strips the stroke
-    eroded_white = int((cv2.erode(disc_m.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0).sum())
-    sil_u8 = (closed_d | enclosed_hole).astype(np.uint8)
-    cnts, _ = cv2.findContours(sil_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    solidity = 0.0
-    if cnts:
-        main_cnt = max(cnts, key=cv2.contourArea)
-        hull_area = float(cv2.contourArea(cv2.convexHull(main_cnt)))
-        if hull_area > 1.0:
-            solidity = float(cv2.contourArea(main_cnt)) / hull_area
-    return (
-        white_area >= int(1.30 * hole_area)
-        and eroded_white >= max(40, int(0.35 * white_area))
-        and solidity >= 0.82
-    )
 
 
 def _extract_sphere_white_icon(

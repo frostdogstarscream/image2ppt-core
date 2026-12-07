@@ -9,6 +9,7 @@ import math
 
 from pathlib import Path
 
+from ..core.planar_fit import fit_planar_rgb, render_planar_rgb
 import cv2
 
 import numpy as np
@@ -140,14 +141,11 @@ def _fit_local_exterior_plane(
     if int(keep.sum()) >= 16:
         ry, rx, pts_rgb = ry[keep], rx[keep], pts_rgb[keep]
 
-    abs_y = (ry + by0 - wy0).astype(np.float32) / max(1.0, float(wh)) - 0.5
-    abs_x = (rx + bx0 - wx0).astype(np.float32) / max(1.0, float(ww)) - 0.5
-    A = np.column_stack([np.ones_like(abs_x), abs_x, abs_y])
-    coefs, *_ = np.linalg.lstsq(A, pts_rgb, rcond=None)
-    gy, gx = np.mgrid[0:wh, 0:ww]
-    gy_n = gy.astype(np.float32) / max(1.0, float(wh)) - 0.5
-    gx_n = gx.astype(np.float32) / max(1.0, float(ww)) - 0.5
-    bg_rgb = np.clip(coefs[0] + gx_n[..., None] * coefs[1] + gy_n[..., None] * coefs[2], 0.0, 255.0)
+    samples = np.zeros(src_rgb.shape[:2], bool)
+    samples[ry + by0, rx + bx0] = True
+    coefficients, _, _ = fit_planar_rgb(src_rgb, samples)
+    gy, gx = np.mgrid[wy0:wy0+wh, wx0:wx0+ww]
+    bg_rgb = render_planar_rgb(coefficients, (gy, gx)).astype(np.float32)
     return bg_rgb, rgb_to_lab(bg_rgb)
 
 def _expand_footprint_and_shadow(

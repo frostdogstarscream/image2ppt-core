@@ -680,7 +680,7 @@ def apply_refinement_patch(
                 tpl = old_paras[0]
                 has_bul = bool(tpl.get('bullet'))
                 if has_bul and callable(strip_bul_fn):
-                    lines_n = [('\u2009' + strip_bul_fn(ln_s)[0]) for ln_s in raw_lines_n]
+                    lines_n = [strip_bul_fn(ln_s)[0] for ln_s in raw_lines_n]
                 else:
                     lines_n = raw_lines_n
                 tn['text'] = '\n'.join(lines_n)

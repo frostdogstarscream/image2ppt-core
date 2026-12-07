@@ -157,3 +157,18 @@ def clip_box_preserve_extent(b: Sequence[float], w: int, h: int) -> list[float]:
 
 _clip_box = clip_box_preserve_size
 _inter_area = inter_area
+
+
+def clip_bbox_to_canvas(box, width, height):
+    """Pure intersection; an entirely off-canvas box has zero extent."""
+    x, y, w, h = map(float, box)
+    left, top = max(0., min(width, x)), max(0., min(height, y))
+    right, bottom = max(0., min(width, x + w)), max(0., min(height, y + h))
+    return [left, top, max(0., right - left), max(0., bottom - top)]
+
+
+def clamp_bbox_preserve_size(box, width, height):
+    """Shift into bounds; only oversize boxes shrink to the canvas extent."""
+    x, y, w, h = map(float, box)
+    w, h = min(width, max(0., w)), min(height, max(0., h))
+    return [max(0., min(width - w, x)), max(0., min(height - h, y)), w, h]

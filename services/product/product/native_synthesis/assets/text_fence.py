@@ -88,6 +88,9 @@ def fence_extracted_icons(assets, seeds, fence, directory):
         with Image.open(path) as image:
             original = np.array(image.convert('RGBA'))
         barrier = icon_fence(fence, seeds[asset['id']])
+        x, y, w, h = map(int, asset['bbox'])
+        if x >= 0 and y >= 0 and not barrier[y:y+h, x:x+w].any():
+            continue
         rgba, box = fence_rgba(original, asset['bbox'], barrier)
         if box == list(asset['bbox']) and np.array_equal(original, rgba):
             continue

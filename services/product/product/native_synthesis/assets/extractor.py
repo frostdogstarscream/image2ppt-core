@@ -2,6 +2,8 @@
 from __future__ import annotations
 from ..core.lineage import EntityLineage
 from ..contracts import AssetBundle, AssetPatch, CVAnchorPack, CleanedOCRLine
+from .widget_selector import WidgetMode, select_widget_mode
+from .extraction_context import AssetExtractionContext
 from PIL import Image
 from ..contracts import NativeShapeSpec, NativeSlideBlueprint, VisualAssetSpec
 from pathlib import Path
@@ -523,7 +525,7 @@ def extract_visual_assets(
         rel_asset_path = f'{rel_prefix}{png_path.name}'
         # A previous accepted SVG must not accompany a newly rejected bitmap.
         png_path.with_suffix('.svg').unlink(missing_ok=True)
-        _extract_asset_pixels(
+        context = AssetExtractionContext(
             crop=crop, bw=bw, bh=bh, y1=y1, _has_regular_child_text=_has_regular_child_text,
             _resolve_seed_bbox=_resolve_seed_bbox,
             _suppress_icon_duplicate_texts=_suppress_icon_duplicate_texts, ap=ap, base_box=base_box,
@@ -542,6 +544,7 @@ def extract_visual_assets(
             text_free_surface=text_free_surface, va=va, vector_shapes=vector_shapes, w_img=w_img,
             work_bp=work_bp, work_parent_of=work_parent_of, work_styles=work_styles, x0=x0, x1=x1, y0=y0,
         )
+        _extract_asset_pixels(**vars(context))
     # Evaluate standalone childless `<=160px` suspect shapes / patched shapes that lacked a VisualAssetSpec child
     shapes_with_assets: set[str] = set()
     for a in work_bp.visual_assets:
@@ -560,17 +563,13 @@ def extract_visual_assets(
             suppressed_shape_ids.append(sh.id)
             continue
         is_patched_solid = sh_patch is not None and sh_patch.re_extract_mode in ('solid_core_png', 'solid_composite_png')
-        if not is_patched_solid:
-            if sh.id in shapes_with_assets:
-                continue
-            if sh.role not in ('circle_badge', 'subcard', 'arrow_tag') or max(sh.bbox[2], sh.bbox[3]) > 160.0:
-                continue
-            if sh.role == 'subcard' and not (0.68 <= (sh.bbox[2] / max(1.0, sh.bbox[3])) <= 1.45):
-                continue
-            if _has_regular_child_text(sh.id, sh.bbox):
-                continue
-            if sh.id not in shape_recon_suspect and sh.role != 'circle_badge':
-                continue
+        mode = select_widget_mode(sh, (w_img, h_img),
+                                  has_icon=sh.id in shapes_with_assets,
+                                  has_text=_has_regular_child_text(sh.id, sh.bbox),
+                                  reconstruction_suspect=sh.id in shape_recon_suspect,
+                                  force_composite=is_patched_solid)
+        if mode != WidgetMode.SOLID_COMPOSITE_PNG:
+            continue
         sh_seed = list(sh_patch.bbox) if (sh_patch is not None and sh_patch.bbox is not None) else _resolve_seed_bbox(
             sh.id, sh.bbox, getattr(sh, 'anchor_id', None), getattr(sh, 'merge_anchor_ids', ()),
         )

@@ -16,6 +16,9 @@ def build_pixel_fg_ink_mask(
     anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
     src_lab: np.ndarray | None = None,
+    max_ink_ratio: float = .72,
+    include_icons: bool = True,
+    exclusion_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Build pixel-level foreground glyph/icon stroke mask (NEVER full rectangular text bboxes!)."""
     h, w = src_rgb.shape[:2]
@@ -58,12 +61,12 @@ def build_pixel_fg_ink_mask(
         bg_med = np.median(bdr, axis=0)
         strokes = delta_e_cie2000(sub, bg_med) >= 10.5
         # Only mask genuine sparse glyph strokes (< 72% of box), never solid container fills
-        if 0.01 <= float(strokes.mean()) <= 0.72:
+        if 0.01 <= float(strokes.mean()) <= max_ink_ratio:
             fg_ink[y0:y1, x0:x1] |= cv2.dilate(strokes.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
 
     # Add pixel-level foreground strokes inside icon slots (never solid rectangles)
     for va in bp.visual_assets:
-        if va.asset_kind != 'icon':
+        if not include_icons or va.asset_kind != 'icon':
             continue
         ix0 = max(0, int(round(va.bbox[0])))
         iy0 = max(0, int(round(va.bbox[1])))
@@ -78,6 +81,8 @@ def build_pixel_fg_ink_mask(
         if float(ic_strokes.mean()) <= 0.78:
             fg_ink[iy0:iy1, ix0:ix1] |= cv2.dilate(ic_strokes.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
 
+    if exclusion_mask is not None:
+        fg_ink &= ~exclusion_mask.astype(bool)
     return fg_ink
 
 def build_shape_surface_excl_mask(

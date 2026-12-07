@@ -1,5 +1,6 @@
 """Style layout: scenery and runs."""
 from __future__ import annotations
+from ..core.planar_fit import fit_planar_rgb
 
 from ..core.color_lab import contrast_ratio as _contrast_ratio
 from ..core.color_lab import parse_hex as _parse_hex
@@ -128,10 +129,8 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
                         or (other_area < .75 * w * h and _inter(other.bbox, box) >= .65 * other_area)):
                     valid_global[roi(other.bbox)] = False
             valid = valid_global[area]
-            design = np.stack([np.ones_like(xx), xx/max(1, pw), yy/max(1, ph)], axis=-1)
             if valid.sum() >= 24:
-                coef = np.linalg.lstsq(design[valid], patch[valid], rcond=None)[0]
-                residual = np.abs(patch[valid] - design[valid] @ coef).mean()
+                _, residual, _ = fit_planar_rgb(patch, valid)
                 rim_mask = (xx < 5) | (yy < 5) | (xx >= pw-5) | (yy >= ph-5)
                 rim_values = lab[area][rim_mask & valid, 1:]
                 if len(rim_values) >= 12:

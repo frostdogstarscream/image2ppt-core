@@ -3,6 +3,7 @@ stroke-halo scenic text erase, and full source CC + radial drop-shadow footprint
 
 from __future__ import annotations
 
+from ..core.planar_fit import fit_planar_rgb, render_planar_rgb
 import math
 
 import cv2
@@ -18,83 +19,29 @@ def _smooth_fill_components(
     fill_mask: np.ndarray,
     excl_ring_mask: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Polynomial/smooth prefill ONLY when outer ring is genuinely flat (`grad_p95 <= 3.5` AND
-    opposite sides agree `<= 6.0` RGB). Never freezes `rem[inner]=False` across sky/linear gradients."""
+    """Settle flat or linear-gradient holes before LaMa when their clean rings
+    have gradient p95 <= 3.5, planar MAE <= 1.5 and planar residual p95 <= 4."""
     if not fill_mask.any():
         return work_rgb, fill_mask
-    h, w = work_rgb.shape[:2]
-    work = work_rgb.astype(np.float32).copy()
-    rem = fill_mask.copy()
-    k15 = np.ones((15, 15), dtype=np.uint8)
-
+    work = work_rgb.copy()
+    remaining = fill_mask.copy()
+    unknown = cv2.dilate((fill_mask | excl_ring_mask).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
     gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
-    gx_full = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3) / 8.0
-    gy_full = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) / 8.0
-    grad_full = np.hypot(gx_full, gy_full)
-
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fill_mask.astype(np.uint8), 8)
-    dilated_excl = cv2.dilate(excl_ring_mask.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
-    for idx in range(1, num_labels):
-        x0, y0, bw, bh, area = [int(v) for v in stats[idx]]
-        if area < 16:
+    gradient = np.hypot(cv2.Sobel(gray, cv2.CV_32F, 1, 0) / 8,
+                        cv2.Sobel(gray, cv2.CV_32F, 0, 1) / 8)
+    count, labels = cv2.connectedComponents(fill_mask.astype(np.uint8), 8)
+    for label in range(1, count):
+        hole = labels == label
+        ring = (cv2.dilate(hole.astype(np.uint8), np.ones((25, 25), np.uint8)) > 0) & ~unknown
+        if ring.sum() < 24 or np.percentile(gradient[ring], 95) > 3.5:
             continue
-        comp = labels == idx
-        pad_r = 24 if max(bw, bh) >= 120 else 12
-        rx0, ry0 = max(0, x0 - pad_r), max(0, y0 - pad_r)
-        rx1, ry1 = min(w, x0 + bw + pad_r), min(h, y0 + bh + pad_r)
-        sub_comp = comp[ry0:ry1, rx0:rx1]
-        sub_excl = dilated_excl[ry0:ry1, rx0:rx1]
-        ring = (~sub_excl) & (~sub_comp)
-        ry, rx = np.nonzero(ring)
-        if len(ry) < 24:
+        coefficients, mae, p95 = fit_planar_rgb(work_rgb, ring)
+        if mae > 1.5 or p95 > 4.0:
             continue
+        work[hole] = render_planar_rgb(coefficients, work.shape[:2])[hole]
+        remaining[hole] = False
+    return work, remaining
 
-        # 1. Flatness gate: outer ring spatial gradient p95 <= 3.5
-        ring_grad_p95 = float(np.percentile(grad_full[ry0:ry1, rx0:rx1][ring], 95))
-        if ring_grad_p95 > 3.5:
-            continue
-
-        sub_px = work[ry0:ry1, rx0:rx1]
-        vals = sub_px[ry, rx]
-        med = np.median(vals, axis=0)
-        keep = np.linalg.norm(vals - med, axis=1) <= 18.0
-        if int(keep.sum()) < 24:
-            continue
-        ry_c, rx_c, vals_c = ry[keep], rx[keep], vals[keep]
-
-        # 2. Opposite-side agreement gate (<= 6.0 RGB across top/bottom and left/right)
-        rh, rw = ry1 - ry0, rx1 - rx0
-        cy_rel = (y0 + 0.5 * bh) - ry0
-        cx_rel = (x0 + 0.5 * bw) - rx0
-        top_pts = vals_c[ry_c < cy_rel]
-        bot_pts = vals_c[ry_c >= cy_rel]
-        left_pts = vals_c[rx_c < cx_rel]
-        right_pts = vals_c[rx_c >= cx_rel]
-
-        max_opp_diff = 0.0
-        if len(top_pts) >= 6 and len(bot_pts) >= 6:
-            max_opp_diff = max(max_opp_diff, float(np.abs(np.median(top_pts, axis=0) - np.median(bot_pts, axis=0)).max()))
-        if len(left_pts) >= 6 and len(right_pts) >= 6:
-            max_opp_diff = max(max_opp_diff, float(np.abs(np.median(left_pts, axis=0) - np.median(right_pts, axis=0)).max()))
-        if max_opp_diff > 6.0 or float(vals_c.std(axis=0).max()) > 5.0:
-            continue
-
-        ny = (ry_c.astype(np.float32) / max(1, rh)) - 0.5
-        nx = (rx_c.astype(np.float32) / max(1, rw)) - 0.5
-        A = np.column_stack([np.ones_like(nx), nx, ny])
-        coefs, *_ = np.linalg.lstsq(A, vals_c, rcond=None)
-        gy, gx = np.mgrid[0:rh, 0:rw]
-        gy_n = (gy.astype(np.float32) / max(1, rh)) - 0.5
-        gx_n = (gx.astype(np.float32) / max(1, rw)) - 0.5
-        pred = coefs[0] + gx_n[..., None] * coefs[1] + gy_n[..., None] * coefs[2]
-        sub_px[sub_comp] = np.clip(pred[sub_comp], 0.0, 255.0)
-
-        # Settle deep interiors ONLY on strictly uniform solid flats (never across sky/linear gradients)
-        if area >= 6000 and ring_grad_p95 <= 1.5 and max_opp_diff <= 2.5 and float(vals_c.std(axis=0).max()) <= 2.5:
-            inner = cv2.erode(comp.astype(np.uint8), k15) > 0
-            rem[inner] = False
-
-    return np.clip(np.rint(work), 0, 255).astype(np.uint8), rem
 
 def _fit_band_plane_rgb(
     work_f32: np.ndarray,
@@ -116,14 +63,12 @@ def _fit_band_plane_rgb(
         ry, rx, pts = ry[keep], rx[keep], pts[keep]
     bh = max(1, band_y1 - band_y0)
     bw = max(1, band_x1 - band_x0)
-    ny = ((ry.astype(np.float32) - float(band_y0)) / float(bh)) - 0.5
-    nx = ((rx.astype(np.float32) - float(band_x0)) / float(bw)) - 0.5
-    A = np.column_stack([np.ones_like(nx), nx, ny])
-    coefs, *_ = np.linalg.lstsq(A, pts, rcond=None)
-    gy, gx = np.mgrid[0:bh, 0:bw]
-    gy_n = (gy.astype(np.float32) / float(bh)) - 0.5
-    gx_n = (gx.astype(np.float32) / float(bw)) - 0.5
-    return np.clip(coefs[0] + gx_n[..., None] * coefs[1] + gy_n[..., None] * coefs[2], 0.0, 255.0)
+    mask = np.zeros(work_f32.shape[:2], bool)
+    mask[ry, rx] = True
+    coefficients, _, _ = fit_planar_rgb(work_f32, mask)
+    gy, gx = np.mgrid[band_y0:band_y1, band_x0:band_x1]
+    return render_planar_rgb(coefficients, (gy, gx)).astype(np.float32)
+
 
 def _band_smooth_fill_large_holes(
     work_rgb: np.ndarray,

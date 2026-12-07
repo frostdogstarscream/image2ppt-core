@@ -6,6 +6,7 @@ import hashlib
 import threading
 import xml.etree.ElementTree as ET
 
+from ..core.planar_fit import fit_planar_rgb, render_planar_rgb
 import cv2
 import numpy as np
 from PIL import Image
@@ -209,9 +210,8 @@ def extract_verified_layerd_rgba(src_rgb, target_bbox, *, stack=None, layer_dir=
     else:
         yy, xx = np.mgrid[:h, :w]
         border = (xx == 0) | (yy == 0) | (xx == w-1) | (yy == h-1)
-        design = np.stack((np.ones_like(xx), xx, yy), axis=-1)
-        coefficients = np.linalg.lstsq(design[border], source[border], rcond=None)[0]
-        background = np.clip(design @ coefficients, 0, 255)
+        coefficients, _, _ = fit_planar_rgb(source, border)
+        background = render_planar_rgb(coefficients, (h, w))
     count, labels = cv2.connectedComponents((rgba[..., 3] < 255).astype('uint8'), 8)
     border_ids = np.unique(np.concatenate((labels[0], labels[-1], labels[:, 0], labels[:, -1])))
     solid = np.zeros((h, w), bool)
@@ -232,67 +232,4 @@ def extract_verified_layerd_rgba(src_rgb, target_bbox, *, stack=None, layer_dir=
     return rgba, list(map(float, (x0, y0, w, h))), {'mode': 'layerd_rgba', 'recomp_mae': round(mae, 3)}
 
 
-class DeckIconVectorPool:
-    """A run-owned cache; every hit is checked against target pixels."""
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._entries = {}
-        self._rejected: set[tuple] = set()
-
-    def is_rejected(self, crop, w, h, kind) -> bool:
-        key = (hashlib.sha256(crop.tobytes()).digest(), tuple(crop.shape), str(crop.dtype), w, h, kind)
-        with self._lock:
-            return key in self._rejected
-
-    def mark_rejected(self, crop, w, h, kind) -> None:
-        key = (hashlib.sha256(crop.tobytes()).digest(), tuple(crop.shape), str(crop.dtype), w, h, kind)
-        with self._lock:
-            self._rejected.add(key)
-
-    def __deepcopy__(self, memo):
-        return self
-
-    @staticmethod
-    def _key(crop, w, h, kind):
-        signature = np.asarray(Image.fromarray(crop).resize((16, 16), Image.Resampling.LANCZOS)) // 16
-        return signature.tobytes(), round(w / 4), round(h / 4), kind
-
-    def store(self, crop, svg, w, h, kind):
-        with self._lock:
-            self._entries[self._key(crop, w, h, kind)] = (crop.copy(), svg, w, h)
-
-    def lookup(self, crop, w, h, kind, src_crop=None, erase_text_bboxes=(), settled_crop=None):
-        from ..svg_vectorizer import rasterize_svg, _strip_border_bg_rgba
-        with self._lock:
-            entry = self._entries.get(self._key(crop, w, h, kind))
-        if entry is None:
-            return None
-        exemplar, svg, orig_w, orig_h = entry
-        resized = np.asarray(Image.fromarray(exemplar).resize((w, h), Image.Resampling.LANCZOS))
-        diff = np.abs(crop.astype(float) - resized)
-        if diff.mean() > 5 or np.percentile(diff, 95) > 18:
-            return None
-        try:
-            root = ET.fromstring(svg)
-            if 'viewBox' not in root.attrib:
-                root.set('viewBox', f'0 0 {orig_w} {orig_h}')
-            root.set('width', str(w))
-            root.set('height', str(h))
-            svg = ET.tostring(root, encoding='unicode')
-            rgba = _strip_border_bg_rgba(rasterize_svg(svg, w, h), crop)
-            alpha = rgba[..., 3]
-            mask = alpha >= 180
-            for box in erase_text_bboxes:
-                excluded = np.zeros_like(mask)
-                _mask_bbox(excluded, box)
-                mask &= ~excluded
-            if (alpha == 0).mean() >= .94 or (alpha >= 200).mean() < .03 or not mask.any():
-                return None
-            if np.abs(rgba[..., :3].astype(float) - crop)[mask].mean() > 24:
-                return None
-            unsettled_mask = mask & ~settled_crop.astype(bool) if settled_crop is not None else mask
-            if unsettled_mask.any() and np.abs(rgba[..., :3].astype(float) - (src_crop if src_crop is not None else crop))[unsettled_mask].mean() > 24:
-                return None
-            return svg
-        except (ValueError, ET.ParseError, RuntimeError, OSError):
-            return None
+from ..assets.icon_vector_pool import DeckIconVectorPool

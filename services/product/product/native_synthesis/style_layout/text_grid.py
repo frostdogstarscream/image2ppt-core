@@ -7,6 +7,8 @@ from ..contracts import TextBlockSpec
 from ..core.geometry import clip_box_preserve_extent as _clip_box
 from ..core.geometry import container_usable_chord_x as _container_usable_chord_x
 from ..core.geometry import inter_area as _inter
+from ..core.units import snap_half_pt
+from .font_metrics import estimate_wrapped_lines
 from statistics import median
 import math
 from .typography_primitives import (PX_PER_PT, _estimate_em, _header_label_alignment, _is_locked)
@@ -94,7 +96,7 @@ def _lock_measured_font_sizes(measured, bp, parent_of, locks):
                 size = min(size, max(n['font']['size_pt'], width_limit))
         for n in peers:
             if not _is_locked(locks, n['id'], 'size_pt'):
-                _set_text_size(n, round(size, 1))
+                _set_text_size(n, snap_half_pt(size, floor=0.5, ceiling=math.floor(size * 2) / 2))
 
 
 def _unify_text_siblings(
@@ -110,8 +112,8 @@ def _unify_text_siblings(
         tb = bp_map.get(tn['id'])
         if tb and tb.grid_group:
             buckets.setdefault(f'tgg:{tb.grid_group}', []).append(tn)
-        elif tb:
-            buckets.setdefault(f'trole:{tb.role}', []).append(tn)
+        elif tb and tb.parent_id:
+            buckets.setdefault(f'parent:{tb.parent_id}:{tb.role}', []).append(tn)
 
     for bkey, items in buckets.items():
         if len(items) < 2:
@@ -127,13 +129,13 @@ def _unify_text_siblings(
                 if (med > it['font']['size_pt'] and tb.ocr_ids and '\n' in it['text']
                         and tb.role in ('section_tag', 'pill_label', 'card_title')):
                     continue
-                it['font']['size_pt'] = med
+                ceiling = min(sizes)
+                _set_text_size(it, snap_half_pt(ceiling, floor=0.5, ceiling=math.floor(ceiling * 2) / 2))
                 if 'paragraphs' in it:
                     for p in it['paragraphs']:
-                        p['font']['size_pt'] = med
                         # Explicit spacing follows source rows independently
                         # of the type size shared by a group of labels.
-                        p.setdefault('line_spacing_pt', round(med * 1.42, 1))
+                        p.setdefault('line_spacing_pt', round(it['font']['size_pt'] * 1.42, 1))
 
 
 def _right_obstacle_limit_x(
@@ -634,7 +636,7 @@ def _align_text_grid(
                 if avail_h >= min(line_px * 1.4, 28.0):
                     avail_w_text = max(24.0, tn['bbox'][2] - bullet_extra - 4.0)
                     est_rows = sum(
-                        max(1, int(math.ceil((_estimate_em(ln) * 1.01 * (eff_pt * PX_PER_PT)) / avail_w_text)))
+                        estimate_wrapped_lines(ln, avail_w_text, eff_pt, tn['font'].get('ea', ''))
                         for ln in lines_t
                     )
                     if est_rows * line_px > avail_h + 4.0:
@@ -644,7 +646,7 @@ def _align_text_grid(
                             tn['bbox'][2] = round(max(tn['bbox'][2], min(max_row_need, right_lim_v - tn['bbox'][0])), 1)
                             avail_w_text = max(24.0, tn['bbox'][2] - bullet_extra - 4.0)
                             est_rows = sum(
-                                max(1, int(math.ceil((_estimate_em(ln) * 1.01 * (eff_pt * PX_PER_PT)) / avail_w_text)))
+                                estimate_wrapped_lines(ln, avail_w_text, eff_pt, tn['font'].get('ea', ''))
                                 for ln in lines_t
                             )
                         if 'paragraphs' in tn and est_rows * (eff_pt * PX_PER_PT * 1.20) <= avail_h + 3.0:
@@ -706,7 +708,7 @@ def _align_text_grid(
         avail_w_v = max(24.0, float(tn['bbox'][2]) - (22.0 if 'paragraphs' in tn else 0.0) - 6.0)
 
         def _rows_for(pt_val: float) -> int:
-            return sum(max(1, int(math.ceil((_estimate_em(ln) * pt_val * PX_PER_PT * 1.05) / avail_w_v))) for ln in lines_v)
+            return sum(estimate_wrapped_lines(ln, avail_w_v, pt_val, tn['font'].get('ea', '')) for ln in lines_v)
 
         cur_pt_v = float(tn['font']['size_pt'])
         min_pt_v = max(11.5, round(cur_pt_v * 0.70, 1))

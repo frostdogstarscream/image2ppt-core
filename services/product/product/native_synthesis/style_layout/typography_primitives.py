@@ -20,6 +20,8 @@ import numpy as np
 import re
 
 
+from ..core.ink_masks import build_pixel_fg_ink_mask
+from .font_metrics import measure_text_width_px
 from ..core.units import PX_PER_PT, snap_half_pt
 
 
@@ -28,34 +30,8 @@ def _hex(rgb: Sequence[float] | np.ndarray) -> str:
 
 
 def _estimate_em(text: str, *, ink_width: bool = False) -> float:
-    """Estimate character-width sum in normalized em units (CJK=1.0, narrow ASCII=0.35)."""
-    total = 0.0
-    for ch in text:
-        oc = ord(ch)
-        if ink_width and ch in '、，。：；！？（）【】《》':
-            # The glyph inks only a part of its full-width advance in OCR.
-            total += 0.65
-        elif (
-            0x4E00 <= oc <= 0x9FFF
-            or 0x3000 <= oc <= 0x303F
-            or 0xFF00 <= oc <= 0xFFEF
-            or 0x2E80 <= oc <= 0x2EFF
-            or ch in '≤≥'
-        ):
-            total += 1.0
-        elif ch in '·×÷±≈—–…“”‘’':
-            total += 0.65
-        elif ch in ' \t\u00a0\u2009':
-            total += 0.30
-        elif ch in '.,:;\'"!|ilIjtfr/\\-()[]{}1':
-            total += 0.36
-        elif ch.isupper() or ch.isdigit() or ch in 'MW@#%&+=':
-            total += 0.60
-        elif ch.isascii():
-            total += 0.52
-        else:
-            total += 0.90
-    return max(0.5, total)
+    """Return FreeType glyph width in em units for existing layout call sites."""
+    return max(0.5, measure_text_width_px(text, 72 / 96, ink_width=ink_width))
 
 
 def _fit_size_pt(
@@ -213,59 +189,17 @@ def _build_fg_ink_mask(
 ) -> np.ndarray:
     """Construct pixel-accurate glyph stroke mask `(H, W)` bool — NEVER full rectangular
     text/emoji/icon bounding boxes."""
-    h_img, w_img = src_rgb.shape[:2]
-    fg_ink = np.zeros((h_img, w_img), dtype=bool)
-
-    if masks and 'fg_ink_union' in masks and isinstance(masks['fg_ink_union'], np.ndarray):
-        if masks['fg_ink_union'].shape == (h_img, w_img):
-            fg_ink |= masks['fg_ink_union'].astype(bool)
-
-    if anchor_pack is not None:
-        for ln in anchor_pack.ocr_lines:
-            if ln.intrinsic_hint or ln.suspect_icon_ocr:
-                continue
-            for key_cand in (ln.ink_mask_ref, f'ink:{ln.id}', ln.id):
-                if not key_cand:
-                    continue
-                for mdict in (ink_masks, masks):
-                    if mdict and key_cand in mdict and isinstance(mdict[key_cand], np.ndarray) and mdict[key_cand].shape == (h_img, w_img):
-                        fg_ink |= mdict[key_cand].astype(bool)
-                        break
-
-    elif ink_masks:
-        for k, arr in ink_masks.items():
-            if isinstance(arr, np.ndarray) and arr.shape == (h_img, w_img) and (k.startswith('ink:') or k.startswith('l')):
-                fg_ink |= arr.astype(bool)
-
-    # Supplement stroke-only segmentation for explicit_text blocks lacking precomputed OCR ink masks
-    for tb in bp.text_blocks:
-        if getattr(tb, 'intrinsic', False):
-            continue
-        x0 = max(0, int(round(tb.bbox[0])))
-        y0 = max(0, int(round(tb.bbox[1])))
-        x1 = min(w_img, int(round(tb.bbox[0] + tb.bbox[2])))
-        y1 = min(h_img, int(round(tb.bbox[1] + tb.bbox[3])))
-        if x1 - x0 < 6 or y1 - y0 < 6:
-            continue
-        if int(fg_ink[y0:y1, x0:x1].sum()) >= 6:
-            continue
-        sub = src_lab[y0:y1, x0:x1]
-        ty0, ty1 = max(0, y0 - 2), max(1, min(h_img, y0 + 1))
-        by0, by1 = max(0, min(h_img - 1, y1 - 1)), min(h_img, y1 + 2)
-        bdr = np.concatenate([src_lab[ty0:ty1, x0:x1].reshape(-1, 3), src_lab[by0:by1, x0:x1].reshape(-1, 3)], axis=0)
-        bg_l = np.median(bdr, axis=0)
-        de = delta_e_cie2000(sub, bg_l)
-        stroke_m = de >= 10.0
-        frac = float(stroke_m.mean())
-        # Only accept sparse glyph strokes (never mask solid underlying badges/bars)
-        if 0.005 <= frac <= 0.52:
-            fg_ink[y0:y1, x0:x1] |= stroke_m
-
-    # Light 1px AA dilation around thin strokes
-    if fg_ink.any():
-        fg_ink = cv2.dilate(fg_ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-
-    return fg_ink
+    combined = dict(masks or {})
+    combined.update(ink_masks or {})
+    if anchor_pack is None and ink_masks:
+        union = np.zeros(src_rgb.shape[:2], bool)
+        for key, mask in ink_masks.items():
+            if isinstance(mask, np.ndarray) and mask.shape == union.shape and key.startswith(('ink:', 'l')):
+                union |= mask.astype(bool)
+        combined['fg_ink_union'] = union | combined.get('fg_ink_union', False)
+    return build_pixel_fg_ink_mask(src_rgb, bp, [], anchor_pack=anchor_pack,
+                                   masks=combined, src_lab=src_lab,
+                                   max_ink_ratio=.52, include_icons=False)
 
 
 def _augment_shape_local_excl(

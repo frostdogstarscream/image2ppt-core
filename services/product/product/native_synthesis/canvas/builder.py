@@ -12,6 +12,7 @@ from ..core.geometry import inter_area as _inter_area
 
 from collections.abc import Sequence
 
+from .partition import CanvasState, partition_canvas
 import math
 
 from pathlib import Path
@@ -517,6 +518,17 @@ def build_clean_background(
     erase_mask &= ~global_protect_mask
     erase_mask &= ~untouched_scenery
 
+    opaque_mask = np.zeros((h, w), bool)
+    from ..assets.sphere_disc_icons import _container_inner_mask
+    # Use actual round/elliptical interiors, never their rectangular bounding boxes.
+    for shape in blueprint.shapes:
+        if shape.id in opaque_shape_ids and shape.geometry in ('rect', 'roundRect', 'ellipse'):
+            opaque_mask |= _container_inner_mask(shape, 0, 0, w, h, inset_px=2,
+                                                 corner_radius_px=shape_styles.get(shape.id, {}).get('corner_radius_px'))
+    partition = partition_canvas(erase_mask, global_protect_mask | untouched_scenery, opaque_mask)
+    covered = partition == CanvasState.ERASE_OPAQUE_COVERED
+    erase_mask = covered | (partition == CanvasState.ERASE_EXPOSED)
+
     # 4. Hierarchical Infill:
     # (1) master_plate / sibling donors -> (2) LayerD z=0 -> (3) flat-ring smooth prefill -> (4) Big-LaMa / Telea
     work = work_src.copy()
@@ -568,12 +580,18 @@ def build_clean_background(
     work, rem_mask = _cc_ns._smooth_fill_components(work, rem_mask, smooth_excl)
     work, rem_mask = _cc_ns._band_smooth_fill_large_holes(work, rem_mask, smooth_excl)
 
+    # Covered interiors are invisible beneath their opaque native containers.
+    if (rem_mask & covered).any():
+        hidden = rem_mask & covered
+        fallback = cv2.inpaint(work, hidden.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA)
+        work[hidden] = fallback[hidden]
+        rem_mask[hidden] = False
     if rem_mask.any():
         if lama_client is not None:
             dil = cv2.dilate(rem_mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
             if static_master is not None:
                 dil &= (erase_mask | (~static_master))
-            dil &= ~global_protect_mask
+            dil &= ~(global_protect_mask | covered)
             inpainted = lama_client(work.copy(), dil)
             inpainted = _helpers_plane_and_lama._guard_lama_bright_band_smudge(inpainted, dil, erase_mask)
             work[dil] = inpainted[dil]
@@ -592,9 +610,9 @@ def build_clean_background(
         erase_mask,
         global_protect_mask | untouched_scenery,
         all_seed_union,
-        lama_client,
+        None,
     )
-    _helpers_plane_and_lama._repair_under_text_residuals(work, src_lab, scenic_records, erase_mask, blocked_text, all_seed_union, lama_client)
+    _helpers_plane_and_lama._repair_under_text_residuals(work, src_lab, scenic_records, erase_mask, blocked_text, all_seed_union, None)
     rel_out = Path(out_filename)
     bg_file = out_root / rel_out
     bg_file.parent.mkdir(parents=True, exist_ok=True)

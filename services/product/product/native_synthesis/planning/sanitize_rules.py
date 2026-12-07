@@ -27,6 +27,7 @@ def _release_sibling_anchor_collisions(shapes):
             claimed.update(keys)
 
 def _correct_domain_ocr(text: str) -> str:
+    """Historical compatibility export: preserve source wording verbatim."""
     return text
 
 def _is_valid_ocr_typo_fix(raw_text: str, new_text: str, *, score: float = 0.0) -> bool:

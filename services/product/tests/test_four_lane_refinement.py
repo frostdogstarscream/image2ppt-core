@@ -1048,7 +1048,7 @@ def test_chart_claim_source_changes_only_for_explicit_revision(monkeypatch, expl
         gate.verify_and_merge_patch_groups(source, source, source, first, second)
 
 
-def test_cavity_unsuppression_updates_both_bundles(tmp_path):
+def test_cavity_unsuppression_preserves_both_input_bundles(tmp_path):
     from product.native_synthesis.contracts import AssetBundle
     source = tmp_path/'source.png'; Image.new('RGB', (300, 200), 'white').save(source)
     ring = tmp_path/'ring.png'; Image.new('RGBA', (100, 100), (0, 0, 0, 0)).save(ring)
@@ -1058,7 +1058,8 @@ def test_cavity_unsuppression_updates_both_bundles(tmp_path):
     measured = dict(blueprint=NativeSlideBlueprint(), text_nodes=[node('label', 'Inside', [20, 40, 10, 10], 12)], shape_styles={}, parent_of={}, host_of={}, _asset_bundle=other)
     ir, _ = synthesize_slide_ir(source, hashlib.sha256(source.read_bytes()).hexdigest(), (300, 200), (300, 200), measured, {'color': 'FFFFFF'}, asset_bundle=bundle, out_dir=tmp_path)
     assert any(n['id']=='label' for n in ir['nodes'])
-    assert bundle.suppressed_text_ids == other.suppressed_text_ids == measured['suppressed_text_ids'] == []
+    assert bundle.suppressed_text_ids == other.suppressed_text_ids == ['label']
+    assert 'suppressed_text_ids' not in measured
 
 
 def test_duplicate_childless_shapes_do_not_occlude_text(tmp_path):

@@ -8,7 +8,6 @@ from ..core.geometry import iou as _iou
 from ..core.geometry import union_boxes as _union_boxes
 from ..cv_anchors import clean_ocr_lines, expand_logo_bbox_cc, matching_logo_bounds, measure_boundary_de2000, rgb_to_lab
 from ..planning.guide_render import _load_static_master_mask
-from ..planning.sanitize_rules import _correct_domain_ocr
 from ..planning.sanitize_rules import _ground_compact_children
 from ..planning.sanitize_rules import _is_ocr_covered_by_clean_texts
 from ..planning.sanitize_rules import _is_valid_ocr_typo_fix
@@ -123,9 +122,6 @@ def sanitize_blueprint(
             target_ln.text = corr.corrected_text.strip()
             accepted_corrections.append(corr)
     bp.ocr_corrections = accepted_corrections
-    for line in local_ocr_list:
-        if line.id not in logo_ocr_ids and not line.intrinsic_hint:
-            line.text = _correct_domain_ocr(line.text)
 
     # 2. Deduplicate IDs (preserving parent_id/host_id references) and snap `anchor_id` / `merge_anchor_ids` bboxes
     seen_ids: set[str] = set()

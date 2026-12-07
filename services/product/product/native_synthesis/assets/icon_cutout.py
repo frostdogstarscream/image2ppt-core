@@ -4,6 +4,7 @@ from ..contracts import NativeShapeSpec
 from ..contracts import NativeSlideBlueprint
 from ..contracts import VisualAssetSpec
 from ..core.geometry import inter_area as _inter_area_box
+from ..core.planar_fit import fit_planar_rgb, render_planar_rgb
 import cv2
 from ..cv_anchors import delta_e_cie2000
 import math
@@ -164,15 +165,8 @@ def _extract_icon_zero_clip(
                 bg_fit_m = non_white_bg & (sub_lab[..., 0] <= max(66.0, p78_L))
                 if int(bg_fit_m.sum()) < 12:
                     bg_fit_m = non_white_bg
-                by_c, bx_c = np.nonzero(bg_fit_m)
-                ny_c = (by_c.astype(np.float32) / max(1, sh_c)) - 0.5
-                nx_c = (bx_c.astype(np.float32) / max(1, sw_c)) - 0.5
-                A_c = np.column_stack([np.ones_like(nx_c), nx_c, ny_c])
-                coefs_c, *_ = np.linalg.lstsq(A_c, sub[by_c, bx_c], rcond=None)
-                gy_c, gx_c = np.mgrid[0:sh_c, 0:sw_c]
-                gyn_c = (gy_c.astype(np.float32) / max(1, sh_c)) - 0.5
-                gxn_c = (gx_c.astype(np.float32) / max(1, sw_c)) - 0.5
-                bg_plane_c = np.clip(coefs_c[0] + gxn_c[..., None] * coefs_c[1] + gyn_c[..., None] * coefs_c[2], 0.0, 255.0)
+                coefficients, _, _ = fit_planar_rgb(sub, bg_fit_m)
+                bg_plane_c = render_planar_rgb(coefficients, sub.shape[:2]).astype(np.float32)
                 bg_lab_c = rgb_to_lab(bg_plane_c)
                 parent_med_lab = np.median(bg_lab_c[bg_fit_m], axis=0)
             else:
