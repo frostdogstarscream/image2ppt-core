@@ -14,7 +14,7 @@ import copy
 import cv2
 import numpy as np
 import re
-from .typography_primitives import (PX_PER_PT, _estimate_em, _is_locked)
+from .typography_primitives import (PX_PER_PT, _estimate_em, _is_locked, _has_horizontal_text_sibling, _text_row_center_bounds)
 from .text_grid import (_align_text_grid, _lock_measured_font_sizes, _set_text_size, _unify_text_siblings)
 from .scenery_and_runs import (_detect_multicolor_runs)
 from .containment_dag import (_resolve_unified_host_dag)
@@ -200,7 +200,7 @@ def _enforce_ellipse_chord_bounds(
             nx = cx0
             nx1 = cx1
         fitted_width = max(24.0, nx1 - nx)
-        if tn.get('align') == 'center' or nx1 - nx < 24.0:
+        if (tn.get('align') == 'center' or nx1 - nx < 24.0) and not _has_horizontal_text_sibling(tn, text_nodes, parent_of):
             nx = sx + sw / 2 - fitted_width / 2
         tn['bbox'] = _clip_box([nx, ty, fitted_width, th], w_img, h_img)
 
@@ -314,7 +314,7 @@ def _fit_nonwrapping_single_line_texts(
                 left_limit, _ = _container_usable_chord_x(
                     p_sh, tn['bbox'][1], tn['bbox'][1] + tn['bbox'][3], pad_x=6.0
                 )
-                center = p_sh.bbox[0] + p_sh.bbox[2] / 2
+                center, left_limit, right_limit = _text_row_center_bounds(tn, measured.get('text_nodes', []), parent_of, p_sh, left_limit, right_limit)
                 available = max(1.0, 2 * min(center - left_limit, right_limit - center))
                 width = min(available, max(tn['bbox'][2], est_w))
                 tn['bbox'][0] = round(center - width / 2, 2)
@@ -324,7 +324,7 @@ def _fit_nonwrapping_single_line_texts(
             elif est_w > tn['bbox'][2] and max_box_w > tn['bbox'][2]:
                 tn['bbox'][2] = round(min(est_w, max_box_w), 1)
         if est_w > tn['bbox'][2] + 1.5 and not _is_locked(locked_fields, tn['id'], 'size_pt'):
-            new_pt = round(max(10.5, sz * (tn['bbox'][2] / est_w) * 0.96), 1)
+            new_pt = min(sz, round(max(5.5 if sz < 10.5 else 10.5, sz * (tn['bbox'][2] / est_w) * 0.96), 1))
             tn['font']['size_pt'] = new_pt
             for p in tn.get('paragraphs', []):
                 p['font']['size_pt'] = new_pt
@@ -721,7 +721,7 @@ def _finalize_layout(
         size = tn['font']['size_pt']
         est_w = PX_PER_PT * size * _estimate_em(txt) + 8.0
         if not tn.get('wrap') and '\n' not in txt and est_w > new_w + 1.5 and not _is_locked(lf, tn['id'], 'font_size') and not _is_locked(lf, tn['id'], 'size_pt'):
-            _set_text_size(tn, round(max(10.5, size * new_w / est_w * 0.96), 1))
+            _set_text_size(tn, min(size, round(max(5.5 if size < 10.5 else 10.5, size * new_w / est_w * 0.96), 1)))
     if source_rgb is not None:
         _guard_display_backings(measured, source_rgb)
     for node in text_nodes:

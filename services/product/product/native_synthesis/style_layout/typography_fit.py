@@ -1,5 +1,6 @@
 """Style layout: typography fit."""
 from __future__ import annotations
+from .typography_primitives import _group_ocr_lines_into_rows, _is_numbered_list_item
 
 from ..contracts import NativeShapeSpec
 from ..contracts import NativeSlideBlueprint
@@ -232,25 +233,7 @@ def _calibrate_text_block(
         per_h = max(10.0, float(tb.bbox[3]) / max(1, len(raw_lines_txt)))
         line_boxes = [[float(tb.bbox[0]), float(tb.bbox[1]), float(tb.bbox[2]), per_h] for _ in raw_lines_txt]
     elif lines:
-        lines.sort(key=lambda ln: (float(ln['bbox'][1]), float(ln['bbox'][0])))
-        for ln in lines:
-            raw_t = str(ln.get('text', '')).strip()
-            if not raw_t:
-                continue
-            lb = [float(v) for v in ln['bbox']]
-            if line_boxes:
-                px, py, pw, ph = line_boxes[-1]
-                ov_y_row = min(py + ph, lb[1] + lb[3]) - max(py, lb[1])
-                if ov_y_row >= 0.45 * min(ph, lb[3]) and lb[0] >= px + pw * 0.65:
-                    raw_lines_txt[-1] = f'{raw_lines_txt[-1]}   {raw_t}'
-                    nx0 = min(px, lb[0])
-                    ny0 = min(py, lb[1])
-                    nx1 = max(px + pw, lb[0] + lb[2])
-                    ny1 = max(py + ph, lb[1] + lb[3])
-                    line_boxes[-1] = [nx0, ny0, nx1 - nx0, ny1 - ny0]
-                    continue
-            raw_lines_txt.append(raw_t)
-            line_boxes.append(lb)
+        raw_lines_txt, line_boxes = _group_ocr_lines_into_rows(lines)
     elif tb.explicit_text:
         for part in str(tb.explicit_text).splitlines():
             if part.strip():
@@ -317,7 +300,7 @@ def _calibrate_text_block(
     bullet_lines = [_strip_bullet_prefix(t) for t in raw_lines_txt]
     has_bullets = tb.is_bullet_list or tb.role == 'bullet_list' or sum(1 for _, b in bullet_lines if b) >= 2
     graphical_list = has_bullets and gutter_icons and not any(b for _, b in bullet_lines)
-    if graphical_list:
+    if graphical_list or (not any(b for _, b in bullet_lines) and any(_is_numbered_list_item(t) for t, _ in bullet_lines)):
         has_bullets = False
     from ..blueprint import _union_boxes
 
@@ -441,7 +424,7 @@ def _calibrate_text_block(
                     if size_pt < measured_size <= 1.7 * size_pt:
                         size_pt = round(measured_size, 1)
                 else:
-                    size_pt = round(min(size_pt, max(8.5, measured_size)), 1)
+                    size_pt = round(min(size_pt, max(5.5, measured_size)), 1)
 
     # Joint obstacle-aware slot partitioning (with exact ellipse chords & accent-bar/photo clearances)
     bx, by, bw, bh = [float(v) for v in tb.bbox]
@@ -729,7 +712,7 @@ def _calibrate_text_block(
                 'line_spacing_pt': line_spacing,
                 'space_before_pt': 0.0,
                 'space_after_pt': after_pt,
-                **({'bullet': {'char': '•', 'color': dot_color, 'size_pct': 130}} if is_b or tb.is_bullet_list else {}),
+                **({'bullet': {'char': '•', 'color': dot_color, 'size_pct': 130}} if (is_b or tb.is_bullet_list) and not _is_numbered_list_item(line_txt) else {}),
             }
             for line_txt, is_b in bullet_lines if line_txt
         ]

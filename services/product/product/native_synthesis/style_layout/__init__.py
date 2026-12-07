@@ -1,6 +1,10 @@
 """Focused style and layout passes, with the historical helper exports."""
 from .containment_dag import _display_backing_evidence
 from .typography_primitives import (
+    _has_horizontal_text_sibling,
+    _text_row_center_bounds,
+    _is_numbered_list_item,
+    _group_ocr_lines_into_rows,
     PX_PER_PT,
     _hex,
     _estimate_em,

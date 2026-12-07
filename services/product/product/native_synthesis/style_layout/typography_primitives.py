@@ -101,7 +101,7 @@ def _fit_size_pt(
             pt = 0.72 * pt_h + 0.28 * med_pw
     else:
         pt = pt_h
-    size = round(max(8.5, min(72.0, pt)), 1)
+    size = round(max(5.5, min(72.0, pt)), 1)
     if parent_height and count and role != 'main_title':
         size = min(size, max(0.1, math.floor(10 * parent_height / (count * PX_PER_PT * 1.2)) / 10))
     return size
@@ -356,3 +356,74 @@ def _anchor_text_to_ocr(bp, ocr_by_id, w_img, h_img, locked_fields):
         if ux1 > ux0 + 6.0 and math.hypot(ucx - tcx, ucy - tcy) <= 130.0:
             tb.bbox = _clip_box([ux0, uy0, ux1 - ux0, uy1 - uy0], w_img, h_img)
     return None
+
+
+def _has_horizontal_text_sibling(tn: dict, text_nodes: Sequence[dict], parent_of: dict[str, str]) -> bool:
+    parent = parent_of.get(tn['id'])
+    if parent is None:
+        return False
+    x, y, w, h = tn.get('source_text_bbox') or tn['bbox']
+    for peer in text_nodes:
+        if peer['id'] == tn['id'] or parent_of.get(peer['id']) != parent:
+            continue
+        px, py, pw, ph = peer.get('source_text_bbox') or peer['bbox']
+        overlap = min(y + h, py + ph) - max(y, py)
+        if overlap >= .35 * min(h, ph) and (
+                abs(px + pw / 2 - x - w / 2) >= .45 * min(w, pw)
+                or px >= x + w or x >= px + pw):
+            return True
+    return False
+
+
+def _text_row_center_bounds(tn, text_nodes, parent_of, shape, left, right):
+    if not _has_horizontal_text_sibling(tn, text_nodes, parent_of):
+        return shape.bbox[0] + shape.bbox[2] / 2, left, right
+    x, y, w, h = tn.get('source_text_bbox') or tn['bbox']
+    center = x + w / 2
+    for peer in text_nodes:
+        if peer['id'] == tn['id'] or parent_of.get(peer['id']) != parent_of.get(tn['id']):
+            continue
+        px, py, pw, ph = peer.get('source_text_bbox') or peer['bbox']
+        if min(y + h, py + ph) - max(y, py) < .35 * min(h, ph):
+            continue
+        # Split free space between source ink boxes, so both neighbors can expand safely.
+        if px + pw <= x:
+            left = max(left, (px + pw + x) / 2)
+        elif px >= x + w:
+            right = min(right, (x + w + px) / 2)
+    return max(left, min(right, center)), left, right
+
+
+def _is_numbered_list_item(text: str) -> bool:
+    return bool(re.match(r'^\s*(?:\d+[.\u3001\)]|[\uff08(]\d+[)\uff09]|[\u2460-\u2469])\s*\S', text))
+
+
+def _group_ocr_lines_into_rows(lines: Sequence[dict]) -> tuple[list[str], list[list[float]]]:
+    rows = []
+    for line in sorted(lines, key=lambda ln: float(ln['bbox'][1]) + float(ln['bbox'][3]) / 2):
+        text = str(line.get('text', '')).strip()
+        if not text:
+            continue
+        x, y, w, h = map(float, line['bbox'])
+        for row in rows:
+            rx, ry, rw, rh = row['bbox']
+            if (min(y + h, ry + rh) - max(y, ry) >= .45 * min(h, rh)
+                    or abs(y + h / 2 - ry - rh / 2) <= .42 * min(h, rh)):
+                row['parts'].append((text, [x, y, w, h]))
+                row['bbox'] = [min(x, rx), min(y, ry), max(x + w, rx + rw) - min(x, rx), max(y + h, ry + rh) - min(y, ry)]
+                break
+        else:
+            rows.append(dict(parts=[(text, [x, y, w, h])], bbox=[x, y, w, h]))
+    texts, boxes = [], []
+    for row in sorted(rows, key=lambda row: row['bbox'][1] + row['bbox'][3] / 2):
+        parts = sorted(row['parts'], key=lambda part: part[1][0])
+        joined, previous = parts[0]
+        for text, box in parts[1:]:
+            gap = box[0] - previous[0] - previous[2]
+            cjk_boundary = all('\u4e00' <= char <= '\u9fff' for char in (joined[-1], text[0]))
+            separator = '   ' if gap >= .75 * min(previous[3], box[3]) else ('' if joined[-1] in '\uff1a\uff0c\u3001\uff08' or cjk_boundary else ' ')
+            joined += separator + text
+            previous = box
+        texts.append(joined)
+        boxes.append(row['bbox'])
+    return texts, boxes

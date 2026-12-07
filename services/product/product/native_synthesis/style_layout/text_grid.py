@@ -605,7 +605,7 @@ def _align_text_grid(
                 est_w = max_em * 1.01 * (cur_pt * PX_PER_PT) + bullet_extra
                 if est_w > tn['bbox'][2] * 0.99:
                     raw_cand = round(((tn['bbox'][2] - bullet_extra) * 0.985) / (max_em * 1.01 * PX_PER_PT), 1)
-                    cand_pt = max(8.5, round(cur_pt * 0.72, 1), min(round(cur_pt - 0.5, 1), raw_cand))
+                    cand_pt = min(cur_pt, max(5.5, round(cur_pt * 0.72, 1), min(round(cur_pt - 0.5, 1), raw_cand)))
                     fit_pt = cand_pt if fit_pt is None else min(fit_pt, cand_pt)
 
             # Vertical fit check for wrapped multi-line & bullet-list bodies inside card/subcard
@@ -651,7 +651,7 @@ def _align_text_grid(
                             if not _is_locked(locked_fields, tn['id'], 'bbox'):
                                 tn['bbox'][3] = round(max(tn['bbox'][3], avail_h), 1)
                         elif est_rows * line_px > avail_h + 4.0:
-                            v_pt = max(9.5, round(cur_pt * 0.76, 1), round(eff_pt * (avail_h / max(1.0, est_rows * line_px)) * 0.97, 1))
+                            v_pt = min(cur_pt, max(5.5 if cur_pt < 9.5 else 9.5, round(cur_pt * 0.76, 1), round(eff_pt * (avail_h / max(1.0, est_rows * line_px)) * 0.97, 1)))
                             if v_pt < cur_pt:
                                 fit_pt = v_pt if fit_pt is None else min(fit_pt, v_pt)
                             if not _is_locked(locked_fields, tn['id'], 'bbox'):
