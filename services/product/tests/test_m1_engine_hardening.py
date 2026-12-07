@@ -236,7 +236,7 @@ def test_office_loop_keeps_recovery_and_nested_run_sizes(tmp_path, monkeypatch, 
         reduced = current['font']['size_pt'] < 18
         if reduced:
             size = current['font']['size_pt']
-            assert current['runs'][0]['font'] == {'size_pt': round(12 * size / 18, 1), 'bold': True}
+            assert current['runs'][0]['font'] == {'size_pt': np.floor(12 * size / 18 * 2) / 2, 'bold': True}
             assert current['paragraphs'][0]['runs'][0]['font'] == {'size_pt': size, 'color': '123456'}
             import importlib.util
             import xml.etree.ElementTree as ET
@@ -311,3 +311,65 @@ def test_recovery_candidates_pass_real_slideir_validator(format_kind, scenario):
     assert 'space_after_pt' not in proposals['t']
     if format_kind == 'paragraphs' and 'collision' in scenario:
         assert all(p['space_after_pt'] < 12 for p in proposals['t']['paragraphs'])
+
+
+@pytest.mark.parametrize('old,requested,expected', [(18, 16.92, 16.5), (12, 8.67, 8.5), (24, 17.33, 17), (6, 5.9, 5.5), (5.5, 4, 5.5), (6.2, 6.1, 5.5)])
+def test_recovery_font_grid_is_monotonic(old, requested, expected):
+    from product.native_synthesis.calibration.overflow_recovery import _reduced_font_size
+    assert _reduced_font_size(old, requested) == expected
+    assert expected * 2 == int(expected * 2)
+    assert old < 6 or old - expected >= .5
+
+
+def test_recovered_candidates_compile_to_real_pptx(tmp_path):
+    import json
+    from zipfile import ZipFile
+    import xml.etree.ElementTree as ET
+    from PIL import Image
+    from product.materialize import digest
+    from product.native_synthesis.emit.compiler_bridge import compile_slide_irs
+    from product.native_synthesis.calibration.text_calibration import lock_office_peer_sizes
+    source = tmp_path / 'source.png'
+    Image.new('RGB', (300, 200), 'white').save(source)
+    paths, expected_sizes = [], []
+    for kind in ('plain', 'paragraphs', 'runs'):
+        font = dict(latin='Arial', ea='Arial', size_pt=18)
+        text = 'one two three' if kind == 'runs' else 'one\ntwo\nthree'
+        node = dict(id='t', type='text', text=text, font=deepcopy(font), color='000000', bold=False,
+                    bbox=[10, 10, 150, 60], source_text_bbox=[10, 10, 150, 60], z=1, evidence_ids=['e1'])
+        if kind == 'paragraphs':
+            node['paragraphs'] = [dict(text=line, font=deepcopy(font), color='000000', bold=False,
+                line_spacing_pt=24, space_after_pt=12,
+                runs=[dict(text=line, font={**font, 'size_pt': size}, color='123456', bold=True)])
+                for line, size in zip(text.splitlines(), (18, 12, 24))]
+        elif kind == 'runs':
+            node['runs'] = [dict(text=text, color='123456', bold=True)]
+        peer = dict(id='p', type='text', text='lower', font=deepcopy(font), color='000000', z=2,
+                    bbox=[10, 75, 150, 20], source_text_bbox=[10, 75, 150, 20], evidence_ids=['e2'])
+        ir = dict(schema_version='0.1', canvas=dict(source_px=[300, 200], target_px=[300, 200]),
+            background=dict(color='FFFFFF'), review_status='source_checked', review_notes=['Synthetic compiler regression'],
+            source_image='source.png', source_sha256=digest(source), assets=[], groups=[], nodes=[node, peer],
+            evidence=[dict(id='e1', kind='text', bbox=node['bbox'], text=text), dict(id='e2', kind='text', bbox=peer['bbox'], text='lower')])
+        image = np.asarray(Image.open(source).convert('RGB'))
+        proposals = propose_text_calibration(image, image, ir, {'t': [[10, 10+i*15, 140, 14] for i in range(5)], 'p': [[10, 75, 140, 14]]})
+        lock_office_peer_sizes(proposals, ir, [['t', 'p']], {})
+        ir['nodes'] = [proposals.get(n['id'], n) for n in ir['nodes']]
+        assert ir['nodes'][0]['font']['size_pt'] < 18
+        if kind == 'paragraphs':
+            expected_sizes = [round(p['runs'][0]['font']['size_pt'] * 100) for p in ir['nodes'][0]['paragraphs']]
+            assert expected_sizes == [1250, 800, 1650]
+        path = tmp_path / f'{kind}.json'
+        path.write_text(json.dumps(ir), encoding='utf-8')
+        paths.append(path)
+    result = compile_slide_irs(paths, tmp_path / 'compiled', max_attempts=1)
+    assert result['pptx'].name == 'result.pptx' and result['pptx'].stat().st_size > 0
+    assert len(result['previews']) == 3 and all(path.is_file() for path in result['previews'])
+    ns = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
+    with ZipFile(result['pptx']) as archive:
+        assert archive.testzip() is None
+        rich_slide = ET.fromstring(archive.read('ppt/slides/slide2.xml'))
+        emitted = [int(run.get('sz')) for run in rich_slide.findall('.//a:rPr', ns) if run.get('sz')]
+        assert all(size in emitted for size in expected_sizes)
+        for index in range(1, 4):
+            slide = ET.fromstring(archive.read(f'ppt/slides/slide{index}.xml'))
+            assert all(int(element.get('sz')) % 50 == 0 for element in slide.iter() if element.get('sz'))

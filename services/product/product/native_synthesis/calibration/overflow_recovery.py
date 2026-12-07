@@ -1,10 +1,19 @@
 """Conservative proposals for excess Office wrapping and rendered collisions."""
 from copy import deepcopy
+import math
 from ..core.geometry import inter_area
 
 
 class OverflowRecovery(dict):
     """In-memory proposal tag; JSON serialization contains only SlideIR fields."""
+
+
+def _reduced_font_size(old_size, requested):
+    """Respect the finalizer's half-point grid without enlarging small glyphs."""
+    if old_size <= 5.5:
+        return old_size
+    ceiling = old_size - .5 if old_size >= 6 else 5.5
+    return max(5.5, math.floor(min(ceiling, requested) * 2) / 2)
 
 
 def collision_progress(key, before, after):
@@ -61,7 +70,7 @@ def recover_overflow(node, rows, layouts, nodes, canvas, observed_rows):
     ratio = max(.72, min(.92, expected / len(rows) * .96)) if extra_wrap else .94
     if vertical:
         ratio = min(ratio, max(.74, min(.94, (safe_bottom - top) / max(1, bottom - top) * .96)))
-    new_size = round(max(5.5, min(size - .4, size * ratio)), 1)
+    new_size = _reduced_font_size(size, size * ratio)
     if new_size >= size:
         return None
     update = OverflowRecovery(deepcopy(node))
@@ -72,9 +81,12 @@ def recover_overflow(node, rows, layouts, nodes, canvas, observed_rows):
         for run in target.get('runs', []):
             font = run.get('font', {})
             if 'size_pt' in font:
-                font['size_pt'] = round(float(font['size_pt']) * new_size / size, 1)
+                old_run_size = float(font['size_pt'])
+                font['size_pt'] = _reduced_font_size(old_run_size, old_run_size * new_size / size)
         if target is not update:
-            target.setdefault('font', {})['size_pt'] = new_size
+            paragraph_font = target.setdefault('font', {})
+            old_paragraph_size = float(paragraph_font.get('size_pt', size))
+            paragraph_font['size_pt'] = _reduced_font_size(old_paragraph_size, old_paragraph_size * new_size / size)
         if target.get('line_spacing_pt'):
             target['line_spacing_pt'] = round(max(new_size * 1.12, target['line_spacing_pt'] * new_size / size), 1)
         if vertical and target is not update:
