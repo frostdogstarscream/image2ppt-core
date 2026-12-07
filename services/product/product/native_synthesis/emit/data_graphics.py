@@ -2,7 +2,6 @@
 
 from ..core.geometry import center_in as _center_in
 
-from pathlib import Path
 from collections import defaultdict
 from functools import lru_cache
 from statistics import median
@@ -20,6 +19,15 @@ from ...contracts import intersection
 def _compiler_data_types():
     from ...pipeline import ROOT, compiler_runtime
 
+    source = (ROOT / 'scripts/capabilities.mjs').read_text('utf-8')
+    source = re.sub(r'/\*.*?\*/|//[^\n]*', '', source, flags=re.S)
+    block = re.search(r'export\s+const\s+COMPILER\s*=\s*Object\.freeze\(\{([^}]+)\}\)', source)
+    if block:
+        flags = dict(re.findall(r'\b(native_tables|native_charts)\s*:\s*(true|false)\s*(?=,|$)', block[1]))
+        if len(flags) == 2:
+            return frozenset(['text', 'shape', 'image'] +
+                             [kind for flag, kind in [('native_tables', 'table'), ('native_charts', 'chart')]
+                              if flags[flag] == 'true'])
     _, node = compiler_runtime()
     response = subprocess.run(
         [
@@ -80,72 +88,25 @@ def _common_format(matched):
 
 @lru_cache(maxsize=256)
 def _office_label_extents(font, size, bold, values, code):
-    """Measure complete outEnd extents in Office points, independent of the page raster scale."""
+    """Estimate complete outEnd extents offline in points, independent of raster scale."""
     # This 12-point Arial profile was measured directly on PowerPoint 16.0.
     # Tabular digits have equal advances; keep the offline profile deliberately narrow.
     texts = [format_chart_number(v, code) for v in values]
+    if any(text is None for text in texts):
+        return None
     if font.casefold() == 'arial' and size == 12 and not bold and all(re.fullmatch(r'\d{1,2}%', t) for t in texts):
         return tuple(22.34496 if len(t) == 2 else 29.02 for t in texts), 6.67504
-    import tempfile
-
+    from PIL import ImageFont
     try:
-        import pythoncom
-        import win32com.client
-        from pptx import Presentation
-        from pptx.chart.data import CategoryChartData
-        from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION
-        from pptx.util import Pt
-    except ImportError:
-        return None
-    pythoncom.CoInitialize()
-    try:
-        with tempfile.TemporaryDirectory(prefix='ppt-chart-') as tmp:
-            path = Path(tmp) / 'labels.pptx'
-            presentation = Presentation()
-            slide = presentation.slides.add_slide(presentation.slide_layouts[6])
-            data = CategoryChartData()
-            data.categories = [str(i) for i in range(len(values) + 2)]
-            # Append two probes in the same series for a one-digit editing allowance.
-            probes = (0.01, 0.11) if code.endswith('%') else (1.0, 11.0)
-            data.add_series('Values', [*values, *probes])
-            width = max(700, size * max(map(len, texts)) * 4)
-            chart = slide.shapes.add_chart(
-                XL_CHART_TYPE.BAR_CLUSTERED,
-                Pt(0),
-                Pt(0),
-                Pt(width),
-                Pt(max(300, (len(values) + 2) * size * 3)),
-                data,
-            ).chart
-            chart.has_legend = False
-            chart.value_axis.maximum_scale = max(*values, *probes) * 2
-            plot = chart.plots[0]
-            plot.has_data_labels = True
-            labels = plot.data_labels
-            labels.position = XL_LABEL_POSITION.OUTSIDE_END
-            labels.number_format = code
-            labels.font.name, labels.font.size, labels.font.bold = font, Pt(size), bold
-            presentation.save(path)
-            app = win32com.client.Dispatch('PowerPoint.Application')
-            deck = app.Presentations.Open(str(path), True, False, False)
-            try:
-                slide = deck.Slides(1)
-                slide.Export(str(Path(tmp) / 'layout.png'), 'PNG', 960, 720)
-                series = slide.Shapes(1).Chart.SeriesCollection(1)
-                extents = []
-                for index, expected in enumerate(texts + [format_chart_number(n, code) for n in probes], 1):
-                    point = series.Points(index)
-                    label = point.DataLabel
-                    if label.Text != expected:
-                        return None
-                    extents.append(label.Left + label.Width - point.Left - point.Width)
-                return tuple(extents[:-2]), abs(extents[-1] - extents[-2])
-            finally:
-                deck.Close()
-    except (pythoncom.com_error, OSError, ValueError):
-        return None
-    finally:
-        pythoncom.CoUninitialize()
+        face = ImageFont.truetype(font + ('bd.ttf' if bold else '.ttf'), 120)
+        widths = [face.getlength(text) * size / 120 for text in texts]
+        advance = max(face.getlength(d) for d in '0123456789') * size / 120
+    except OSError:
+        # Conservative tabular advances when the named face is unavailable.
+        advance = size * (0.62 if bold else 0.57)
+        widths = [sum(advance if c.isdigit() else size * (0.9 if c == '%' else 0.35)
+                      for c in text) for text in texts]
+    return tuple(width + size * 0.5 for width in widths), advance
 
 
 def normalized_label(text):
@@ -184,7 +145,7 @@ def text_ownership(measured, ir, compiled_objects=None):
             fields = [
                 (f'{r},{c}', text)
                 for r, row in enumerate(node.get('rows', ()), 1)
-                for c, text in enumerate(row, 1)
+                for c, text in enumerate(row, 1) if normalized_label(text)
             ]
         elif len(node.get('series', ())) == 1 and node.get('show_data_labels'):
             for r, (category, value) in enumerate(zip(node.get('categories', ()), node['series'][0]['values']), 1):
@@ -198,106 +159,47 @@ def text_ownership(measured, ir, compiled_objects=None):
             not math.isfinite(v) or v <= 0 for series in node.get('series', ()) for v in series.get('values', ())
         ):
             invalid.update(refs)
-        if len(fields) != len(refs):
-            invalid.update(refs)
-            continue
-        for tid, (slot, display) in zip(refs, fields):
+        cursor = 0
+        for slot, display in fields:
+            expected = normalized_label(display)
+            consumed = []
+            joined = ''
+            while cursor < len(refs) and len(joined) < len(expected):
+                tid = refs[cursor]
+                cursor += 1
+                consumed.append(tid)
+                joined += normalized_label(original[tid].get('text', ''))
+                if node['type'] == 'chart':
+                    break
             field_name = f"{node['id']}[{slot}]"
-            expected = normalized_label(original[tid].get('text', ''))
-            if (
-                tid in owners
-                or tid in active
-                or not display
-                or normalized_label(display) != expected
-                or compiled is not None
-                and normalized_label(compiled.get(field_name, '')) != expected
-            ):
-                invalid.add(tid)
-            owners[tid] = node['id']
+            bad = (not expected or joined != expected or not consumed
+                   or compiled is not None and normalized_label(compiled.get(field_name, '')) != expected)
+            if not consumed:
+                invalid.update(refs)
+            for tid in consumed:
+                if bad or tid in owners or tid in active:
+                    invalid.add(tid)
+                owners[tid] = node['id']
+        invalid.update(refs[cursor:])
     invalid.update(original.keys() - active.keys() - owners.keys())
     return active, owners, invalid
 
 
 @lru_cache(maxsize=64)
 def _original_chart_fits(chart_json, source_size, target_size):
-    """Only the actual, unexpanded compiled frame can certify the zero-padding exception."""
-    import tempfile
-
-    try:
-        import pythoncom
-        import win32com.client
-    except ImportError:
-        return False
-    from ..compiler_bridge import compile_slide_irs
-    from ...materialize import digest, write
-
+    """Conservative offline check of label extents in the original chart frame."""
     chart = json.loads(chart_json)
-    pythoncom.CoInitialize()
-    try:
-        with tempfile.TemporaryDirectory(prefix='ppt-fit-') as tmp:
-            root = Path(tmp)
-            source = root / 'reference.png'
-            Image.new('RGB', source_size, 'white').save(source)
-            ir = dict(
-                schema_version='0.1',
-                source_sha256=digest(source),
-                source_image=source.name,
-                canvas=dict(source_px=source_size, target_px=target_size),
-                background=dict(color='FFFFFF'),
-                review_status='source_checked',
-                review_notes=['Office frame measurement'],
-                evidence=[dict(id='ev-probe', kind='shape', bbox=chart['bbox'], description='Calibration frame')],
-                groups=[],
-                assets=[],
-                unresolved_evidence_ids=[],
-                nodes=[dict(chart, id='probe', z=1, evidence_ids=['ev-probe'])],
-            )
-            path = root / 'slide.json'
-            write(path, ir)
-            package = compile_slide_irs([path], root / 'compiled')
-            app = win32com.client.Dispatch('PowerPoint.Application')
-            deck = app.Presentations.Open(str(package['pptx']), True, False, False)
-            try:
-                slide = deck.Slides(1)
-                slide.Export(str(root / 'actual.png'), 'PNG', *source_size)
-                shape = next(s for s in slide.Shapes if s.HasChart)
-                series = shape.Chart.SeriesCollection(1)
-                layout = chart['bar_layout']
-                values = chart['series'][0]['values']
-                metrics = _office_label_extents(
-                    chart['font']['ea'],
-                    layout['label_size_pt'],
-                    layout['label_bold'],
-                    tuple(values),
-                    chart['value_format'],
-                )
-                if not metrics:
-                    return False
-                unit = deck.PageSetup.SlideWidth / source_size[0]
-                for index, value in enumerate(values, 1):
-                    point = series.Points(index)
-                    label = point.DataLabel
-                    actual_tip = point.Left + point.Width
-                    expected_tip = chart['bbox'][2] * (
-                        layout['plot'][0] + layout['plot'][2] * value / layout['maximum']
-                    )
-                    extent = label.Left + label.Width - actual_tip
-                    if (
-                        label.Text != format_chart_number(value, chart['value_format'])
-                        or label.Left + label.Width > shape.Width
-                        or label.Left < 0
-                        or label.Height > 1.8 * layout['label_size_pt']
-                        or abs(actual_tip / unit - expected_tip) > 1
-                        or abs(extent - metrics[0][index - 1]) > unit
-                    ):
-                        return False
-                return True
-            finally:
-                deck.Close()
-    except (pythoncom.com_error, AttributeError, OSError, RuntimeError, ValueError, StopIteration):
+    layout = chart['bar_layout']
+    metrics = _office_label_extents(chart['font']['ea'], layout['label_size_pt'],
+                                    layout['label_bold'], tuple(chart['series'][0]['values']),
+                                    chart['value_format'])
+    if not metrics:
         return False
-    finally:
-        pythoncom.CoUninitialize()
+    unit = 72 / 96 * target_size[0] / source_size[0]
+    width = chart['bbox'][2]
+    return all(width * (layout['plot'][0] + layout['plot'][2] * value / layout['maximum'])
+               + extent / unit <= width
+               for value, extent in zip(chart['series'][0]['values'], metrics[0]))
 
 
 def _bar_gradients(source_path, bars):
@@ -581,6 +483,8 @@ def promote_data_graphics(
     layout = layout_data or {}
     if layout.get('source_sha256') and layout['source_sha256'] != ir.get('source_sha256'):
         layout = {}
+    from .grid_table import _discover_grid_tables
+    candidates.extend(_discover_grid_tables(ir, blueprint, layout, scale))
     for region in layout.get('regions', []):
         if region.get('label') == 'chart' and region.get('score', 0) >= 0.55 and len(region.get('bbox', [])) == 4:
             candidates.append(

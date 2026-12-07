@@ -153,7 +153,19 @@ def propose_table_calibration(source_rgb, office_rgb, ir, office_lines, *, fit_s
                 and cell[1] <= e['bbox'][1] + e['bbox'][3] / 2 <= cell[3]
             ]
             if len(compatible) != 1:
-                continue
+                fragments = sorted([e for e in entries
+                                    if cell[0] <= e['bbox'][0] and e['bbox'][0] + e['bbox'][2] <= cell[2]
+                                    and cell[1] <= e['bbox'][1] and e['bbox'][1] + e['bbox'][3] <= cell[3]],
+                                   key=lambda e: (e['bbox'][1], e['bbox'][0]))
+                if (len(fragments) != 2 or ''.join(''.join(e['text'].split()) for e in fragments) != text
+                        or fragments[0]['bbox'][1] + fragments[0]['bbox'][3] > fragments[1]['bbox'][1]):
+                    continue
+                left = min(e['bbox'][0] for e in fragments)
+                top = fragments[0]['bbox'][1]
+                right = max(e['bbox'][0] + e['bbox'][2] for e in fragments)
+                bottom = fragments[1]['bbox'][1] + fragments[1]['bbox'][3]
+                compatible = [dict(text='\n'.join(e['text'] for e in fragments),
+                                   bbox=[left, top, right-left, bottom-top])]
             fit = _fit_cell(source, rendered, compatible[0], actual, style, cell, scale, fit_spacing=fit_spacing)
             if fit is not None:
                 dx, dy, pitch, tracking = fit

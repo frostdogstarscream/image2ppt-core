@@ -629,7 +629,12 @@ def reconstruct_deck_native(
             _pipe_ns.write(page['ir_path'], page['ir'])
         final_pptx = out_root / 'result.pptx'
         shutil.copy2(final_comp['pptx'], final_pptx)
+        from ..review.quality_hard_gate import evaluate_delivery_hard_gate
+        delivery_lines = _pipe_ns._office_text_layouts(final_renders, final_render_backend, final_comp['pptx'], page_results)
+        for index, page in enumerate(page_results, 1):
+            page['office_text_lines'] = delivery_lines.get(index, {})
         summary = {
+            'hard_gate_summary': evaluate_delivery_hard_gate(pages=page_results),
             'deck_harmonizer': harmonizer_report,
             'pptx': str(final_pptx),
             'pptx_sha256': _pipe_ns.digest(final_pptx),
