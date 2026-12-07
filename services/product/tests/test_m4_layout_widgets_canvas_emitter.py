@@ -144,3 +144,87 @@ def test_real_compile_svg_sidecars_and_pure_emission(tmp_path, destination):
         assert len([name for name in archive.namelist() if name.endswith('.svg')]) == 3
     from product.native_synthesis.emit import ir_emitter
     assert len(Path(ir_emitter.__file__).read_text(encoding='utf-8').splitlines()) < 250
+
+
+@pytest.mark.parametrize('count', [1, 2, 20])
+def test_rank_deficient_background_estimates_and_strict_rejection(count):
+    image = np.full((20, 20, 3), 100, np.uint8)
+    image[7, :, :] = np.arange(20)[:, None] + 50
+    samples = np.zeros((20, 20), bool)
+    samples[7, :count] = True
+    with pytest.raises(ValueError):
+        fit_planar_rgb(image, samples)
+    coefficients, mae, p95 = fit_planar_rgb(image, samples, require_full_rank=False)
+    assert max(mae, p95) < 1e-8
+    assert np.allclose(coefficients[2], 0)
+    assert np.array_equal(render_planar_rgb(coefficients, image.shape[:2])[samples], image[samples])
+    if count == 1:
+        assert np.allclose(coefficients[1:], 0)
+    with pytest.raises(ValueError):
+        fit_planar_rgb(image, np.zeros_like(samples), require_full_rank=False)
+
+
+def test_collinear_icon_quality_and_analytic_ring_fallback():
+    from product.native_synthesis.assets.alpha_unmix import measure_icon_cutout_quality
+    from product.native_synthesis.canvas.plane_and_lama import _smooth_fill_components, _fit_band_plane_rgb
+    rgba = np.full((20, 20, 4), 255, np.uint8)
+    rgba[0, :, 3] = 0
+    quality = measure_icon_cutout_quality(rgba, [10, 10, 20, 20], np.full((50, 50, 3), 255, np.uint8))
+    assert quality['border_clipped'] and quality['recon_mae'] == 0
+    source = np.full((60, 80, 3), 120, np.uint8)
+    hole = np.zeros((60, 80), bool)
+    hole[30:35, 15:65] = True
+    excluded = np.ones_like(hole)
+    excluded[20:25, :] = False  # dilation leaves exactly one usable sampling row
+    result, remaining = _smooth_fill_components(source, hole, excluded)
+    assert np.array_equal(result, source) and np.array_equal(remaining, hole)
+    assert _fit_band_plane_rgb(source, np.full(40, 22), np.arange(40), 0, 60, 0, 80) is None
+    assert measure_text_width_px('中文 ABC', 0) == measure_text_width_px('中文 ABC', -1) == 0
+
+
+def test_restored_cavity_text_remains_reviewable_and_stage_publishes_ownership(tmp_path):
+    from product.native_synthesis.contracts import AssetBundle
+    from product.native_synthesis.core.suppression import resolve_effective_suppressed_text_ids
+    from product.native_synthesis.review.gate_checks import compute_sibling_overlaps
+    from product.native_synthesis.review.regional_evaluator import evaluate_regional_gate
+    from product.native_synthesis.review.hybrid_merge import _merge_accepted_groups_into_state
+    from product.native_synthesis.orchestration.stage_adapters import _run_stage6_synthesize_ir
+
+    source = tmp_path/'source.png'
+    ring = tmp_path/'ring.png'
+    Image.new('RGB', (300, 200), 'white').save(source)
+    Image.new('RGBA', (100, 100), (0, 0, 0, 0)).save(ring)
+    asset = dict(id='ring', asset_kind='icon', bbox=[0, 0, 100, 100], path='ring.png',
+                 sha256=digest(ring), is_hollow_ring=True)
+    bundle = AssetBundle(assets=[asset], suppressed_text_ids=['label'])
+    texts = [dict(id=key, text='Inside 😀', bbox=[20, 40, 30, 15], color='000000',
+                  font=dict(latin='Arial', ea='Arial', size_pt=12),
+                  paragraphs=[dict(text='Inside 😀', runs=[dict(text='Inside 😀', bold=True)])])
+             for key in ('label', 'peer')]
+    measured = dict(blueprint=NativeSlideBlueprint(), text_nodes=texts, shape_styles={},
+                    parent_of={}, host_of={}, _asset_bundle=bundle, suppressed_text_ids=['label'])
+    before = copy.deepcopy(measured)
+    ir, _ = synthesize_slide_ir(source, digest(source), (300, 200), (300, 200), measured,
+                               {'color': 'FFFFFF'}, asset_bundle=bundle, out_dir=tmp_path)
+    assert measured == before and bundle.suppressed_text_ids == ['label']
+    for doc in (None, ir):
+        assert resolve_effective_suppressed_text_ids(measured, bundle, doc) == set()
+        assert any(hit['kind'] == 'sibling_text_overlap'
+                   for hit in compute_sibling_overlaps(measured, bundle, ir=doc))
+    unrelated_bundle = AssetBundle(suppressed_text_ids=['label', 'absent'])
+    assert resolve_effective_suppressed_text_ids(measured, unrelated_bundle, ir) == {'absent'}
+    white = np.full((200, 300, 3), 255, np.uint8)
+    review = evaluate_regional_gate(white, white, measured, bundle, None, ir, work_dir=tmp_path)
+    assert review['checks']['hallucinated_pictograph_count'] == 2
+    assert review['checks']['sibling_overlap_count'] > 0
+    state = dict(measured=measured, asset_bundle=bundle, ir=ir, work_dir=tmp_path)
+    merged = _merge_accepted_groups_into_state(state, state, set(), [])
+    assert merged['asset_bundle'].suppressed_text_ids == []
+    assert measured == before
+    stage_ir, _ = _run_stage6_synthesize_ir(source_path=source, source_sha256=digest(source),
+        image_size=(300, 200), measured=measured, bg_result={'color': 'FFFFFF'},
+        asset_bundle=bundle, ocr_lines=[], out_dir=tmp_path)
+    assert bundle.suppressed_text_ids == measured['suppressed_text_ids'] == []
+    assert measured['_asset_bundle'].suppressed_text_ids == []
+    assert measured['text_nodes'] == before['text_nodes']
+    assert resolve_effective_suppressed_text_ids(measured, bundle, stage_ir) == set()

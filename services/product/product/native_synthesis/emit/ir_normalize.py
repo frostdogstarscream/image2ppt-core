@@ -7,6 +7,7 @@ from ..core.geometry import square_canvas_bbox as _square_canvas_bbox
 from ..core.geometry import inter_area as _inter_area
 from ..core.geometry import center_in as _center_in
 from ..core.state import clone_measured_state, _clone_asset_record
+from ..core.suppression import resolve_effective_suppressed_text_ids
 import copy
 import re
 import numpy as np
@@ -23,11 +24,8 @@ def normalize_ir_inputs(measured, asset_bundle, extracted_assets, cw, ch):
     assets_list, suppressed_shape_ids, suppressed_text_ids, discovered_dividers = _helpers_group_order._unpack_asset_bundle(
         eff_bundle, extracted_assets
     )
-    for asset in assets_list:
-        if asset.get('is_hollow_ring'):
-            for text in measured.get('text_nodes', []):
-                if _is_text_in_asset_cavity(text, asset):
-                    suppressed_text_ids.discard(text['id'])
+    suppressed_text_ids = resolve_effective_suppressed_text_ids(
+        measured, {'assets': assets_list, 'suppressed_text_ids': suppressed_text_ids})
     measured['suppressed_text_ids'] = sorted(suppressed_text_ids)
     shells = set(
         eff_bundle.preserved_shell_shape_ids

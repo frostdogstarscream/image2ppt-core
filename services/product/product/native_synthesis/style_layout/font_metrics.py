@@ -35,6 +35,8 @@ def _load_metrics_font(path):
 
 def measure_text_width_px(text, size_pt, family='', *, ink_width=False):
     """Measure at a fixed high resolution for strictly linear font scaling."""
+    if size_pt <= 0:
+        return 0.0
     cjk = any(ord(char) >= 0x2E80 for char in text)
     path = resolve_font_path(family, cjk)
     if path:

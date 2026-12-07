@@ -1,6 +1,7 @@
 """Phase 5A deterministic regional quality gate & Phase 5C atomic disjoint PatchGroup rollback."""
 
 from __future__ import annotations
+from ..core.suppression import resolve_effective_suppressed_text_ids
 
 from ..core.geometry import inter_area as _inter_area
 
@@ -144,7 +145,7 @@ def compute_sibling_overlaps(
     host_of: dict[str, str] = measured.get('host_of') or {}
     bundle = normalize_asset_bundle(asset_bundle, measured)
     sup_shapes = set(bundle.suppressed_shape_ids) | set(bundle.preserved_shell_shape_ids)
-    sup_texts = set(bundle.suppressed_text_ids)
+    sup_texts = resolve_effective_suppressed_text_ids(measured, bundle, ir)
 
     active_ids = None if ir is None else {n['id'] for n in ir.get('nodes', ())}
     active_shapes = [

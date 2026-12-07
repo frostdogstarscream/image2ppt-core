@@ -130,7 +130,7 @@ def _preserved_scenery_shells(source, lab, bp, parents, styles, decorations, ink
                     valid_global[roi(other.bbox)] = False
             valid = valid_global[area]
             if valid.sum() >= 24:
-                _, residual, _ = fit_planar_rgb(patch, valid)
+                _, residual, _ = fit_planar_rgb(patch, valid, require_full_rank=False)
                 rim_mask = (xx < 5) | (yy < 5) | (xx >= pw-5) | (yy >= ph-5)
                 rim_values = lab[area][rim_mask & valid, 1:]
                 if len(rim_values) >= 12:

@@ -1,6 +1,7 @@
 """Phase 5A deterministic regional quality gate & Phase 5C atomic disjoint PatchGroup rollback."""
 
 from __future__ import annotations
+from ..core.suppression import resolve_effective_suppressed_text_ids
 from . import gate_checks as _helpers_gate_checks
 from . import patch_groups as _helpers_patch_groups
 from ..core.lineage import EntityLineage
@@ -43,8 +44,8 @@ def _merge_accepted_groups_into_state(
 ) -> dict:
     """Atomically merge ONLY `accepted_ids` from `pass2_state` onto immutable `pass1_state`,
     reverting all rejected groups cleanly to `pass1_state`."""
-    m1_orig, b1_orig, bg1, _, wdir = _helpers_patch_groups._unpack_state(pass1_state)
-    m2_orig, b2_orig, bg2, _, wdir2 = _helpers_patch_groups._unpack_state(pass2_state)
+    m1_orig, b1_orig, bg1, ir1_orig, wdir = _helpers_patch_groups._unpack_state(pass1_state)
+    m2_orig, b2_orig, bg2, ir2_orig, wdir2 = _helpers_patch_groups._unpack_state(pass2_state)
     eff_wdir = wdir2 or wdir
 
     m_merged = clone_measured_state(m1_orig)
@@ -204,9 +205,9 @@ def _merge_accepted_groups_into_state(
         for asset in merged_assets)}
     sup_s_merged = [sid for sid in sup_s_merged if sid not in restored_ids]
     sup_t_merged = [
-        tid for tid in b1_orig.suppressed_text_ids if tid not in accepted_ids
+        tid for tid in sorted(resolve_effective_suppressed_text_ids(m1_orig, b1_orig, ir1_orig)) if tid not in accepted_ids
     ] + [
-        tid for tid in b2_orig.suppressed_text_ids if tid in accepted_ids
+        tid for tid in sorted(resolve_effective_suppressed_text_ids(m2_orig, b2_orig, ir2_orig)) if tid in accepted_ids
     ]
     divs_merged = [
         d.model_copy(deep=True) for d in b1_orig.discovered_dividers if d.id not in accepted_ids
@@ -246,6 +247,8 @@ def _merge_accepted_groups_into_state(
         elif oid not in active_all_ids:
             m_merged.get('source_bboxes', {}).pop(oid, None)
 
+    merged_bundle.suppressed_text_ids = sorted(resolve_effective_suppressed_text_ids(m_merged, merged_bundle))
+    m_merged['suppressed_text_ids'] = list(merged_bundle.suppressed_text_ids)
     m_merged['preserved_shell_shape_ids'] = list(merged_bundle.preserved_shell_shape_ids)
     m_merged['_asset_bundle'] = merged_bundle
     m_merged['extracted_assets'] = merged_assets
@@ -391,7 +394,8 @@ def verify_and_merge_patch_groups(
         for tid in owners1.keys() & active2.keys():
             if normalized_label(active2[tid].get('text', '')) != normalized_label(source_texts[tid].get('text', '')):
                 missing2.add(tid)
-    missing2 -= set(b2.suppressed_text_ids)
+    effective_suppressed2 = resolve_effective_suppressed_text_ids(m2, b2, ir2)
+    missing2 -= effective_suppressed2
     layout1 = pass1_state.get('office_text_lines') or {}
     layout2 = pass2_state.get('office_text_lines') or {}
     source_rows = _helpers_gate_checks._source_text_rows(m1['blueprint'], m1.get('anchor_pack')) if layout1 and layout2 else {}
@@ -449,7 +453,7 @@ def verify_and_merge_patch_groups(
 
     polarity_regressions = {}
     for tid, new_text in tn2_by_id.items():
-        if tid in b2.suppressed_text_ids or tid not in active2:
+        if tid in effective_suppressed2 or tid not in active2:
             continue
         old_text = tn1_by_id.get(tid) if tid in active1 else None
         src_box = new_text.get('source_text_bbox') or new_text.get('orig_bbox') or new_text['bbox']

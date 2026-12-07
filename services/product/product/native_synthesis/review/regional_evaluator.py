@@ -1,6 +1,7 @@
 """Phase 5A deterministic regional quality gate & Phase 5C atomic disjoint PatchGroup rollback."""
 
 from __future__ import annotations
+from ..core.suppression import resolve_effective_suppressed_text_ids
 from . import gate_checks as _helpers_gate_checks
 
 from ..core.geometry import inter_area as _inter_area
@@ -77,7 +78,7 @@ def evaluate_regional_gate(
     global_mae = float(mae_map.mean())
 
     sup_shapes = set(bundle.suppressed_shape_ids) | set(bundle.preserved_shell_shape_ids)
-    sup_texts = set(bundle.suppressed_text_ids)
+    sup_texts = resolve_effective_suppressed_text_ids(solved_measured, bundle, ir)
     raw_regions: list[FailingRegion] = []
     reg_seq = 1
 

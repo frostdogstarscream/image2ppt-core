@@ -165,7 +165,7 @@ def _extract_icon_zero_clip(
                 bg_fit_m = non_white_bg & (sub_lab[..., 0] <= max(66.0, p78_L))
                 if int(bg_fit_m.sum()) < 12:
                     bg_fit_m = non_white_bg
-                coefficients, _, _ = fit_planar_rgb(sub, bg_fit_m)
+                coefficients, _, _ = fit_planar_rgb(sub, bg_fit_m, require_full_rank=False)
                 bg_plane_c = render_planar_rgb(coefficients, sub.shape[:2]).astype(np.float32)
                 bg_lab_c = rgb_to_lab(bg_plane_c)
                 parent_med_lab = np.median(bg_lab_c[bg_fit_m], axis=0)

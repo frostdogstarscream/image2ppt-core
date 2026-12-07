@@ -210,7 +210,7 @@ def extract_verified_layerd_rgba(src_rgb, target_bbox, *, stack=None, layer_dir=
     else:
         yy, xx = np.mgrid[:h, :w]
         border = (xx == 0) | (yy == 0) | (xx == w-1) | (yy == h-1)
-        coefficients, _, _ = fit_planar_rgb(source, border)
+        coefficients, _, _ = fit_planar_rgb(source, border, require_full_rank=False)
         background = render_planar_rgb(coefficients, (h, w))
     count, labels = cv2.connectedComponents((rgba[..., 3] < 255).astype('uint8'), 8)
     border_ids = np.unique(np.concatenate((labels[0], labels[-1], labels[:, 0], labels[:, -1])))

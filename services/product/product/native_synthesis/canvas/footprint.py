@@ -143,7 +143,7 @@ def _fit_local_exterior_plane(
 
     samples = np.zeros(src_rgb.shape[:2], bool)
     samples[ry + by0, rx + bx0] = True
-    coefficients, _, _ = fit_planar_rgb(src_rgb, samples)
+    coefficients, _, _ = fit_planar_rgb(src_rgb, samples, require_full_rank=False)
     gy, gx = np.mgrid[wy0:wy0+wh, wx0:wx0+ww]
     bg_rgb = render_planar_rgb(coefficients, (gy, gx)).astype(np.float32)
     return bg_rgb, rgb_to_lab(bg_rgb)

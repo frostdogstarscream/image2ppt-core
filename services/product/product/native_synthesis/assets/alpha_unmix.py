@@ -81,7 +81,7 @@ def _fit_bg_plane(crop_rgb: np.ndarray, rim_px: int = 2) -> np.ndarray:
 
     samples = np.zeros((h, w), bool)
     samples[ry, rx] = True
-    coefficients, _, _ = fit_planar_rgb(crop_rgb, samples)
+    coefficients, _, _ = fit_planar_rgb(crop_rgb, samples, require_full_rank=False)
     return render_planar_rgb(coefficients, (h, w)).astype(np.float32)
 
 
@@ -298,7 +298,7 @@ def measure_icon_cutout_quality(
     else:
         bg_m = sub[..., 3] == 0
         if int(bg_m.sum()) >= 12:
-            coefficients, _, _ = fit_planar_rgb(crop, bg_m)
+            coefficients, _, _ = fit_planar_rgb(crop, bg_m, require_full_rank=False)
             bg_plane = render_planar_rgb(coefficients, crop.shape[:2]).astype(np.float32)
         else:
             bg_plane = _fit_bg_plane(source_rgb[iy0:iy1, ix0:ix1], rim_px=2)

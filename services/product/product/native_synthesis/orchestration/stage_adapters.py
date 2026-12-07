@@ -1,5 +1,6 @@
 """Native reconstruction: stage adapters."""
 from __future__ import annotations
+from ..core.suppression import resolve_effective_suppressed_text_ids
 
 import copy
 import inspect
@@ -421,23 +422,25 @@ def _run_stage6_synthesize_ir(
     layout_data: dict | None = None,
 ) -> tuple[dict, Path]:
     fn = _pipe_ns._synthesizer_mod.synthesize_slide_ir
+    working_bundle = _pipe_ns.normalize_asset_bundle(asset_bundle)
+    working_bundle.suppressed_text_ids = sorted(resolve_effective_suppressed_text_ids(measured, working_bundle))
     m_for_ir = _pipe_ns.clone_measured_state(measured)
-    m_for_ir['_asset_bundle'] = asset_bundle
-    # If `synthesizer.py` doesn't accept `asset_bundle` yet, apply bundle filter on the temporary clone ONLY
+    m_for_ir['_asset_bundle'] = working_bundle
+    # Legacy synthesizers receive the effective filter on a temporary clone only.
     sig = _override_signature(fn)
     has_bundle_param = (
         sig is None or 'asset_bundle' in sig.parameters
         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     )
     if not has_bundle_param:
-        sup_s = set(asset_bundle.suppressed_shape_ids)
-        sup_t = set(asset_bundle.suppressed_text_ids)
+        sup_s = set(working_bundle.suppressed_shape_ids)
+        sup_t = set(working_bundle.suppressed_text_ids)
         if sup_s:
             m_for_ir['blueprint'].shapes = [s for s in m_for_ir['blueprint'].shapes if s.id not in sup_s]
         if sup_t:
             m_for_ir['text_nodes'] = [t for t in m_for_ir['text_nodes'] if str(t['id']) not in sup_t]
         existing_sids = {s.id for s in m_for_ir['blueprint'].shapes}
-        for div in asset_bundle.discovered_dividers:
+        for div in working_bundle.discovered_dividers:
             if div.id not in existing_sids:
                 m_for_ir['blueprint'].shapes.append(div.model_copy(deep=True))
                 m_for_ir['shape_styles'].setdefault(
@@ -447,13 +450,21 @@ def _run_stage6_synthesize_ir(
                 if div.parent_id:
                     m_for_ir['parent_of'][div.id] = div.parent_id
 
-    return _compatible_stage(fn)(
+    result = _compatible_stage(fn)(
         source_path=source_path, source_sha256=source_sha256,
         image_size=image_size, target_size=image_size, measured=m_for_ir,
-        bg_result=bg_result, extracted_assets=asset_bundle.assets,
-        asset_bundle=asset_bundle, ocr_lines=ocr_lines, layout_data=layout_data,
+        bg_result=bg_result, extracted_assets=working_bundle.assets,
+        asset_bundle=working_bundle, ocr_lines=ocr_lines, layout_data=layout_data,
         out_dir=out_dir, output_ir_path=out_dir / ir_filename,
     )
+
+    # Publish ownership only after successful emission at this explicit stage boundary.
+    effective = sorted(resolve_effective_suppressed_text_ids(m_for_ir, working_bundle, result[0]))
+    working_bundle.suppressed_text_ids = effective
+    asset_bundle.suppressed_text_ids = list(effective)
+    measured['suppressed_text_ids'] = list(effective)
+    measured['_asset_bundle'] = working_bundle
+    return result
 
 
 def _decode_zip_name(info: zipfile.ZipInfo) -> str:

@@ -1,6 +1,7 @@
 """Phase 5A deterministic regional quality gate & Phase 5C atomic disjoint PatchGroup rollback."""
 
 from __future__ import annotations
+from ..core.suppression import resolve_effective_suppressed_text_ids
 from . import gate_checks as _helpers_gate_checks
 
 from ..core.lineage import EntityLineage
@@ -24,6 +25,7 @@ def _unpack_state(state: dict) -> tuple[dict, AssetBundle, dict | None, dict | N
     bundle = normalize_asset_bundle(state.get('asset_bundle') or state.get('extracted_assets'), measured)
     bg_result = state.get('bg_result')
     ir = state.get('ir')
+    bundle.suppressed_text_ids = sorted(resolve_effective_suppressed_text_ids(measured, bundle, ir))
     wdir = Path(state['work_dir']) if state.get('work_dir') is not None else None
     return measured, bundle, bg_result, ir, wdir
 
@@ -31,7 +33,7 @@ def _collect_object_inventory(measured: dict, bundle: AssetBundle) -> dict[str, 
     bp: NativeSlideBlueprint = measured['blueprint']
     styles: dict[str, dict] = measured.get('shape_styles') or {}
     sup_s = set(bundle.suppressed_shape_ids) | set(bundle.preserved_shell_shape_ids)
-    sup_t = set(bundle.suppressed_text_ids)
+    sup_t = resolve_effective_suppressed_text_ids(measured, bundle)
     inv: dict[str, dict] = {}
 
     for s in bp.shapes:

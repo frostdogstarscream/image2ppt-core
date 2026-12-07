@@ -35,7 +35,10 @@ def _smooth_fill_components(
         ring = (cv2.dilate(hole.astype(np.uint8), np.ones((25, 25), np.uint8)) > 0) & ~unknown
         if ring.sum() < 24 or np.percentile(gradient[ring], 95) > 3.5:
             continue
-        coefficients, mae, p95 = fit_planar_rgb(work_rgb, ring)
+        try:
+            coefficients, mae, p95 = fit_planar_rgb(work_rgb, ring, require_full_rank=True)
+        except ValueError:
+            continue
         if mae > 1.5 or p95 > 4.0:
             continue
         work[hole] = render_planar_rgb(coefficients, work.shape[:2])[hole]
@@ -65,7 +68,10 @@ def _fit_band_plane_rgb(
     bw = max(1, band_x1 - band_x0)
     mask = np.zeros(work_f32.shape[:2], bool)
     mask[ry, rx] = True
-    coefficients, _, _ = fit_planar_rgb(work_f32, mask)
+    try:
+        coefficients, _, _ = fit_planar_rgb(work_f32, mask, require_full_rank=True)
+    except ValueError:
+        return None
     gy, gx = np.mgrid[band_y0:band_y1, band_x0:band_x1]
     return render_planar_rgb(coefficients, (gy, gx)).astype(np.float32)
 

@@ -1049,6 +1049,7 @@ def test_chart_claim_source_changes_only_for_explicit_revision(monkeypatch, expl
 
 
 def test_cavity_unsuppression_preserves_both_input_bundles(tmp_path):
+    from copy import deepcopy
     from product.native_synthesis.contracts import AssetBundle
     source = tmp_path/'source.png'; Image.new('RGB', (300, 200), 'white').save(source)
     ring = tmp_path/'ring.png'; Image.new('RGBA', (100, 100), (0, 0, 0, 0)).save(ring)
@@ -1056,10 +1057,19 @@ def test_cavity_unsuppression_preserves_both_input_bundles(tmp_path):
     bundle = AssetBundle(assets=[asset], suppressed_text_ids=['label'])
     other = bundle.model_copy(deep=True)
     measured = dict(blueprint=NativeSlideBlueprint(), text_nodes=[node('label', 'Inside', [20, 40, 10, 10], 12)], shape_styles={}, parent_of={}, host_of={}, _asset_bundle=other)
+    before = deepcopy(measured)
     ir, _ = synthesize_slide_ir(source, hashlib.sha256(source.read_bytes()).hexdigest(), (300, 200), (300, 200), measured, {'color': 'FFFFFF'}, asset_bundle=bundle, out_dir=tmp_path)
     assert any(n['id']=='label' for n in ir['nodes'])
     assert bundle.suppressed_text_ids == other.suppressed_text_ids == ['label']
     assert 'suppressed_text_ids' not in measured
+    assert measured == before
+    from product.native_synthesis.core.suppression import resolve_effective_suppressed_text_ids
+    from product.native_synthesis.review.gate_checks import compute_sibling_overlaps
+    assert resolve_effective_suppressed_text_ids(measured, bundle, ir) == set()
+    peer = dict(measured['text_nodes'][0], id='peer')
+    review_state = dict(measured, text_nodes=[*measured['text_nodes'], peer])
+    review_ir = dict(ir, nodes=[*ir['nodes'], dict(next(n for n in ir['nodes'] if n['id']=='label'), id='peer')])
+    assert any(hit['kind'] == 'sibling_text_overlap' for hit in compute_sibling_overlaps(review_state, bundle, ir=review_ir))
 
 
 def test_duplicate_childless_shapes_do_not_occlude_text(tmp_path):
