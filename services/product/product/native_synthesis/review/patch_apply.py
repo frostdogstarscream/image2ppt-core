@@ -125,7 +125,7 @@ def apply_refinement_patch(
     overlapping_ids: set[str] = {oid for ov in pre_overlaps for oid in ov['ids']}
     orig_tn_by_id = {str(t['id']): t for t in base_state.get('text_nodes', [])}
     locked_fields: dict[str, set[str]] = {
-        k: set(v) for k, v in (base_state.get('locked_fields') or {}).items()
+        k: set(v) for k, v in (base_state.get('_locked_fields') or base_state.get('locked_fields') or {}).items()
     }
     any_effective_change = False
     def _lock(oid: str, *fnames: str) -> None:
@@ -704,7 +704,7 @@ def apply_refinement_patch(
                 ]
             else:
                 tn['text'] = new_txt
-    updated['locked_fields'] = locked_fields
+    updated['_locked_fields'] = updated['locked_fields'] = locked_fields
     if base_state.get('_calibrated_tables'):
         updated['_calibrated_tables'] = copy.deepcopy(base_state['_calibrated_tables'])
     if 'source_panel_ids' in base_state:

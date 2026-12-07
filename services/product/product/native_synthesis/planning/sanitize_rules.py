@@ -41,6 +41,8 @@ def _is_valid_ocr_typo_fix(raw_text: str, new_text: str, *, score: float = 0.0) 
     r_nums = re.findall(r'[\d%‰]+', r)
     n_nums = re.findall(r'[\d%‰]+', n)
     # Permit stripping a single glued vertical-bar misread digit ('1'/'I' prefix on '103' or suffix on '021')
+    if r_nums != n_nums and not (re.fullmatch(r'0[1-9]', n) and r in ('1' + n, n + '1')):
+        return False
     if len(r) == len(n) + 1 and (r[1:] == n and r[0] in '1Il|丨｜' or r[:-1] == n and r[-1] in '1Il|丨｜'):
         return True
     if r_nums != n_nums:
@@ -490,6 +492,24 @@ def _rescue_visual_surfaces(_uniq, anchor_by_id, bp, fg_ink_mask, h, local_ocr_l
                     and s.bbox[3] >= 0.55 * ban.bbox[3]
                     and _inter_area(s.bbox, ban.bbox) >= 0.85 * s_area_c
                 ):
+                    from ..cv_anchors import rgb_to_lab
+                    colors = np.array([[list(bytes.fromhex(s.fill_color)), list(bytes.fromhex(ban.fill_color))]], dtype=np.uint8)
+                    labs = rgb_to_lab(colors)[0]
+                    if float(delta_e_cie2000(labs[0], labs[1])) >= 4.5:
+                        continue
+                    if src_rgb is not None:
+                        sx, sy, sw, sh = map(int, s.bbox)
+                        bx, by, bw, bh = map(int, ban.bbox)
+                        inside = src_rgb[max(0, sy):max(0, sy + sh), max(0, sx):max(0, sx + sw)]
+                        border = src_rgb[max(0, by):max(0, by + bh), max(0, bx):max(0, bx + bw)]
+                        if inside.size and border.size:
+                            ring = np.ones(border.shape[:2], bool)
+                            ring[max(0, sy-by):max(0, sy+sh-by), max(0, sx-bx):max(0, sx+sw-bx)] = False
+                            if ring.any():
+                                samples = np.array([[np.median(inside.reshape(-1, 3), axis=0), np.median(border[ring], axis=0)]], dtype=np.uint8)
+                                sampled = rgb_to_lab(samples)[0]
+                                if float(delta_e_cie2000(sampled[0], sampled[1])) >= 4.5:
+                                    continue
                     collapse_map[s.id] = ban.id
                     break
         if collapse_map:

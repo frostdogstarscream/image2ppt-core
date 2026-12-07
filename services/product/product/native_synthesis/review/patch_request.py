@@ -190,7 +190,7 @@ def request_one_shot_patch(
     except Exception as exc:
         rec = {'status': 'FAILED', 'error': format_vlm_error(exc)}
         write(receipt, rec)
-        return RefinementPatch(verdict='PASS', notes=[f'review_skipped:{rec["error"]}']), rec
+        return RefinementPatch(verdict='PASS', notes=[f'crop_review_error:{rec["error"]}']), rec
 
 
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_osr_ns"]

@@ -43,7 +43,7 @@ def _deoverlap_sibling_texts(
             return
         max_y1 = bottom - 1.0
         n_lines = max(1, len(str(tn.get('text') or '').splitlines()))
-        min_h = min(float(tn['bbox'][3]), max(16.0, float(tn['font']['size_pt']) * 1.42 * n_lines + 4.0))
+        min_h = min(float(tn['bbox'][3]), max(16.0, float(tn.get('line_spacing_pt') or float(tn['font']['size_pt']) * 1.42) * PX_PER_PT * n_lines + 4.0))
         if tn['bbox'][1] + tn['bbox'][3] > max_y1:
             if max_y1 - tn['bbox'][1] >= min_h:
                 tn['bbox'][3] = round(max_y1 - tn['bbox'][1], 2)
@@ -74,7 +74,7 @@ def _deoverlap_sibling_texts(
         a = ordered[i]
         ax, ay, aw, ah = [float(v) for v in a['bbox']]
         a_lines = max(1, len(a['text'].splitlines()))
-        tight_ah = round(min(ah, max(16.0, a['font']['size_pt'] * 1.48 * a_lines + 4.0)), 2)
+        tight_ah = round(min(ah, max(16.0, float(a.get('line_spacing_pt') or a['font']['size_pt'] * 1.48) * PX_PER_PT * a_lines + 4.0)), 2)
         for j in range(i + 1, len(ordered)):
             b = ordered[j]
             bx, by, bw, bh = [float(v) for v in b['bbox']]
@@ -212,7 +212,7 @@ def _strip_glued_cjk_icon_prefixes(
     photo_boxes: list[list[float]] | None = None,
     locked_fields: dict[str, set[str]] | None = None,
 ) -> None:
-    """Strip single leading CJK char erroneously read by OCR over an adjacent icon."""
+    """Strip non-word symbol prefixes with icon overlap; preserve CJK characters."""
     icons = [a for a in extracted_assets if a.get('asset_kind') in ('icon', 'vector_icon')]
     if not icons:
         return
@@ -226,14 +226,12 @@ def _strip_glued_cjk_icon_prefixes(
         if '\n' in txt or len(txt) < 4:
             continue
         ch0 = txt[0]
-        if not ('\u4e00' <= ch0 <= '\u9fff'):
+        if ch0 not in '⊕⊗□■○●':
             continue
         src_bb = tn.get('source_text_bbox') or tn['bbox']
         # A modeled icon on a photo label can itself be transcribed as the first glyph.
         # Preserve continuous prose elsewhere, even when a provisional icon box drifts over it.
         on_photo = any(_center_in(src_bb, pb) for pb in (photo_boxes or ()))
-        if '\u4e00' <= txt[1] <= '\u9fff' and not on_photo:
-            continue
         sz = float((tn.get('font') or {}).get('size_pt') or 14.0)
         char_px_est = max(14.0, PX_PER_PT * sz)
         if len(txt) <= 5 and float(src_bb[2]) > (len(txt) + 0.75) * char_px_est:
@@ -682,7 +680,7 @@ def _finalize_layout(
                       and sh.bbox[2] <= 0.75 * slide_size[0]
                       and sh.bbox[0] < tx + min(20.0, 0.25 * tw) < sh.bbox[0] + sh.bbox[2]
                       and sh.bbox[1] < ty + 0.5 * th < sh.bbox[1] + sh.bbox[3]]
-        if not candidates or tn.get('cross_card_spanning'):
+        if not candidates or tn.get('_cross_card_spanning'):
             continue
         source_box = tn.get('source_text_bbox', tn['bbox'])
         source_area = max(1.0, source_box[2] * source_box[3])

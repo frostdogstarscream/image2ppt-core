@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import numpy as np
 from PIL import Image
+from .overflow_recovery import collision_progress
 from ...materialize import write
 from .. import pipeline as _pipeline_ns
 from .. import style_measure as _style_measure_mod
@@ -19,6 +20,9 @@ def _verify_calibrated_text(page, original, candidate, changes, before_lines, af
     original_nodes = {n['id']: n for n in page['ir']['nodes'] if n['type'] == 'text'}
     proposed_nodes = {**original_nodes, **changes}
     expected_rows = {key: len(lines) for key, lines in before_lines.items()}
+    intended_rows = {key: max(1, len([line for line in node.get('text', '').splitlines() if line.strip()])) for key, node in original_nodes.items()}
+    unwrapped = {key for key in intended_rows if intended_rows[key] <= len(after_lines.get(key, [])) < len(before_lines.get(key, []))}
+    expected_rows.update({key: intended_rows[key] for key in unwrapped})
     regressions = _office_text_regressions(original_nodes, proposed_nodes, before_lines, after_lines, expected_rows)
     old_spill = _office_card_overflows(page['measured'], before_lines, page.get('anchor_pack'))
     new_spill = _office_card_overflows(page['measured'], after_lines, page.get('anchor_pack'))
@@ -162,6 +166,7 @@ def _verify_calibrated_text(page, original, candidate, changes, before_lines, af
                 return True
         return False
 
+    collision_improvements = set()
     for key, node in changes.items():
         if node['type'] == 'table':
             cells = [f'{key}[{ri},{ci}]' for ri, row in enumerate(node['rows'], 1)
@@ -177,7 +182,7 @@ def _verify_calibrated_text(page, original, candidate, changes, before_lines, af
             if local_error(after_error, table_boxes) >= local_error(before_error, table_boxes):
                 rejected.add(key)
             continue
-        if (key in regressions or not after_lines.get(key) or len(after_lines[key]) != len(before_lines[key])
+        if (key in regressions or not after_lines.get(key) or (key not in unwrapped and len(after_lines[key]) != len(before_lines[key]))
                 or new_spill.get(key, 0) > old_spill.get(key, 0) + 1):
             rejected.add(key)
             continue
@@ -193,10 +198,13 @@ def _verify_calibrated_text(page, original, candidate, changes, before_lines, af
                 if overlap > previous + .10:
                     rejected.add(key)
                     break
-        boxes = [node['source_text_bbox'], *before_lines[key], *after_lines[key]]
-        if local_error(after_error, boxes) >= local_error(before_error, boxes):
+        safe, less_collision, peer_boxes = collision_progress(key, before_lines, after_lines)
+        if safe and less_collision:
+            collision_improvements.add(key)
+        boxes = [node['source_text_bbox'], *before_lines[key], *after_lines[key], *peer_boxes]
+        if not safe or (not less_collision and key not in unwrapped and local_error(after_error, boxes) >= local_error(before_error, boxes)):
             rejected.add(key)
-    if not rejected and after_error.sum() > before_error.sum():
+    if not rejected and not unwrapped and not collision_improvements and after_error.sum() > before_error.sum():
         return set(changes)
     return rejected
 

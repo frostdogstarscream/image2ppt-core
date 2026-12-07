@@ -35,13 +35,17 @@ def clone_measured_state(measured: dict) -> dict:
                 discovered_dividers=[d.model_copy(deep=True) for d in v.discovered_dividers],
             )
         elif k == 'extracted_assets' and isinstance(v, list):
-            out[k] = [_clone_asset_record(a) if isinstance(a, dict) else copy.deepcopy(v) for a in v]
+            out[k] = [_clone_asset_record(a) if isinstance(a, dict) else copy.deepcopy(a) for a in v]
         elif hasattr(v, 'model_copy'):
             out[k] = v.model_copy(deep=True)
         elif isinstance(v, np.ndarray):
             out[k] = v
         else:
             out[k] = copy.deepcopy(v)
+    locks = measured.get('_locked_fields') or measured.get('locked_fields')
+    if locks is not None:
+        out['_locked_fields'] = copy.deepcopy(locks)
+        out['locked_fields'] = out['_locked_fields']
     return out
 
 def normalize_asset_bundle(

@@ -37,8 +37,9 @@ def _extract_asset_pixels(
     limits, matting_mod, peer_slot, photo_boxes, png_path, quality_by_id, raw_discovered_dividers,
     re_mode, rel_asset_path, shape_recon_suspect, sibling_boxes, sibling_limits, source_bboxes,
     source_lab, source_rgb, suppressed_shape_ids, text_excl, text_free_surface, va, vector_shapes, w_img,
-    work_bp, work_parent_of, work_styles, x0, x1, y0
+    work_bp, work_parent_of, work_styles, x0, x1, y0, shape_suppression_owner=None
 ):
+    shape_suppression_owner = {} if shape_suppression_owner is None else shape_suppression_owner
     if va.asset_kind == 'embedded_ui':
         rgba = _extract_embedded_ui(crop)
         Image.fromarray(rgba).save(png_path)
@@ -552,6 +553,7 @@ def _extract_asset_pixels(
                     Image.fromarray(rgba_fb).save(png_path)
                     if p_sh.id not in suppressed_shape_ids:
                         suppressed_shape_ids.append(p_sh.id)
+                    shape_suppression_owner[p_sh.id] = va.id
                     handled_shape_widgets.add(p_sh.id)
                     _suppress_icon_duplicate_texts([float(fx), float(fy), float(fw), float(fh)], va.id)
                     extracted_icon_boxes.append([float(fx), float(fy), float(fw), float(fh)])

@@ -12,7 +12,7 @@ import math
 import numpy as np
 import re
 
-_ICON_MISREAD_PREFIX_CHARS = frozenset('小盘盒图圆口回田品器目日⊕⊗□■○●')
+_ICON_MISREAD_PREFIX_CHARS = frozenset('⊕⊗□■○●')
 
 _OPEN_BRACKETS = set('（(')
 
@@ -173,7 +173,7 @@ def _detect_intrinsic_hint(src_lab: np.ndarray, clean_bbox: Sequence[float], tex
     ring_std_L = float(np.std(ring_pts[:, 0]))
     ring_iqr_L = float(np.percentile(ring_pts[:, 0], 85) - np.percentile(ring_pts[:, 0], 15))
     # Tiny < 17px architectural facade plaque inside non-uniform region
-    if ch < 17 and (ring_std_L >= 4.5 or ring_iqr_L >= 6.0):
+    if ch < 17 * min(w, h) / 1080.0 and ring_std_L >= 12.0:
         return True
     # High-texture unbacked photo/scenery plaque where surrounding ring is chaotic photo texture
     if ring_std_L >= 20.0 and ring_iqr_L >= 28.0 and len(text.strip()) <= 5 and ch <= 48:
@@ -430,11 +430,10 @@ def clean_ocr_lines(
                         sub_left = runs[1][0]
                         rem_w_bar = cw - runs[1][0]
                         allow_digit_lead_strip = (
-                            len(new_text) >= 3 and new_text[0] == '1' and new_text[1] == '0' and new_text[2].isdigit()
-                        ) or (
-                            len(new_text) >= 2 and rem_w_bar <= _estimate_char_em(new_text[1:]) * (0.88 * ch) + 4.0
+                            re.fullmatch(r'10[1-9]', new_text) is not None
+                            and color_de >= 14.0 and gap01 >= max(5, round(0.35 * ch))
                         )
-                        if len(new_text) >= 2 and new_text[0] in _BAR_LEAD_CHARS and (
+                        if len(new_text) >= 2 and new_text[0] in _BAR_LEAD_CHARS and (new_text[0] != '1' or allow_digit_lead_strip) and (
                             (not new_text[1].isdigit()) or allow_digit_lead_strip
                         ):
                             # Protect real '1. 标题' / 'IP形象' unless bar color contrast is genuinely distinct (color_de >= 12) or leading 10x index
@@ -482,7 +481,7 @@ def clean_ocr_lines(
                             has_space_prefix = (
                                 len(new_text) >= 3
                                 and new_text[1] == ' '
-                                and not new_text[0].isascii()
+                                and new_text[0] in _ICON_MISREAD_PREFIX_CHARS
                                 and new_text[2] not in ':：'
                                 and not new_text[2].isdigit()
                                 and 0.45 <= ic_aspect <= 1.85
@@ -490,7 +489,7 @@ def clean_ocr_lines(
                             ic_box_abs = [float(x0 + ic_x0_rel), float(y0 + int(ic_ys[0])), float(ic_w), float(max(8, ic_h))]
                             has_colored_icon_prefix = (
                                 len(new_text) >= 4
-                                and not new_text[0].isascii()
+                                and new_text[0] in _ICON_MISREAD_PREFIX_CHARS
                                 and 0.45 <= ic_aspect <= 1.85
                                 and ic_tx_de >= 15.0
                                 and best_gap_w >= max(6, round(0.24 * ch))

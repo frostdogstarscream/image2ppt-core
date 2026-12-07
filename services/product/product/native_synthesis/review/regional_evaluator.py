@@ -460,8 +460,8 @@ def evaluate_regional_gate(
             for onm in pev.get('occluded_text_names') or []:
                 if onm not in ev_info['occluded_text_names']:
                     ev_info['occluded_text_names'].append(onm)
-        except Exception:
-            pass
+        except Exception as exc:
+            ev_info['inspect_pptx_error'] = str(exc)
 
     layout = _legacy_ns._native_layout_conflicts(solved_measured, ir, office_text_lines)
     ev_info.update(layout)
@@ -515,6 +515,7 @@ def evaluate_regional_gate(
         r.region_id = f'reg-{idx_r:03d}'
 
     checks = {
+        'inspect_pptx_error': ev_info.get('inspect_pptx_error'),
         'global_mae': round(global_mae, 3),
         'high_object_error_count': high_obj_error_count,
         'high_tile_error_count': tile_failures,

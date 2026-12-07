@@ -26,6 +26,7 @@ from .icon_cutout import _annular_cutout
 from .post_alignment import _build_decoupled_text_excl
 from .sphere_disc_icons import _container_inner_mask
 from .photo_clean import _discover_photo_white_icons_readonly
+from .text_fence import claimed_text_fence_mask, icon_fence, fence_extracted_icons
 from .widget_solid_core import _expand_asset_bbox_outward_cc
 from .extractor_helpers import _extract_asset_pixels
 from .photo_clean import _homologous_row_slots
@@ -213,8 +214,10 @@ def extract_visual_assets(
     inactive_shapes = shells | set((measured or {}).get('suppressed_shape_ids', ())) | {pid for pid, p in patch_by_id.items() if p.re_extract_mode == 'drop'}
     icon_blueprint = work_bp.model_copy(update={'shapes': [s for s in work_bp.shapes if s.id not in inactive_shapes]})
     icon_shapes = {s.id: s for s in icon_blueprint.shapes}
+    shape_suppression_owner: dict[str, str] = {}
     suppressed_shape_ids: list[str] = []
     suppressed_text_ids: list[str] = []
+    claimed_fence = claimed_text_fence_mask(h_img, w_img, work_bp, measured, anchor_pack, merged_masks, (measured or {}).get('suppressed_text_ids', []))
     raw_discovered_dividers: list[tuple[list[float], str | None]] = []
     quality_by_id: dict[str, dict] = {}
     matting_mod = None
@@ -498,7 +501,7 @@ def extract_visual_assets(
                     source_lab,
                     base_box,
                     asset_kind='icon',
-                    text_excl=text_excl,
+                    text_excl=icon_fence(claimed_fence, seed),
                     container_excl=cont_rim_excl,
                     pad_px_override=pad_ovr,
                     **limits,
@@ -539,6 +542,7 @@ def extract_visual_assets(
             sibling_boxes=sibling_boxes if va.asset_kind == 'icon' else None, sibling_limits=sibling_limits
             if va.asset_kind == 'icon' else None, source_bboxes=source_bboxes, source_lab=source_lab,
             source_rgb=source_rgb, suppressed_shape_ids=suppressed_shape_ids, text_excl=text_excl,
+            shape_suppression_owner=shape_suppression_owner,
             text_free_surface=text_free_surface, va=va, vector_shapes=vector_shapes, w_img=w_img,
             work_bp=work_bp, work_parent_of=work_parent_of, work_styles=work_styles, x0=x0, x1=x1, y0=y0,
         )
@@ -613,6 +617,7 @@ def extract_visual_assets(
             png_s = save_dir / f'{aid_s}.png'
             Image.fromarray(rgba_s).save(png_s)
             suppressed_shape_ids.append(sh.id)
+            shape_suppression_owner[sh.id] = aid_s
             _suppress_icon_duplicate_texts([float(fx_s), float(fy_s), float(fw_s), float(fh_s)], aid_s)
             quality_by_id[aid_s] = {**sc_m, 'mode': 'standalone_shape_solid_fallback', 'replaced_shape_id': sh.id}
             extracted_assets.append({
@@ -649,6 +654,7 @@ def extract_visual_assets(
                 stroke_color='FFFFFF',
                 stroke_width_pt=1.5,
             ))
+    fence_extracted_icons(extracted_assets, icon_seeds, claimed_fence, save_dir)
     # CC extraction can grow an initially correct seed into a neighbouring panel.
     # Compare the actual alpha extents against the other instances before publishing.
     if not icons_finalized:
@@ -659,6 +665,7 @@ def extract_visual_assets(
         if aid in vec_results:
             emit_recovered(aid, 'icon', vec_results[aid], parent_id=work_parent_of.get(shape.id))
             suppressed_shape_ids.append(shape.id)
+            shape_suppression_owner[shape.id] = aid
             shells.discard(shape.id)
     safe_assets = []
     for asset in extracted_assets:
@@ -709,7 +716,7 @@ def extract_visual_assets(
             asset['sha256'] = digest(file)
         safe_assets.append(asset)
     dropped_ids = {a['id'] for a in extracted_assets} - {a['id'] for a in safe_assets}
-    suppressed_shape_ids = [sid for sid in suppressed_shape_ids if 'shell_' + sid not in dropped_ids and 'va_solid_' + sid not in dropped_ids]
+    suppressed_shape_ids = [sid for sid in suppressed_shape_ids if shape_suppression_owner.get(sid) not in dropped_ids and 'shell_' + sid not in dropped_ids and 'va_solid_' + sid not in dropped_ids]
     shells.update(sid for sid in initial_shells if 'shell_' + sid in dropped_ids)
     suppressed_text_ids = [tid for tid in suppressed_text_ids if tid in initial_suppressed_text_ids or not icon_text_owners.get(tid) or not icon_text_owners[tid].issubset(dropped_ids)]
     extracted_assets = safe_assets

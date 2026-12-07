@@ -6,6 +6,7 @@ from copy import deepcopy
 
 import cv2
 import numpy as np
+from .overflow_recovery import recover_overflow
 
 
 def center_locked_text_ids(measured):
@@ -224,7 +225,13 @@ def propose_text_calibration(source_rgb, office_rgb, ir, office_lines):
         if node.get('type') != 'text' or not node.get('text') or not node.get('source_text_bbox'):
             continue
         rows = _observed_rows(layouts.get(node['id']))
-        if not rows or len(rows) != len(node['text'].splitlines()):
+        if not rows:
+            continue
+        recovery = recover_overflow(node, rows, layouts, ir.get('nodes', []), source_rgb.shape, _observed_rows)
+        if recovery is not None:
+            proposed[node['id']] = recovery
+            continue
+        if len(rows) != len(node['text'].splitlines()):
             continue
         try:
             color = np.array(list(bytes.fromhex(node['color'])), dtype=float)

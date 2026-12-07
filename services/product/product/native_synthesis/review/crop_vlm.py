@@ -448,7 +448,7 @@ def request_crop_refinement_patches(
         err = format_vlm_error(exc)
         rec = {'status': 'FAILED', 'error': err, 'clusters': [c['cluster_id'] for c in cluster_contexts]}
         write(receipt_file, rec)
-        return CropRefinementPatch(verdict='PASS', notes=[f'crop_review_skipped:{err}']), rec
+        return CropRefinementPatch(verdict='PASS', notes=[f'crop_review_error:{err}']), rec
 
 
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]

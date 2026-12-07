@@ -206,7 +206,7 @@ def extract_blueprint(
     receipt_file = cache_root / f'blueprint-{cache_key[:16]}.json'
     if receipt_file.is_file():
         saved = json.loads(receipt_file.read_text('utf-8'))
-        if saved.get('status') in ('READY', 'FALLBACK_DETERMINISTIC') and saved.get('blueprint'):
+        if saved.get('status') == 'READY' and saved.get('blueprint'):
             raw_bp = NativeSlideBlueprint.model_validate(_unwrap_blueprint_payload(saved['blueprint']))
             if not (slide_has_content and _is_empty_blueprint(raw_bp)):
                 return sanitize_blueprint(raw_bp, raw_ocr_lines, (w, h), src_rgb=src_rgb, anchor_pack=anchor_pack, masks=anchor_masks), saved

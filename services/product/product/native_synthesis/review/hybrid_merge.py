@@ -375,7 +375,8 @@ def verify_and_merge_patch_groups(
             and Path(pass1_pptx_path).is_file() and Path(pass2_pptx_path).is_file()):
         try:
             pev1 = inspect_pptx(pass1_pptx_path, (w, h), slide=slide, source=src_rgb).get('exploded_view', {})
-        except Exception:
+        except Exception as exc:
+            ev1['inspect_pptx_error'] = str(exc)
             pev1 = None
     if pass2_pptx_path is not None and Path(pass2_pptx_path).is_file():
         try:
@@ -396,8 +397,8 @@ def verify_and_merge_patch_groups(
             for onm in pev2.get('occluded_text_names') or []:
                 if onm not in ev2['occluded_text_names']:
                     ev2['occluded_text_names'].append(onm)
-        except Exception:
-            pass
+        except Exception as exc:
+            ev2['inspect_pptx_error'] = str(exc)
 
     src_lab = rgb_to_lab(src_rgb)
     r1_lab = rgb_to_lab(r1)
@@ -691,6 +692,7 @@ def verify_and_merge_patch_groups(
         'any_rejected': len(rejected_groups) > 0,
         'merged_state': merged_state,
         'patch_groups': evaluated,
+        'checks': {'inspect_pptx_error': [ev.get('inspect_pptx_error') for ev in (ev1, ev2) if ev.get('inspect_pptx_error')]},
     }
 
 

@@ -128,7 +128,8 @@ def _pick_fonts(fonts_manifest: dict | None) -> tuple[str, str]:
 def _is_locked(locked_fields: dict[str, set[str]] | None, obj_id: str, field: str) -> bool:
     if not locked_fields:
         return False
-    return field in (locked_fields.get(obj_id) or set())
+    aliases = {'size_pt', 'font_size'} if field in ('size_pt', 'font_size') else {field}
+    return bool(aliases.intersection(locked_fields.get(obj_id) or set()))
 
 
 def _enforce_square_bbox(box: Sequence[float], w_img: int, h_img: int) -> list[float]:
