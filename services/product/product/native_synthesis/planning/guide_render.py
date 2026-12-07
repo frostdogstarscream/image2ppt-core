@@ -145,7 +145,7 @@ def _compact_ocr_context(ocr_lines: list[dict]) -> list[dict]:
     ]
 
 def _compact_anchor_pack_context(anchor_pack: CVAnchorPack) -> dict:
-    return {
+    context = {
         'theme_palette': anchor_pack.theme.model_dump(),
         'cv_anchors': [
             {
@@ -174,6 +174,13 @@ def _compact_anchor_pack_context(anchor_pack: CVAnchorPack) -> dict:
             for ln in anchor_pack.ocr_lines
         ],
     }
+    for entries in (context['cv_anchors'], context['ocr_lines']):
+        for entry in entries:
+            for name in list(entry):
+                if entry[name] is None or entry[name] is False:
+                    del entry[name]
+    return context
+
 
 def _load_static_master_mask(
     anchor_pack: CVAnchorPack | None,
@@ -250,3 +257,5 @@ Strict anchor-indexed decomposition rules:
    - STRICT BAN ON EMOJIS & DOUBLE BADGE EMISSION:
      * NEVER emit Unicode emojis or pictographs in `explicit_text` or `ocr_corrections`! Graphic symbols inside badges/buttons MUST be `VisualAssetSpec(asset_kind="icon")`, never emoji characters.
      * On any `circle_badge` or icon pad, emit EITHER `VisualAssetSpec(asset_kind="icon")` (for graphic icons or stylized emblems) OR `TextBlockSpec(role="badge_symbol")` (for plain alphanumeric sequence labels), NEVER both on the same badge!"""
+
+BLUEPRINT_SYSTEM_PROMPT += "\n6. COMPACT JSON: Omit all null, false-default, and empty-list fields (e.g. explicit_text, ocr_correction, parent_id, host_id, grid_group, secondary_color, stroke_color when unused) to prevent token truncation on dense slides."

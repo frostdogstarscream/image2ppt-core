@@ -5,6 +5,7 @@ from ...parallel_store import key
 from ...runtime.provider import format_vlm_error
 from ..contracts import BackgroundSpec, CVAnchorPack, NativeShapeSpec, NativeSlideBlueprint, TextBlockSpec, VisualAssetSpec, _unwrap_blueprint_dict
 from ..core.geometry import clip_box_preserve_size as _clip_box
+from ..core.geometry import inter_area as _inter_area
 from ..cv_anchors import build_cv_anchor_pack
 from ..planning.blueprint_sanitize import sanitize_blueprint
 from ..planning.guide_render import _compact_anchor_pack_context
@@ -59,6 +60,13 @@ def _build_deterministic_fallback_blueprint(anchor_pack: CVAnchorPack, w: int, h
         p_ph = photo_aid_to_id.get(a.parent_anchor_id or '')
         if a.id.startswith('c'):
             cat = a.category_hint
+            if cat != 'divider_line' and min(bb[2], bb[3]) < 14.0:
+                continue
+            if (cat in ('container', 'pill_or_banner', 'accent_bar') and bb[3] <= 22.0
+                    and a.boundary_de2000 < 12.0 and (a.ocr_line_count >= 1 or any(
+                        not ln.suspect_icon_ocr and _inter_area(bb, ln.clean_bbox) >= 0.40 * bb[2] * bb[3]
+                        for ln in anchor_pack.ocr_lines))):
+                continue
             geom = a.geometry_hint if a.geometry_hint in valid_geoms else 'roundRect'
             if cat == 'divider_line':
                 role, geom, fmode = 'divider_line', 'line', 'none'
@@ -102,6 +110,11 @@ def _build_deterministic_fallback_blueprint(anchor_pack: CVAnchorPack, w: int, h
                 grid_group=a.cv_grid_group,
             ))
 
+    kept = {shape.id for shape in shapes}
+    shape_aid_to_id = {aid: sid for aid, sid in shape_aid_to_id.items() if sid in kept}
+    for item in [*shapes, *visual_assets]:
+        if item.parent_id and item.parent_id.startswith('sh_') and item.parent_id not in kept:
+            item.parent_id = None
     text_blocks: list[TextBlockSpec] = []
     for idx_t, ln in enumerate(anchor_pack.ocr_lines, 1):
         if ln.suspect_icon_ocr or ln.intrinsic_hint or not ln.text.strip():
@@ -124,6 +137,12 @@ def _build_deterministic_fallback_blueprint(anchor_pack: CVAnchorPack, w: int, h
         visual_assets=visual_assets[:120],
         text_blocks=text_blocks[:180],
     )
+
+def _ask_blueprint(actor, prompt, context, images):
+    if 'max_tokens' in inspect.signature(actor.ask).parameters:
+        return actor.ask(prompt, context, images, NativeSlideBlueprint, max_tokens=32768)
+    return actor.ask(prompt, context, images, NativeSlideBlueprint)
+
 
 def extract_blueprint(
     source_path: str | Path,
@@ -178,7 +197,7 @@ def extract_blueprint(
     else:
         actor = actor_factory(job)
     cache_key = key({
-        'version': 'native-blueprint/v6',
+        'version': 'native-blueprint/v7',
         'model': actor.model,
         'source_sha256': src_sha,
         'anchor_pack_sha256': key(pack_ctx),
@@ -199,22 +218,25 @@ def extract_blueprint(
         **pack_ctx,
         'deck_style_hint': deck_style or {},
     }
+    last_error: str | None = None
     try:
         try:
-            raw_reply = actor.ask(BLUEPRINT_SYSTEM_PROMPT, context, [str(src_p), str(guide_path)], NativeSlideBlueprint)
+            raw_reply = _ask_blueprint(actor, BLUEPRINT_SYSTEM_PROMPT, context, [str(src_p), str(guide_path)])
             raw_bp = NativeSlideBlueprint.model_validate(_unwrap_blueprint_payload(raw_reply))
-        except Exception:
+        except Exception as exc:
+            last_error = format_vlm_error(exc)
             raw_bp = NativeSlideBlueprint()
         if slide_has_content and _is_empty_blueprint(raw_bp):
             retry_prompt = (
                 BLUEPRINT_SYSTEM_PROMPT
                 + '\nCRITICAL: Output top-level JSON keys `background`, `shapes`, `visual_assets`, `text_blocks` '
-                'directly (non-empty for visible slide elements); NEVER wrap under another root key.'
+                'directly (non-empty); omit ALL null/default/empty fields, group multi-line cells/paragraphs into single text_blocks, and keep JSON concise so it completes well within token limits.'
             )
             try:
-                raw_reply = actor.ask(retry_prompt, context, [str(src_p), str(guide_path)], NativeSlideBlueprint)
+                raw_reply = _ask_blueprint(actor, retry_prompt, context, [str(src_p), str(guide_path)])
                 raw_bp = NativeSlideBlueprint.model_validate(_unwrap_blueprint_payload(raw_reply))
-            except Exception:
+            except Exception as exc:
+                last_error = format_vlm_error(exc)
                 raw_bp = NativeSlideBlueprint()
 
         if slide_has_content and _is_empty_blueprint(raw_bp):
@@ -226,6 +248,8 @@ def extract_blueprint(
                 'source_sha256': src_sha,
                 'blueprint': fb_bp.model_dump(),
             }
+            if last_error:
+                record['error'] = last_error
             write(receipt_file, record)
             return sanitize_blueprint(fb_bp, raw_ocr_lines, (w, h), src_rgb=src_rgb, anchor_pack=anchor_pack, masks=anchor_masks), record
 

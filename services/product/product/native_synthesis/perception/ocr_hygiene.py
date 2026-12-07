@@ -570,3 +570,50 @@ def clean_ocr_lines(
         cdir.mkdir(parents=True, exist_ok=True)
 
     return cleaned_out, split_anchors, ink_masks
+
+
+DOCLAYOUT_TEXT_LABELS = frozenset({
+    'text', 'paragraph_title', 'doc_title', 'title', 'header', 'footer',
+    'caption', 'footnote', 'figure_title', 'abstract', 'reference', 'number',
+    'aside_text', 'formula_number', 'page_number',
+})
+
+
+def is_text_stroke_ghost_anchor(src_lab: np.ndarray, cbox: list[float],
+                                ink_mask: np.ndarray, ocr_lines: list[CleanedOCRLine],
+                                category: str, source_kind: str) -> bool:
+    """Reject OCR-sized strokes only when no distinct container surface exists."""
+    if category not in ('container', 'pill_or_banner', 'accent_bar'):
+        return False
+    if source_kind in ('master_chrome', 'ocr_split_bar') or not ocr_lines:
+        return False
+    height, width = src_lab.shape[:2]
+    x, y, bw, bh = cbox
+    x0, y0 = max(0, int(np.floor(x))), max(0, int(np.floor(y)))
+    x1, y1 = min(width, int(np.ceil(x + bw))), min(height, int(np.ceil(y + bh)))
+    if x1 <= x0 or y1 <= y0:
+        return False
+    coverage = np.zeros((y1 - y0, x1 - x0), dtype=bool)
+    max_line_h = 0.0
+    for line in ocr_lines:
+        if line.suspect_icon_ocr:
+            continue
+        lx, ly, lw, lh = line.clean_bbox
+        left, top = max(x0, int(np.floor(lx - 2))), max(y0, int(np.floor(ly - 2)))
+        right, bottom = min(x1, int(np.ceil(lx + lw + 2))), min(y1, int(np.ceil(ly + lh + 2)))
+        if right > left and bottom > top:
+            coverage[top-y0:bottom-y0, left-x0:right-x0] = True
+            max_line_h = max(max_line_h, lh)
+    if coverage.mean() < 0.40 or not (bh <= 24.0 or bh <= 1.65 * max_line_h):
+        return False
+    interior = ~ink_mask[y0:y1, x0:x1].astype(bool)
+    if interior.mean() < 0.12 or interior.sum() < 12:
+        return True
+    rx0, ry0, rx1, ry1 = max(0, x0-3), max(0, y0-3), min(width, x1+3), min(height, y1+3)
+    ring = ~ink_mask[ry0:ry1, rx0:rx1].astype(bool)
+    ring[y0-ry0:y1-ry0, x0-rx0:x1-rx0] = False
+    if not ring.any():
+        return False
+    inside_lab = np.median(src_lab[y0:y1, x0:x1][interior], axis=0)
+    outside_lab = np.median(src_lab[ry0:ry1, rx0:rx1][ring], axis=0)
+    return bool(delta_e_cie2000(inside_lab, outside_lab) < 10.0)

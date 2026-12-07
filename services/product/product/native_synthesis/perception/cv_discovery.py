@@ -1,5 +1,6 @@
 """perception / cv_discovery implementation."""
 from __future__ import annotations
+from .ocr_hygiene import DOCLAYOUT_TEXT_LABELS, is_text_stroke_ghost_anchor
 from ...config import current_config
 from ...materialize import write
 from ..contracts import CVAnchor, CVAnchorPack, CleanedOCRLine, ThemePaletteSpec
@@ -59,8 +60,6 @@ def dark_banner_surface_bbox(src_lab: np.ndarray, bbox: Sequence[float]) -> list
     first = int(np.median(top[supported]))
     last = int(np.median(bottom[supported]))
     aligned = supported & (abs(top - first) <= 1) & (abs(bottom - last) <= 1)
-    # Text may interrupt many columns. Require solid runs in other columns
-    # and the same two edges across the width, including the text columns.
     if aligned.mean() < .85 or (aligned & (dark.sum(axis=0) == bottom - top)).mean() < .30:
         return original
     measured = last - first
@@ -110,7 +109,6 @@ def _detect_corner_geometry(src_lab: np.ndarray, bbox: Sequence[float], excl: np
     ring_m[y0 - wy0:y1 - wy0, x0 - wx0:x1 - wx0] = False
     bg_lab = np.median(win[ring_m], axis=0) if int(ring_m.sum()) >= 12 else np.median(win[0, :], axis=0)
     fg = delta_e_cie2000(src_lab[y0:y1, x0:x1], bg_lab) >= 6.0
-    # Check circle/ellipse symmetry
     if 0.78 <= aspect <= 1.28 and min(cw, ch) <= 220:
         gy, gx = np.mgrid[0:ch, 0:cw]
         ell = (((gx - 0.5 * (cw - 1)) / max(1.0, 0.5 * cw)) ** 2 + ((gy - 0.5 * (ch - 1)) / max(1.0, 0.5 * ch)) ** 2) <= 1.0
@@ -119,11 +117,9 @@ def _detect_corner_geometry(src_lab: np.ndarray, bbox: Sequence[float], excl: np
         corners_empty = sum(not bool(fg[ry, rx]) for ry in (0, 1, ch - 2, ch - 1) for rx in (0, 1, cw - 2, cw - 1))
         if uni > 0 and (inter / float(uni)) >= 0.80 and corners_empty >= 10:
             return 'ellipse', None, None
-    # Check top-rounded vs bottom-flat (`round2SameRect` two-zone header)
     top_corner_bg = int((~fg[:min(6, ch // 3), :min(6, cw // 4)]).sum()) + int((~fg[:min(6, ch // 3), -min(6, cw // 4):]).sum())
     bot_corner_fg = int(fg[-min(4, ch // 4):, :min(6, cw // 4)].sum()) + int(fg[-min(4, ch // 4):, -min(6, cw // 4):].sum())
     if cw >= 80 and ch >= 24 and top_corner_bg >= 10 and bot_corner_fg >= max(16, int(0.80 * 2 * min(4, ch // 4) * min(6, cw // 4))):
-        # Verify horizontal seam below bottom edge
         if y1 + 6 < h and y1 >= 4:
             below_de = float(np.median(delta_e_cie2000(src_lab[y1 + 2:y1 + 6, x0 + 6:x1 - 6], src_lab[y1 - 4:y1 - 1, x0 + 6:x1 - 6].mean(axis=0))))
             if below_de >= 8.0:
@@ -171,7 +167,6 @@ def _discover_layerd_candidates(
             if area < 40 or min(bw, bh) < 5 or bw * bh > int(0.76 * w * h):
                 continue
             cbox = [float(bx), float(by), float(bw), float(bh)]
-            # Skip pure text residue overlapping text_boxes
             if any(_inter_area(cbox, tb) >= 0.65 * max(1.0, bw * bh) for tb in text_boxes):
                 continue
             cmask = lbl == cid
@@ -544,8 +539,10 @@ def build_cv_anchor_pack(
             continue
         cbox = _clip_box(rb, w, h)
         lbl = str(reg.get('label') or '').lower()
+        if lbl in DOCLAYOUT_TEXT_LABELS:
+            continue
         n_in = sum(1 for ln in cleaned_ocr if _inter_area(cbox, ln.clean_bbox) >= 0.50 * max(1.0, ln.clean_bbox[2] * ln.clean_bbox[3]))
-        if lbl in ('header_image', 'seal') or (lbl == 'image' and cbox[0] >= 0.72 * w and cbox[1] <= 0.16 * h):
+        if lbl in ('header_image', 'seal', 'logo') or (lbl == 'image' and cbox[0] >= 0.72 * w and cbox[1] <= 0.16 * h):
             cbox = expand_logo_bbox_cc(src_rgb, cbox)
             cat = 'logo'
         elif lbl in ('chart', 'table'):
@@ -597,8 +594,9 @@ def build_cv_anchor_pack(
     asset_items.sort(key=lambda xm: (round(xm[0]['source_bbox'][1] / 24.0), xm[0]['source_bbox'][0]))
     final_anchors: list[CVAnchor] = []
     for idx_c, (prop, pmask) in enumerate(shape_items, 1):
-        aid = f'c{idx_c:03d}'
         sb = prop['source_bbox']
+        if is_text_stroke_ghost_anchor(src_lab, sb, fg_ink_union, cleaned_ocr, prop['category_hint'], prop['source_kind']):
+            continue
         geom, rad_px, slant_px = _detect_corner_geometry(src_lab, sb, fg_ink_union)
         if prop.get('geometry_hint'):
             geom = prop['geometry_hint']
@@ -606,6 +604,7 @@ def build_cv_anchor_pack(
         from .canvas_field import _accept_pale_boundary
         if bde < 4.5 and not _accept_pale_boundary(src_lab, sb, fg_ink_union, cleaned_ocr, prop['category_hint'], bde) and prop['source_kind'] in ('edge_wall_cc', 'nested_cc') and prop['category_hint'] != 'scenery':
             continue
+        aid = f'c{len(final_anchors) + 1:03d}'
         pol = _surface_polarity_hint(src_lab, sb, fg_ink_union)
         n_ocr = sum(1 for ln in cleaned_ocr if _inter_area(sb, ln.clean_bbox) >= 0.50 * max(1.0, ln.clean_bbox[2] * ln.clean_bbox[3]))
         mref = f'anchor:{aid}'
@@ -639,6 +638,7 @@ def build_cv_anchor_pack(
         ):
             continue
         bde = measure_boundary_de2000(src_lab, sb, fg_ink_union, is_ellipse=False)
+        aid = f'c{len(final_anchors) + 1:03d}'
         pol = _surface_polarity_hint(src_lab, sb, fg_ink_union)
         n_ocr = sum(1 for ln in cleaned_ocr if _inter_area(sb, ln.clean_bbox) >= 0.50 * max(1.0, ln.clean_bbox[2] * ln.clean_bbox[3]))
         mref = f'anchor:{aid}'

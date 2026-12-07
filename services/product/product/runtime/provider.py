@@ -366,7 +366,7 @@ class OpenAICompatReviewer:
             break
         raise last_error or PipelineError(f'{self.provider}_request_failed')
 
-    def _build_body(self, system: str, context: dict, images: list, contract) -> dict:
+    def _build_body(self, system: str, context: dict, images: list, contract, *, max_tokens: int | None = None) -> dict:
         from ..pipeline import image_part
         text = json.dumps({**context, 'output_schema': contract.model_json_schema()}, ensure_ascii=False)
         sys_prompt = (
@@ -383,7 +383,7 @@ class OpenAICompatReviewer:
             ],
             'temperature': 0,
             'stream': False,
-            'max_tokens': 16000,
+            'max_tokens': 16000 if max_tokens is None else max_tokens,
             'response_format': {'type': 'json_object'},
         }
         if self.thinking_mode == 'thinking':
@@ -392,8 +392,8 @@ class OpenAICompatReviewer:
             body['enable_thinking'] = False
         return body
 
-    def ask(self, system, context, images, contract):
-        res = self._post(self._build_body(system, context, images, contract))
+    def ask(self, system, context, images, contract, *, max_tokens: int | None = None):
+        res = self._post(self._build_body(system, context, images, contract, **({} if max_tokens is None else {'max_tokens': max_tokens})))
         return json.loads(_strip_code_fence(res['content']))
 
     def ask_receipted(self, system, context, images, contract, receipt):
