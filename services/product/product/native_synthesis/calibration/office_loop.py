@@ -1,5 +1,6 @@
 """Office calibration proposals, render verification and state synchronization."""
 from __future__ import annotations
+import subprocess
 import copy
 import math
 from pathlib import Path
@@ -365,7 +366,7 @@ def _calibrate_office_text(
             }
         try:
             package, actual = render(states, 'candidate')
-        except (OSError, RuntimeError, ValueError) as error:
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             ledger['office_calibration_error'] = str(error)
             last = None
             break
@@ -441,7 +442,7 @@ def _calibrate_office_text(
         elif ledger['candidate_renders'] == 2:
             try:
                 package, actual = render(best, 'final_verify')
-            except (OSError, RuntimeError, ValueError) as error:
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 ledger['office_calibration_error'] = str(error)
             else:
                 if all(

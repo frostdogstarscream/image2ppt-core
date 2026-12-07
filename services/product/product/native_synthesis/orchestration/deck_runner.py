@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import subprocess
 import json
 from pathlib import Path
 import shutil
@@ -205,7 +206,7 @@ def reconstruct_deck_native(
                     draft_lines = _pipe_ns._office_text_layouts(draft_renders, draft_render_backend, draft_comp['pptx'], page_results)
                     for idx in changed_pages:
                         _pipe_ns._sync_calibrated_ir_to_measured(page_results[idx-1])
-            except (OSError, RuntimeError, ValueError) as error:
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 pre_ledger['pre_stage5_calibration_error'] = str(error)
 
         # Stage 5 Closed-Loop: Phase 5A Regional Gate -> Phase 5B Auto-Repair + 1:1 Crop-VLM -> `pass2_cand/` Staging
@@ -599,7 +600,7 @@ def reconstruct_deck_native(
                 spacing_changes = ledger.get('office_calibrated_spacing', {})
             except _pipe_ns.CalibrationVerificationError:
                 raise
-            except (OSError, RuntimeError, ValueError) as error:
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 # Keep the already verified composition if the optional candidate
                 # cannot be compiled or opened by the local Office installation.
                 if max_office_renders is not None:
