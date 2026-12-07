@@ -5,27 +5,47 @@ import base64
 import logging
 import re
 from threading import RLock
-from urllib.parse import urlsplit, urlunsplit, unquote, unquote_plus, quote, quote_plus
+from urllib.parse import urlsplit, urlunsplit, unquote, unquote_plus
 import httpx
 
 _active_secrets = ContextVar('model_gateway_secrets', default=())
 _filter_lock = RLock()
 
 
+def _decode_multi(text, max_passes=3):
+    for _ in range(max_passes):
+        decoded = unquote_plus(text)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
 def redact_transport(value):
     text = str(value)
-    variants = set(_active_secrets.get())
-    for secret in tuple(variants):
-        if len(secret) >= 4:
-            variants.update((quote(secret, safe=''), quote(secret, safe='/'), quote_plus(secret)))
-    for secret in sorted(variants, key=len, reverse=True):
-        if secret:
-            text = text.replace(secret, '***')
-    text = re.sub(r'(?i)(https?://)[^/\s@]+@', r'\1***@', text)
+    secrets = sorted(set(_active_secrets.get()), key=len, reverse=True)
     def query(match):
         sensitive = {'key', 'api_key', 'apikey', 'token', 'access_token', 'secret', 'password', 'auth', 'api-key'}
-        return match[1] + match[2] + '=***' if unquote_plus(match[2]).lower() in sensitive else match[0]
+        decoded_value = _decode_multi(match[3])
+        if (_decode_multi(match[2]).lower() in sensitive
+                or any(len(secret) >= 4 and secret in decoded_value for secret in secrets)):
+            return match[1] + match[2] + '=***'
+        return match[0]
     text = re.sub(r"([?&])([^=&\s]+)=([^&\s\"']*)", query, text)
+    for secret in secrets:
+        if len(secret) >= 4:
+            characters = []
+            for character in secret:
+                if character == ' ':
+                    characters.append(r'(?: |\+|%(?:25){0,2}20)')
+                else:
+                    encoded = ''.join(rf'%(?:25){{0,2}}{byte:02x}' for byte in character.encode('utf-8'))
+                    characters.append('(?:' + re.escape(character) + '|' + encoded + ')')
+            pattern = re.compile(''.join(characters), re.IGNORECASE)
+            text = pattern.sub('***', text)
+        elif secret:
+            text = text.replace(secret, '***')
+    text = re.sub(r'(?i)(https?://)[^/\s@]+@', r'\1***@', text)
     text = re.sub(r"(?i)(bearer\s+)[^\s\"']+", r'\1***', text)
     return text
 

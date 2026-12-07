@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -325,6 +326,70 @@ def test_percent_encoded_query_keys_are_redacted(key):
         'https://fixture.test?' + encoded_key + '=***&visible=keep')
 
 
+@pytest.mark.parametrize('secret', ['probe/path+ space', '密钥/Ab+ 空格'])
+@pytest.mark.parametrize('passes', [1, 2, 3])
+@pytest.mark.parametrize('escape_case', ['lower', 'mixed'])
+def test_multilevel_percent_secrets_in_transport_records(secret, passes, escape_case, caplog):
+    from product.model_gateway import credential_scope
+    encoded = secret
+    for _ in range(passes):
+        encoded = quote(encoded, safe='')
+    escapes = iter(range(len(encoded)))
+    encoded = re.sub(r'%(?:25){0,2}[0-9A-Fa-f]{2}',
+                     lambda match: match[0].lower() if escape_case == 'lower' or next(escapes) % 2 else match[0].upper(), encoded)
+    with caplog.at_level(logging.INFO), credential_scope({'Authorization': 'Bearer ' + secret}):
+        for namespace in ('httpx', 'httpcore'):
+            logger = logging.getLogger(namespace + '.late_' + uuid4().hex)
+            logger.info('encoded credential %s', encoded)
+            try:
+                raise ValueError('encoded credential ' + encoded)
+            except ValueError:
+                logger.exception('transport failed')
+        logging.getLogger('application.keep_credentials').info('unchanged=%s', encoded)
+    transport = [record for record in caplog.records if record.name.startswith(('httpx.', 'httpcore.'))]
+    assert len(transport) == 4
+    for record in transport:
+        output = logging.Formatter().format(record)
+        assert encoded not in output and secret not in output and '***' in output
+        assert record.args == () and record.exc_info is None
+    application = next(record for record in caplog.records if record.name == 'application.keep_credentials')
+    assert application.msg == 'unchanged=%s' and application.args == (encoded,)
+
+
+@pytest.mark.parametrize('passes', [1, 2, 3])
+def test_multilevel_secret_in_gateway_exception(passes):
+    secret = 'probe/path+ space'
+    encoded = secret
+    for _ in range(passes):
+        encoded = quote(encoded, safe='')
+    encoded = encoded.lower()
+    def handle(request):
+        raise httpx.ConnectError('credential=' + encoded)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client, pytest.raises(httpx.TransportError) as caught:
+        ModelGateway().request('https://fixture.test', json={}, headers={'Authorization': 'Bearer ' + secret}, client=client)
+    assert str(caught.value) == 'credential=***'
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize('passes', [1, 2, 3])
+def test_multilevel_query_names_and_secret_values(passes):
+    from product.model_gateway import _decode_multi, credential_scope, redact_transport
+    key = 'API%5FKEY'
+    for _ in range(passes - 1):
+        key = quote(key, safe='')
+    assert redact_transport('https://fixture.test?' + key + '=unscoped&visible=keep') == (
+        'https://fixture.test?' + key + '=***&visible=keep')
+    secret = 'probe/value space'
+    value = 'prefix-' + secret + '-suffix'
+    for _ in range(passes):
+        value = quote(value, safe='')
+    with credential_scope({'Authorization': 'Bearer ' + secret}):
+        assert redact_transport('https://fixture.test?credential=' + value + '&visible=keep') == (
+            'https://fixture.test?credential=***&visible=keep')
+    assert _decode_multi('API%2525255FKEY') == 'API%5FKEY'
+    assert _decode_multi('API%255FKEY', 1) == 'API%5FKEY'
+
+
 @pytest.mark.parametrize('kind', ['gateway', 'pool', 'provider', 'go'])
 @pytest.mark.parametrize('error_type', [httpx.InvalidURL, httpx.ConnectError, ValueError])
 def test_transport_errors_have_no_retained_exception_chain(kind, error_type, monkeypatch):
@@ -421,6 +486,52 @@ def test_svg_noop_validates_existing_media_without_writing(tmp_path, monkeypatch
     with pytest.raises(ValueError, match='Missing SVG relationship target'):
         svg_ooxml.attach_svg_blips_to_pptx(deck, [ir] if with_ir else [])
     assert deck.read_bytes() == damaged_bytes
+    replace.assert_not_called()
+
+
+@pytest.mark.parametrize('with_ir', [True, False])
+@pytest.mark.parametrize('damage', ['missing-relationship', 'missing-rels', 'missing-embed',
+                                  'empty-embed', 'external', 'non-svg', 'wrong-type', 'outside-media'])
+def test_svg_noop_resolves_every_embed_before_writing(tmp_path, monkeypatch, with_ir, damage):
+    deck, ir = svg_fixture(tmp_path)
+    assert svg_ooxml.attach_svg_blips_to_pptx(deck, [ir]) == 1
+    with ZipFile(deck) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    rel_name = 'ppt/slides/_rels/slide1.xml.rels'
+    relationships = ET.fromstring(entries[rel_name])
+    relationship = next(link for link in relationships if link.get('Target', '').endswith('.svg'))
+    if damage == 'missing-relationship':
+        relationships.remove(relationship)
+    elif damage == 'external':
+        relationship.set('TargetMode', 'External')
+    elif damage == 'non-svg':
+        relationship.set('Target', '../media/other.png')
+        entries['ppt/media/other.png'] = b'fixture'
+    elif damage == 'wrong-type':
+        relationship.set('Type', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink')
+    elif damage == 'outside-media':
+        relationship.set('Target', '../other.svg')
+        entries['ppt/other.svg'] = b'<svg/>'
+    entries[rel_name] = ET.tostring(relationships)
+    if damage == 'missing-rels':
+        entries.pop(rel_name)
+    if damage in ('missing-embed', 'empty-embed'):
+        slide = ET.fromstring(entries['ppt/slides/slide1.xml'])
+        reference = next(node for node in slide.iter() if node.tag.endswith('}svgBlip'))
+        embed = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed'
+        reference.attrib.pop(embed)
+        if damage == 'empty-embed':
+            reference.set(embed, '')
+        entries['ppt/slides/slide1.xml'] = ET.tostring(slide)
+    with ZipFile(deck, 'w') as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    original, modified = deck.read_bytes(), deck.stat().st_mtime_ns
+    replace = Mock(side_effect=AssertionError('Damaged package must not be replaced'))
+    monkeypatch.setattr(svg_ooxml.os, 'replace', replace)
+    with pytest.raises(ValueError, match='^Missing SVG relationship target$'):
+        svg_ooxml.attach_svg_blips_to_pptx(deck, [ir] if with_ir else [])
+    assert deck.read_bytes() == original and deck.stat().st_mtime_ns == modified
     replace.assert_not_called()
 
 

@@ -14,6 +14,7 @@ def attach_svg_blips_to_pptx(pptx_path: Path, ir_paths: list[str | Path]) -> int
     q = lambda prefix, name: '{' + namespaces[prefix] + '}' + name
     with zipfile.ZipFile(pptx_path) as archive:
         entries = {name: archive.read(name) for name in archive.namelist()}
+    _validate_svg_targets(entries, namespaces)
     count = 0
     for index, ir_path in enumerate(ir_paths, 1):
         ir_path = Path(ir_path)
@@ -91,6 +92,7 @@ def attach_svg_blips_to_pptx(pptx_path: Path, ir_paths: list[str | Path]) -> int
                     target = relationship.get('Target', '')
                     if not target.startswith('../media/') or 'ppt/' + target[3:] not in entries:
                         raise ValueError('Missing SVG relationship target')
+    _validate_svg_targets(entries, namespaces)
     if not count: return 0
     if not any(item.get('Extension') == 'svg' and item.get('ContentType') == 'image/svg+xml' for item in content):
         raise ValueError('Missing SVG content type')
@@ -102,6 +104,33 @@ def attach_svg_blips_to_pptx(pptx_path: Path, ir_paths: list[str | Path]) -> int
     finally:
         temporary.unlink(missing_ok=True)
     return count
+
+
+def _validate_svg_targets(entries, namespaces):
+    """Resolve every slide SVG reference, including when its relationship is absent."""
+    import posixpath
+    import xml.etree.ElementTree as ET
+    for name, data in entries.items():
+        if not (name.startswith('ppt/slides/slide') and name.endswith('.xml') and name.count('/') == 2):
+            continue
+        slide = ET.fromstring(data)
+        references = slide.findall('.//asvg:svgBlip', namespaces)
+        if not references:
+            continue
+        rel_name = 'ppt/slides/_rels/' + name.rsplit('/', 1)[1] + '.rels'
+        relationships = ET.fromstring(entries.get(rel_name, b'<Relationships/>'))
+        by_id = {relationship.get('Id'): relationship for relationship in relationships}
+        for reference in references:
+            relationship_id = reference.get('{' + namespaces['r'] + '}embed', '')
+            relationship = by_id.get(relationship_id)
+            if not relationship_id.strip() or relationship is None:
+                raise ValueError('Missing SVG relationship target')
+            target = posixpath.normpath(posixpath.join('ppt/slides', relationship.get('Target', '')))
+            if (relationship.get('TargetMode') == 'External'
+                    or relationship.get('Type') != namespaces['r'] + '/image'
+                    or not target.startswith('ppt/media/') or not target.lower().endswith('.svg')
+                    or target not in entries):
+                raise ValueError('Missing SVG relationship target')
 
 
 def _default_xml(root):
