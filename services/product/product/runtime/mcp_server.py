@@ -9,7 +9,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import ImageContent, TextContent, Tool
 
-from ..parallel_config import configure
+from ..config import config_scope, load_config
 from .service import RuntimeService, TOOLS, VisualReview
 
 
@@ -282,11 +282,10 @@ def create_server(root, bound_job=None):
 
 
 async def serve(root, bound_job=None):
-    configure()
-    os.environ.setdefault('IMAGE2PPT_LAYERD_TIMEOUT','180')
-    server = create_server(root, bound_job)
-    async with stdio_server() as (reader, writer):
-        await server.run(reader, writer, server.create_initialization_options())
+    with config_scope(load_config()):
+        server = create_server(root, bound_job)
+        async with stdio_server() as (reader, writer):
+            await server.run(reader, writer, server.create_initialization_options())
 
 
 if __name__ == '__main__':

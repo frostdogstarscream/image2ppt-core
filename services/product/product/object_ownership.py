@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Conservative source-pixel ownership; rectangles are search regions, not ink.
 
 Only supported solid native backgrounds explain opaque source-crop padding.

@@ -1,4 +1,4 @@
-"""Background pipeline: images -> model plan -> fixed compiler -> visual review."""
+"""Deprecated Gen 3 pipeline, retained for historical ObjectClosure/2 fixtures."""
 from __future__ import annotations
 import asyncio
 import base64
@@ -16,8 +16,8 @@ import time
 from PIL import Image
 
 ROOT=Path(__file__).resolve().parents[3]
-for directory in ('services/planner/src','services/vision/src','services/windows'):
-    sys.path.insert(0,str(ROOT/directory))
+from .repo_bootstrap import bootstrap
+bootstrap()
 from image2ppt_planner.config import Settings
 from image2ppt_planner.client import MomaClient, strip_code_fence
 from image2ppt_vision.conversion import _compiler, _final_json, _compiled_artifacts, ConversionError
@@ -35,8 +35,7 @@ def effective_findings(review):
             if not (f.category=='font' and f.aspect=='italic_only')]
 
 
-class PipelineError(RuntimeError):
-    pass
+from .model_protocol import PipelineError, image_part
 
 
 def settings():
@@ -51,11 +50,6 @@ def settings():
     from .config import current_config, validate_provider_base_url
     validate_provider_base_url(cfg.base_url, allow_http=current_config().services.allow_http_custom_base_url)
     return replace(cfg,transport_attempts=1,max_attempts=1)
-
-
-def image_part(path):
-    return {'type':'image_url','image_url':{'url':'data:image/png;base64,'+
-                                           base64.b64encode(Path(path).read_bytes()).decode('ascii')}}
 
 
 class Provider:

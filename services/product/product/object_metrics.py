@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Mask measurements require an explicit reference, never a VLM self-score.
 
 Measurements against provisional references must retain reference_verified=False.

@@ -17,7 +17,7 @@ from ...contracts import intersection
 
 @lru_cache(maxsize=1)
 def _compiler_data_types():
-    from ...pipeline import ROOT, compiler_runtime
+    from ...office_host import ROOT, compiler_runtime
 
     source = (ROOT / 'scripts/capabilities.mjs').read_text('utf-8')
     source = re.sub(r'/\*.*?\*/|//[^\n]*', '', source, flags=re.S)

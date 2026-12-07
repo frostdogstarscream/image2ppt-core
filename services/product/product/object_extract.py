@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Alpha-first object extraction with conservative, atomic SlideIR replacement.
 
 The semantic inventory selects ownership. Connected components supply pixels only.
@@ -17,7 +18,8 @@ from .object_contracts import ObjectPlan
 from .materialize import digest, write
 
 ROOT=Path(__file__).resolve().parents[3]
-sys.path.insert(0,str(ROOT/'ppt-rebuild/src'))
+from .repo_bootstrap import bootstrap
+bootstrap('ppt-rebuild/src')
 from layerd_loader import load_page, recompose
 
 

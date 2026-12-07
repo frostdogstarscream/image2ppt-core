@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Per-object durable budget, content cache and reason-specific repair routing."""
 import json
 from pathlib import Path

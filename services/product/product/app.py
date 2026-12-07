@@ -102,7 +102,7 @@ class Queue:
                     env['PYTHONPATH']=os.pathsep.join(dict.fromkeys([str(Path(__file__).resolve().parents[1]),
                         *filter(None,env.get('PYTHONPATH','').split(os.pathsep))]))
                     # Fixed module only; uploaded names and model output never become commands.
-                    process=subprocess.Popen([sys.executable,'-m','product.parallel_pipeline',str(job)],cwd=ROOT,
+                    process=subprocess.Popen([sys.executable,'-m','product.job_dispatch',str(job)],cwd=ROOT,
                         env=env,stdout=log,stderr=log,
                         creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
                     with self.lock:self.processes[id]=process
@@ -420,9 +420,9 @@ def create_app(root=None, token=None, run_worker=True):
         if agent_model is not None and ('..' in agent_model or not re.fullmatch(r'[A-Za-z0-9._:-]{1,40}(?:/[A-Za-z0-9._:-]{1,60})?',agent_model)):raise HTTPException(422,'模型标识格式无效')
         if request.url.path=='/api/v1/jobs' and orchestrator=='pipeline':orchestrator='opencode'
         if os.environ.get('IMAGE2PPT_DEFAULT_ORCHESTRATOR')=='opencode' and orchestrator=='pipeline':orchestrator='opencode'
-        if orchestrator not in ('pipeline','opencode'):raise HTTPException(422,'未知执行器')
+        if orchestrator not in ('pipeline','opencode','native_synthesis'):raise HTTPException(422,'未知执行器')
         if tool_profile not in ('all','basic','planner'):raise HTTPException(422,'未知工具目录')
-        from .parallel_contracts import strategy,mode
+        from .job_dispatch import strategy,mode
         try:object_route=strategy(object_extraction);selected_mode=mode(pipeline_mode)
         except ValueError:raise HTTPException(422,'未知对象提取模式') from None
         max_pages=32 if orchestrator=='opencode' else 12
@@ -433,7 +433,7 @@ def create_app(root=None, token=None, run_worker=True):
         selected_provider = agent_provider or cfg.models.agent.provider
         profile = cfg.providers[selected_provider]
         selected_model = agent_model or (cfg.models.agent.model if selected_provider == cfg.models.agent.provider else '') or profile.default_model
-        if orchestrator != 'opencode' and not profile.raw_keys():
+        if orchestrator == 'pipeline' and not profile.raw_keys():
             # Retain the legacy launcher credential fallback for existing deployments.
             from .pipeline import settings
             try:

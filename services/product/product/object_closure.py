@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Shadow-safe complete-object assembly. Candidates are not accepted assets."""
 import copy
 import json

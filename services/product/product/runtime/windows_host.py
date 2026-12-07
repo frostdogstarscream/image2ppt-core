@@ -49,27 +49,29 @@ def receive(pipe_name, root):
         configuration=json.loads(data.decode('utf8'))
     finally:
         win32file.CloseHandle(handle)
+    import subprocess
+    env = os.environ.copy()
     app=root/'app'
     default_office_mode = configuration.get('office_mode') or ('local' if _local_office_available() else 'remote')
-    os.environ.update({'IMAGE2PPT_PRODUCT_TOKEN':configuration['business_token'],
+    env.update({'IMAGE2PPT_PRODUCT_TOKEN':configuration['business_token'],
         'IMAGE2PPT_OFFICE_WORKER_TOKEN':configuration['office_token'],
         'IMAGE2PPT_OFFICE_MODE':default_office_mode,
         'IMAGE2PPT_NODE':configuration['node'],
         'IMAGE2PPT_OPENCODE_BIN':str(app/'opencode.exe')})
     if configuration.get('deepseek_api_key'):
-        os.environ['DEEPSEEK_API_KEY'] = configuration['deepseek_api_key']
+        env['DEEPSEEK_API_KEY'] = configuration['deepseek_api_key']
     moma_keys = configuration.get('moma_keys') or (
         [configuration['moma']] if configuration.get('moma') else []
     )
     moma_keys = [k.strip() for k in moma_keys if isinstance(k, str) and k.strip()]
     if moma_keys:
-        os.environ['MOMA_API_KEY'] = moma_keys[0]
-        os.environ['MOMA_API_KEYS'] = '\n'.join(moma_keys)
+        env['MOMA_API_KEY'] = moma_keys[0]
+        env['MOMA_API_KEYS'] = '\n'.join(moma_keys)
     agent_provider = configuration.get('agent_provider') or (
         'deepseek' if configuration.get('deepseek_api_key') else 'moma'
     )
     if agent_provider == 'opencode_go':
-        os.environ.update(
+        env.update(
             IMAGE2PPT_AGENT_PROVIDER='opencode_go',
             IMAGE2PPT_AGENT_API_KEY=configuration['agent_api_key'],
             OPENCODE_GO_API_KEY=configuration['agent_api_key'],
@@ -77,31 +79,30 @@ def receive(pipe_name, root):
         )
     elif agent_provider == 'deepseek':
         ds_key = configuration.get('deepseek_api_key') or configuration.get('agent_api_key', '')
-        os.environ.update(
+        env.update(
             IMAGE2PPT_AGENT_PROVIDER='deepseek',
             DEEPSEEK_API_KEY=ds_key,
             IMAGE2PPT_AGENT_API_KEY=ds_key,
             IMAGE2PPT_AGENT_MODEL=configuration.get('agent_model', 'deepseek-flash'),
         )
         if not configuration.get('opencode_go_api_key'):
-            os.environ.pop('OPENCODE_GO_API_KEY', None)
+            env.pop('OPENCODE_GO_API_KEY', None)
     else:
-        os.environ['IMAGE2PPT_AGENT_PROVIDER'] = 'moma'
+        env['IMAGE2PPT_AGENT_PROVIDER'] = 'moma'
         agent_model = configuration.get('agent_model', 'qwen/qwen3.8-max')
-        os.environ['IMAGE2PPT_AGENT_MODEL'] = agent_model
-        os.environ['PLANNER_MODEL'] = agent_model
+        env['IMAGE2PPT_AGENT_MODEL'] = agent_model
+        env['PLANNER_MODEL'] = agent_model
         if not configuration.get('opencode_go_api_key'):
-            os.environ.pop('OPENCODE_GO_API_KEY', None)
+            env.pop('OPENCODE_GO_API_KEY', None)
     if configuration.get('review_provider'):
-        os.environ['IMAGE2PPT_REVIEW_PROVIDER'] = configuration['review_provider']
+        env['IMAGE2PPT_REVIEW_PROVIDER'] = configuration['review_provider']
     if configuration.get('review_model'):
-        os.environ['IMAGE2PPT_REVIEW_MODEL'] = configuration['review_model']
-    sys.path.insert(0,str(app/'services/product'))
-    log=(root/'business.log').open('a',encoding='utf8',buffering=1)
-    sys.stdout=log;sys.stderr=log
-    from product.runtime.launch import main
-    sys.argv=['runtime','--root',str(root/'jobs'),'--port','8772','--opencode-port','14100']
-    main()
+        env['IMAGE2PPT_REVIEW_MODEL'] = configuration['review_model']
+    env['PYTHONPATH'] = str(app / 'services/product')
+    with (root / 'business.log').open('a', encoding='utf8') as log:
+        subprocess.run([sys.executable, '-m', 'product.runtime.launch', '--root', str(root / 'jobs'),
+                        '--port', '8772', '--opencode-port', '14100'], env=env, cwd=app,
+                       stdout=log, stderr=log, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def boot(root):
@@ -113,7 +114,8 @@ def boot(root):
     import win32com.client
     import pywintypes
     configuration=json.load(sys.stdin)
-    configuration['node']='F:/code/image2ppt/.runtime/bundle/node.exe'
+    from product.office_host import compiler_runtime
+    configuration['node'] = str(compiler_runtime()[1])
     token=win32security.OpenProcessToken(win32api.GetCurrentProcess(),win32con.TOKEN_QUERY)
     sid=win32security.GetTokenInformation(token,win32security.TokenUser)[0]
     user=win32security.LookupAccountSid(None,sid)
@@ -140,8 +142,8 @@ def boot(root):
     definition.Settings.StopIfGoingOnBatteries=False
     action=definition.Actions.Create(0)
     action.Path=str(root/'venv/Scripts/pythonw.exe')
-    action.Arguments='"'+str(Path(__file__).resolve())+'" --root "'+str(root)+'" --receive "'+pipe_name+'"'
-    action.WorkingDirectory=str(root/'app')
+    action.Arguments='-m product.runtime.windows_host --root "'+str(root)+'" --receive "'+pipe_name+'"'
+    action.WorkingDirectory=str(root/'app/services/product')
     name='Image2PPT-OpenCode-'+nonce[:8]
     task=scheduler.GetFolder('\\').RegisterTaskDefinition(name,definition,6,username,None,3)
     task.Run(None)

@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Opt-in backend stage. Production default remains off until real-image acceptance."""
 import json
 import os

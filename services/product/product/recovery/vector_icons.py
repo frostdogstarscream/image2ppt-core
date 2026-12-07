@@ -10,8 +10,6 @@ from PIL import Image
 
 from ..contracts import CustomCommand, CustomPath, Shape
 from ..materialize import write
-from ..parallel_contracts import SceneGraph
-from ..parallel_rebuild import adapt
 
 
 def _signed_area(pts: np.ndarray) -> float:
@@ -222,6 +220,8 @@ def upgrade_staged_icon_to_vector_shape(
     output_dir: str | Path,
 ) -> tuple[Path, str] | None:
     """Replace an already-staged monochrome icon asset with a native `custom` `Shape` if faithful."""
+    from ..parallel_contracts import SceneGraph
+    from ..parallel_rebuild import adapt
     baseline = Path(baseline_dir).resolve()
     output = Path(output_dir).resolve()
     graph = SceneGraph.model_validate_json((baseline / 'scene.json').read_text('utf8'))

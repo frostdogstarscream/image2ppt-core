@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Private object inventory; coordinates are full-page pixels, never crop-local."""
 from typing import Literal
 from pydantic import Field, model_validator

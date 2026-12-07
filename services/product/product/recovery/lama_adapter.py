@@ -34,7 +34,9 @@ class LamaClient:
             raise RecoveryBlocked('INVALID_SOURCE', 'Big LaMa requires uint8 RGB')
         if not isinstance(mask, np.ndarray) or mask.dtype != bool or mask.shape != source.shape[:2] or not mask.any():
             raise RecoveryBlocked('INVALID_MASK', 'Big LaMa requires nonempty source-sized mask')
-        from ..object_extract import ROOT
+        from ..office_host import ROOT
+        from ..repo_bootstrap import bootstrap
+        bootstrap('ppt-rebuild/src')
         from text_mask import remote_inpaint
         identity = {
             'version': 'r12-big-lama/1', 'adapter_sha256': digest(__file__),

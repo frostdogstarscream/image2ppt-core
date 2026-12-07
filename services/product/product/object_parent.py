@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Explicit ledger adapter when replaying a plan against a newer parent scene."""
 import copy
 import json

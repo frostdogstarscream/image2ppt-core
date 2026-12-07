@@ -10,7 +10,6 @@ import sys
 import time
 import threading
 
-from ..parallel_config import configure
 from .runner import OpenCodeClient, PINNED_VERSION
 
 
@@ -36,42 +35,47 @@ def main():
     parser.add_argument('--root', required=True)
     parser.add_argument('--prompt-key', action='store_true')
     options = parser.parse_args()
-    configure()
+    env = os.environ.copy()
     from .provider import DEFAULT_DEEPSEEK_MODEL, DEFAULT_GO_MODEL, DEFAULT_MOMA_MODEL, all_secret_env_values, deepseek_api_key, moma_api_keys
-    if not os.environ.get('IMAGE2PPT_AGENT_PROVIDER'):
+    if not env.get('IMAGE2PPT_AGENT_PROVIDER'):
         if deepseek_api_key():
-            os.environ['IMAGE2PPT_AGENT_PROVIDER'] = 'deepseek'
+            env['IMAGE2PPT_AGENT_PROVIDER'] = 'deepseek'
         elif moma_api_keys():
-            os.environ['IMAGE2PPT_AGENT_PROVIDER'] = 'moma'
+            env['IMAGE2PPT_AGENT_PROVIDER'] = 'moma'
         else:
-            os.environ['IMAGE2PPT_AGENT_PROVIDER'] = 'opencode_go'
-    provider = os.environ['IMAGE2PPT_AGENT_PROVIDER']
+            env['IMAGE2PPT_AGENT_PROVIDER'] = 'opencode_go'
+    provider = env['IMAGE2PPT_AGENT_PROVIDER']
     if provider == 'opencode_go':
-        os.environ.setdefault('IMAGE2PPT_AGENT_MODEL', DEFAULT_GO_MODEL)
+        env.setdefault('IMAGE2PPT_AGENT_MODEL', DEFAULT_GO_MODEL)
     elif provider == 'deepseek':
-        os.environ.setdefault('IMAGE2PPT_AGENT_MODEL', DEFAULT_DEEPSEEK_MODEL)
+        env.setdefault('IMAGE2PPT_AGENT_MODEL', DEFAULT_DEEPSEEK_MODEL)
     else:
-        os.environ.setdefault('IMAGE2PPT_AGENT_MODEL', DEFAULT_MOMA_MODEL)
+        env.setdefault('IMAGE2PPT_AGENT_MODEL', DEFAULT_MOMA_MODEL)
     if options.prompt_key:
         if provider == 'opencode_go':
-            os.environ['IMAGE2PPT_AGENT_API_KEY'] = getpass.getpass('OpenCode Go key (hidden): ')
+            env['IMAGE2PPT_AGENT_API_KEY'] = getpass.getpass('OpenCode Go key (hidden): ')
         elif provider == 'deepseek':
-            os.environ['DEEPSEEK_API_KEY'] = getpass.getpass('DeepSeek key (hidden): ')
+            env['DEEPSEEK_API_KEY'] = getpass.getpass('DeepSeek key (hidden): ')
         else:
-            os.environ['MOMA_API_KEY'] = getpass.getpass('MoMA key (hidden): ')
+            env['MOMA_API_KEY'] = getpass.getpass('MoMA key (hidden): ')
     # Agent credentials are resolved per job after its baseline exists.
     private_values = all_secret_env_values()
-    if len(os.environ.get('IMAGE2PPT_PRODUCT_TOKEN', '')) < 24:
+    if len(env.get('IMAGE2PPT_PRODUCT_TOKEN', '')) < 24:
         raise RuntimeError('set IMAGE2PPT_PRODUCT_TOKEN before launching the service')
-    password = os.environ.get('IMAGE2PPT_OPENCODE_PASSWORD') or secrets.token_urlsafe(32)
-    os.environ['IMAGE2PPT_OPENCODE_PASSWORD'] = password
-    os.environ['OPENCODE_PASSWORD'] = password
-    os.environ['OPENCODE_SERVER_PASSWORD'] = password
-    os.environ['IMAGE2PPT_OPENCODE_URL'] = f'http://127.0.0.1:{options.opencode_port}'
-    os.environ['IMAGE2PPT_DEFAULT_ORCHESTRATOR']='opencode'
-    os.environ.setdefault('IMAGE2PPT_JOB_WORKERS','2')
+    password = env.get('IMAGE2PPT_OPENCODE_PASSWORD') or secrets.token_urlsafe(32)
+    env['IMAGE2PPT_OPENCODE_PASSWORD'] = password
+    env['OPENCODE_PASSWORD'] = password
+    env['OPENCODE_SERVER_PASSWORD'] = password
+    env['IMAGE2PPT_OPENCODE_URL'] = f'http://127.0.0.1:{options.opencode_port}'
+    env['IMAGE2PPT_DEFAULT_ORCHESTRATOR']='opencode'
+    env.setdefault('IMAGE2PPT_JOB_WORKERS','2')
     root = Path(options.root).resolve()
-    os.environ['IMAGE2PPT_RUNTIME_JOBS_ROOT']=str(root)
+    env['IMAGE2PPT_RUNTIME_JOBS_ROOT']=str(root)
+    if env != dict(os.environ):
+        arguments = [arg for arg in sys.argv[1:] if arg != '--prompt-key']
+        subprocess.run([sys.executable, '-m', 'product.runtime.launch', *arguments], env=env,
+                       check=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        return
     root.mkdir(parents=True, exist_ok=True)
     with (root/'opencode.log').open('a', encoding='utf8') as log:
         process = subprocess.Popen([executable(), 'serve', '--hostname', '127.0.0.1', '--port', str(options.opencode_port)],

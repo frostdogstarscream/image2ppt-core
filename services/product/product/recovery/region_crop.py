@@ -51,9 +51,8 @@ _UNRECOVERABLE_REASONS = (
 
 
 def _extract_rgba(crop: np.ndarray, backing: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    src_dir = str(ROOT / 'ppt-rebuild/src')
-    if src_dir not in sys.path:
-        sys.path.insert(0, src_dir)
+    from ..repo_bootstrap import bootstrap
+    bootstrap('ppt-rebuild/src')
     from reconstruction import extract_rgba
     return extract_rgba(crop, backing, mask)
 

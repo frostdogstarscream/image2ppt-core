@@ -60,7 +60,7 @@ def l1_binding(graph, obj, source, layers, baseline, strategy, model):
 
 
 def compiler_runtime_fingerprint():
-    from ..pipeline import compiler_runtime
+    from ..office_host import compiler_runtime
     _, node = compiler_runtime()
     script = """
         import {runtime} from './scripts/runtime.mjs';

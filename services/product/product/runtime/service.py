@@ -1084,7 +1084,7 @@ class RuntimeService(ExplorationTools):
         budget=AdaptiveBudget(Store(state.job/'state'),request.get('adaptive_budget'),page_count=page_count)
         budget.reserve('office_validations',identity)
         write(receipt,{'identity':identity,'status':'UNKNOWN','operation':str(directory)})
-        from ..pipeline import _release_compile_headroom
+        from ..office_host import _release_compile_headroom
         _release_compile_headroom()
         if effective_mode == 'remote':
             from .office_bridge import submit

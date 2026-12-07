@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Automatic use of the semi-automatic source/background RGBA estimator.
 
 The ORIGINAL source and a separately estimated clean backing are the evidence.

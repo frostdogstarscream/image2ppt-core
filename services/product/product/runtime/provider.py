@@ -9,6 +9,7 @@ import ssl
 import time
 
 import httpx
+from ..model_gateway import gateway, retry_delay
 
 GO_BASE_URL = 'https://opencode.ai/inference/go/openai/v1'
 DEFAULT_GO_MODEL = 'hy4-flash-free'
@@ -199,24 +200,31 @@ def inspect_agent_spec(job=None) -> tuple[str, str, list[str], str]:
 
 def configure_model(job=None):
     provider, base_url, keys, model = inspect_agent_spec(job)
-    if provider == 'opencode_go':
-        if not keys:
-            raise RuntimeError('OpenCode Go Agent credential absent')
-        os.environ.update(PLANNER_API_KEY=keys[0], PLANNER_BASE_URL=base_url, PLANNER_MODEL=model)
-    elif provider == 'deepseek':
-        if not keys:
-            raise RuntimeError('DeepSeek Agent credential absent')
-        os.environ.update(PLANNER_API_KEY=keys[0], PLANNER_BASE_URL=base_url, PLANNER_MODEL=model)
-    else:
-        prev_base = os.environ.get('PLANNER_BASE_URL', '').strip()
-        if keys:
-            os.environ['PLANNER_API_KEY'] = keys[0]
-        elif prev_base and 'moma.cmecloud.cn' not in prev_base:
-            os.environ.pop('PLANNER_API_KEY', None)
-        os.environ['PLANNER_BASE_URL'] = base_url
-        os.environ['PLANNER_MODEL'] = model
-    from ..pipeline import settings
-    return provider, settings()
+    from dataclasses import replace
+    from ..repo_bootstrap import bootstrap
+    bootstrap()
+    from image2ppt_planner.config import Settings
+    cfg = Settings.from_env()
+    api_key = keys[0] if keys else ''
+    # Only the historical MoMA route may use its own legacy credential store.
+    # An absent provider credential must never inherit another job's planner key.
+    if not api_key and provider == 'moma':
+        previous_base = os.environ.get('PLANNER_BASE_URL', '').strip()
+        if not previous_base or 'moma.cmecloud.cn' in previous_base:
+            api_key = cfg.api_key
+        if not api_key and os.name == 'nt':
+            try:
+                from credentials import load
+                api_key = load('moma')
+            except (OSError, RuntimeError, ValueError):
+                pass
+    cfg = replace(cfg, api_key=api_key,
+                  base_url=base_url, model=model, transport_attempts=1, max_attempts=1)
+    cfg.require_key()
+    from ..config import current_config
+    validate_provider_base_url(cfg.base_url, allow_http=current_config().services.allow_http_custom_base_url)
+    return provider, cfg
+
 
 
 def provider_id(provider):
@@ -305,10 +313,10 @@ class OpenAICompatReviewer:
         self._ssl_context = _build_ssl_context()
 
     def _redact(self, text: str) -> str:
-        return 'credential_redacted' if any(k in text for k in self.keys) else text
+        return redact_secrets(text, [*self.keys, *self.extra_headers.values()])
 
     def _post(self, body: dict) -> dict:
-        from ..pipeline import PipelineError
+        from ..model_protocol import PipelineError
         last_error: Exception | None = None
         headers_base = {
             'User-Agent': 'image2ppt-product/1.0',
@@ -321,17 +329,10 @@ class OpenAICompatReviewer:
             for idx, api_key in enumerate(self.keys):
                 has_next = idx + 1 < len(self.keys)
                 try:
-                    with httpx.Client(
-                        verify=self._ssl_context,
-                        trust_env=False,
-                        follow_redirects=False,
-                        timeout=httpx.Timeout(self.timeout_s, connect=20),
-                    ) as client:
-                        response = client.post(
-                            self.base_url + '/chat/completions',
-                            json=body,
-                            headers={'Authorization': 'Bearer ' + api_key, **headers_base},
-                        )
+                    response = gateway.request(self.base_url, json=body,
+                        headers={'Authorization': 'Bearer ' + api_key, **headers_base},
+                        client_options={'verify': self._ssl_context,
+                                        'timeout': httpx.Timeout(self.timeout_s, connect=20)})
                     if response.status_code != 200:
                         err = PipelineError(f'{self.provider}_http_{response.status_code}')
                         if response.status_code not in (429, 503):
@@ -361,13 +362,13 @@ class OpenAICompatReviewer:
                         continue
                     break
             if pass_transient and backoff_idx < len(backoff_waits):
-                time.sleep(backoff_waits[backoff_idx])
+                time.sleep(retry_delay(backoff_idx, backoff_waits))
                 continue
             break
         raise last_error or PipelineError(f'{self.provider}_request_failed')
 
     def _build_body(self, system: str, context: dict, images: list, contract, *, max_tokens: int | None = None) -> dict:
-        from ..pipeline import image_part
+        from ..model_protocol import image_part
         text = json.dumps({**context, 'output_schema': contract.model_json_schema()}, ensure_ascii=False)
         sys_prompt = (
             system
@@ -397,7 +398,7 @@ class OpenAICompatReviewer:
         return json.loads(_strip_code_fence(res['content']))
 
     def ask_receipted(self, system, context, images, contract, receipt):
-        from ..pipeline import PipelineError
+        from ..model_protocol import PipelineError
         from ..parallel_provider import parse_reply, save_reply
         receipt_path = Path(receipt)
         if receipt_path.exists():

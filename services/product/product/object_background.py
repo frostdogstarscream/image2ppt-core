@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Staged background restoration, never an implicit background classification.
 
 Non-owned old pixels are retained exactly. Hidden backing comes only from the

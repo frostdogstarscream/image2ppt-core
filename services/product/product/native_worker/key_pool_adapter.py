@@ -6,6 +6,8 @@ from threading import RLock
 import json
 import time
 import httpx
+from ..model_gateway import gateway, retry_delay
+from ..config import redact_secrets
 
 active_pool = ContextVar('native_worker_key_pool', default=None)
 render_preference = ContextVar('native_worker_render_preference', default='auto')
@@ -24,7 +26,7 @@ class KeyPool:
         for secret in sorted(self.secrets, key=len, reverse=True):
             if secret:
                 message = message.replace(secret, '[REDACTED]')
-        return message
+        return redact_secrets(message, self.secrets)
 
     @contextmanager
     def scope(self):
@@ -49,7 +51,7 @@ class KeyPool:
         entries = self.keys[role]
         for attempt, entry in enumerate(entries * 3):
             if attempt >= len(entries):
-                time.sleep(min(4.0, 0.5 * 2 ** (attempt // len(entries) - 1)))
+                time.sleep(retry_delay(attempt // len(entries) - 1, (0.5, 1.0, 2.0, 4.0)))
             status = None
             success = False
             tokens = 0
@@ -60,11 +62,7 @@ class KeyPool:
                 request['enable_thinking'] = bool(self.config.get('thinkingEnabled', False))
                 kwargs = dict(json=request, headers={'Authorization': 'Bearer ' + entry['apiKey']},
                               timeout=float(self.config.get('visionTimeoutSec', 300)))
-                if self.client is not None:
-                    response = self.client.post(base.rstrip('/') + '/chat/completions', **kwargs)
-                else:
-                    with httpx.Client(follow_redirects=False, trust_env=False) as client:
-                        response = client.post(base.rstrip('/') + '/chat/completions', **kwargs)
+                response = gateway.request(base, client=self.client, **kwargs)
                 status = response.status_code
                 if status != 200:
                     raise ValueError(f'Model HTTP {status}')

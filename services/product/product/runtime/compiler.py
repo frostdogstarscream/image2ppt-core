@@ -3,7 +3,7 @@ from pathlib import Path
 import shutil
 from uuid import uuid4
 
-from ..pipeline import ROOT, compile_pages
+from ..office_host import ROOT, compile_pages
 
 
 def compile_local(irs, output, texts):

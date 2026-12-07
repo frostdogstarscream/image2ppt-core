@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Post-compile transaction gate. Any missing QA keeps the complete parent page."""
 import json
 import os

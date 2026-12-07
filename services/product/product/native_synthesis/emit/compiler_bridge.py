@@ -10,38 +10,13 @@ import shutil
 import subprocess
 from uuid import uuid4
 
-from ...pipeline import ROOT, _final_json, compiler_runtime
+from ...office_host import ROOT, _final_json, compiler_runtime
 
+
+from ...office_host import resolve_render_backend as _resolve_render_backend, _terminate_process_tree as _host_terminate_process_tree
 
 def resolve_render_backend(preference='auto'):
-    if preference != 'auto':
-        if preference not in ('office_com', 'libreoffice', 'preview'):
-            raise ValueError('Invalid render backend')
-        return preference
-    if os.name == 'nt':
-        return 'office_com'
-    return 'libreoffice' if shutil.which('soffice') or shutil.which('libreoffice') else 'preview'
-
-
-def _terminate_process_tree(proc):
-    if os.name == 'nt':
-        try:
-            subprocess.run(['taskkill', '/F', '/PID', str(proc.pid), '/T'],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, check=False, timeout=15)
-        except (OSError, subprocess.SubprocessError):
-            pass
-    else:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-    try:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=15)
-    except (subprocess.TimeoutExpired, OSError):
-        pass
+    return _resolve_render_backend(preference, platform=os.name)
 
 
 def _run_compose_once(cmd, compile_dir, compile_timeout):
@@ -134,150 +109,9 @@ def compile_slide_irs(ir_paths: list[str | Path], output_dir: str | Path, *,
     raise RuntimeError(f'compose_objects timed out after {compile_timeout:g}s ({max_attempts} attempts)') from last_timeout
 
 
-def render_pptx_slides_once(
-    pptx_path: str | Path,
-    ir_paths: list[str | Path],
-    out_dir: str | Path,
-    fallback_previews: list[Path] = (),
-) -> list[Path]:
-    """Export each slide through the selected renderer; surface native-render failures."""
-    out_root = Path(out_dir)
-    backend = 'preview'
-    if out_root.exists():
-        shutil.rmtree(out_root, ignore_errors=True)
-    try:
-        from ...native_worker.key_pool_adapter import render_preference
-        backend = resolve_render_backend(render_preference.get())
-        if backend == 'libreoffice':
-            import fitz
-            executable = shutil.which('soffice') or shutil.which('libreoffice')
-            if not executable:
-                raise RuntimeError('LibreOffice unavailable')
-            out_root.mkdir(parents=True, exist_ok=True)
-            profile = (out_root / ('profile-' + uuid4().hex)).resolve()
-            try:
-                subprocess.run([executable, '-env:UserInstallation=' + profile.as_uri(), '--headless',
-                                '--convert-to', 'pdf', '--outdir', str(out_root.resolve()),
-                                str(Path(pptx_path).resolve())], check=True, timeout=180)
-                rendered = []
-                with fitz.open(out_root / (Path(pptx_path).stem + '.pdf')) as document:
-                    if len(document) != len(ir_paths):
-                        raise ValueError('Rendered slide count mismatch')
-                    for index, page in enumerate(document, 1):
-                        destination = out_root / f'page-{index:02d}-before.png'
-                        page.get_pixmap(matrix=fitz.Matrix(2, 2)).save(destination)
-                        rendered.append(destination)
-            finally:
-                shutil.rmtree(profile, ignore_errors=True)
-            return rendered
-        if backend == 'preview':
-            raise RuntimeError('Compiler preview rendering selected')
-        from ...parallel_office import inspect
-        inspect(pptx_path, ir_paths, out_root, render_only=True)
-        rendered = [out_root / f'page-{i:02d}-before.png' for i in range(1, len(ir_paths) + 1)]
-        if all(p.is_file() for p in rendered):
-            return rendered
-        raise RuntimeError('Office did not export every slide')
-    except Exception as error:
-        out_root.mkdir(parents=True, exist_ok=True)
-        (out_root / 'office-error.json').write_text(json.dumps({
-            'backend': 'preview_fallback', 'error_type': type(error).__name__, 'error': str(error),
-        }, ensure_ascii=False, indent=2), encoding='utf-8')
-        if backend != 'preview':
-            raise RuntimeError(f'{backend} rendering failed') from error
-    out_root.mkdir(parents=True, exist_ok=True)
-    out: list[Path] = []
-    for i, fp in enumerate(fallback_previews, 1):
-        dst = out_root / f'page-{i:02d}-before.png'
-        shutil.copy2(fp, dst)
-        out.append(dst)
-    return out
+from ...svg_ooxml import attach_svg_blips_to_pptx, _default_xml
 
+from ...office_host import render_pptx_slides_once
 
-def attach_svg_blips_to_pptx(pptx_path: Path, ir_paths: list[str | Path]) -> int:
-    """Attach Office SVG extensions without replacing the PNG fallback."""
-    import xml.etree.ElementTree as ET
-    import zipfile
-    namespaces = {'p': 'http://schemas.openxmlformats.org/presentationml/2006/main', 'a': 'http://schemas.openxmlformats.org/drawingml/2006/main', 'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'asvg': 'http://schemas.microsoft.com/office/drawing/2016/SVG/main'}
-    for prefix, uri in namespaces.items():
-        ET.register_namespace(prefix, uri)
-    q = lambda prefix, name: '{' + namespaces[prefix] + '}' + name
-    with zipfile.ZipFile(pptx_path) as archive:
-        entries = {name: archive.read(name) for name in archive.namelist()}
-    count = 0
-    for index, ir_path in enumerate(ir_paths, 1):
-        ir_path = Path(ir_path)
-        ir = json.loads(ir_path.read_text('utf-8-sig'))
-        disabled_vectors = {asset['id'] for asset in ir.get('assets', []) if asset.get('is_svg_vector') is False}
-        assets = {asset['id']: ir_path.parent / asset['path'] for asset in ir.get('assets', [])}
-        slide_name = f'ppt/slides/slide{index}.xml'
-        rel_name = f'ppt/slides/_rels/slide{index}.xml.rels'
-        slide = ET.fromstring(entries[slide_name]); rels = ET.fromstring(entries[rel_name])
-        def nodes(items):
-            for item in items:
-                yield item
-                yield from nodes(item.get('children', []))
-        for node in nodes(ir.get('nodes', [])):
-            if node.get('type') != 'image': continue
-            asset_id = node.get('asset_id', node.get('asset'))
-            if asset_id in disabled_vectors: continue
-            png = assets.get(asset_id)
-            if png is None or not png.with_suffix('.svg').exists(): continue
-            vector = png.with_suffix('.svg').read_bytes()
-            try:
-                if ET.fromstring(vector).tag.split('}')[-1] != 'svg': continue
-            except ET.ParseError: continue
-            for pic in slide.findall('.//p:pic', namespaces):
-                properties = pic.find('p:nvPicPr/p:cNvPr', namespaces)
-                if properties is None or properties.get('name') != node['id']: continue
-                blip = pic.find('p:blipFill/a:blip', namespaces)
-                if blip is None or blip.find('.//asvg:svgBlip', namespaces) is not None: continue
-                import re
-                safe_id = re.sub(r'[^a-zA-Z0-9_-]', '_', str(asset_id))
-                media_name = f'svg_s{index}_{safe_id}.svg'
-                rid = 'rIdSvg' + uuid4().hex
-                ET.SubElement(rels, '{http://schemas.openxmlformats.org/package/2006/relationships}Relationship', {'Id': rid, 'Type': namespaces['r'] + '/image', 'Target': '../media/' + media_name})
-                ext_list = blip.find('a:extLst', namespaces)
-                if ext_list is None: ext_list = ET.SubElement(blip, q('a','extLst'))
-                ext = ET.SubElement(ext_list,q('a','ext'), {'uri':'{96DAC541-7B7A-43D3-8B79-37D633B846F1}'})
-                ET.SubElement(ext,q('asvg','svgBlip'),{q('r','embed'):rid})
-                entries['ppt/media/' + media_name] = vector; count += 1
-        entries[slide_name] = ET.tostring(slide,encoding='utf-8',xml_declaration=True)
-        entries[rel_name] = _default_xml(rels)
-    if not count: return 0
-    content = ET.fromstring(entries['[Content_Types].xml'])
-    if not any(e.get('Extension') == 'svg' for e in content):
-        ET.SubElement(content,'{http://schemas.openxmlformats.org/package/2006/content-types}Default',{'Extension':'svg','ContentType':'image/svg+xml'})
-    entries['[Content_Types].xml'] = _default_xml(content)
-    for name, data in entries.items():
-        if name.endswith(('.xml', '.rels', '.svg')):
-            ET.fromstring(data)
-        if name.endswith('.xml.rels') and name.startswith('ppt/slides/'):
-            for relationship in ET.fromstring(data):
-                if relationship.get('Id', '').startswith('rIdSvg'):
-                    target = relationship.get('Target', '')
-                    if not target.startswith('../media/') or 'ppt/' + target[3:] not in entries:
-                        raise ValueError('Missing SVG relationship target')
-    if not any(item.get('Extension') == 'svg' and item.get('ContentType') == 'image/svg+xml' for item in content):
-        raise ValueError('Missing SVG content type')
-    temporary = pptx_path.with_suffix('.' + uuid4().hex + '.tmp')
-    try:
-        with zipfile.ZipFile(temporary,'w',zipfile.ZIP_DEFLATED) as archive:
-            for name,data in entries.items(): archive.writestr(name,data)
-        os.replace(temporary,pptx_path)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return count
-
-
-def _default_xml(root):
-    """Serialize package XML without changing ElementTree's global namespace registry."""
-    from copy import deepcopy
-    import xml.etree.ElementTree as ET
-    namespace = root.tag.split('}')[0][1:]
-    clean = deepcopy(root)
-    for element in clean.iter():
-        if element.tag.startswith('{' + namespace + '}'):
-            element.tag = element.tag.split('}', 1)[1]
-    clean.set('xmlns', namespace)
-    return ET.tostring(clean, encoding='utf-8', xml_declaration=True)
+def _terminate_process_tree(proc):
+    return _host_terminate_process_tree(proc, platform=os.name, killpg=getattr(os, "killpg", None))

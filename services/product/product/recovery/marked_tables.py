@@ -16,7 +16,7 @@ from ..parallel_contracts import SceneGraph
 from ..parallel_fusion import fuse_incremental_scene
 from ..parallel_rebuild import adapt, array_sha
 from ..parallel_store import key
-from ..pipeline import ROOT, compiler_runtime
+from ..office_host import ROOT, compiler_runtime
 from .container_stage import _hex
 from .marked_ownership import record_claims
 

@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Local-only disputed text evidence. No OCR over an entire page, no downloads."""
 import json
 from functools import lru_cache

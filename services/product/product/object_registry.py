@@ -1,3 +1,4 @@
+# Deprecated Gen 3: retained for historical ObjectClosure/2 fixtures.
 """Immutable assets plus compare-and-swap scene publication after four gates."""
 import copy
 import hashlib

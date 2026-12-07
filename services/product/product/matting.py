@@ -28,7 +28,7 @@ import numpy as np
 from PIL import Image
 
 from .materialize import digest
-from .object_extract import rectangle
+from .perception_io import rectangle
 from .parallel_config import ROOT
 from .resource_lease import lease
 
@@ -106,9 +106,8 @@ def binding() -> dict | None:
 @lru_cache(maxsize=2)
 def _ort_session(model_path: str, python_path: str):
     if python_path and Path(python_path).is_dir():
-        if python_path in sys.path:
-            sys.path.remove(python_path)
-        sys.path.insert(0, python_path)
+        from .repo_bootstrap import bootstrap
+        bootstrap(str(Path(python_path).resolve()), prioritize=True)
     import onnxruntime as ort
     opts = ort.SessionOptions()
     opts.log_severity_level = 3
