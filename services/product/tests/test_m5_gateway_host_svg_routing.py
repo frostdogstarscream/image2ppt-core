@@ -390,6 +390,58 @@ def test_multilevel_query_names_and_secret_values(passes):
     assert _decode_multi('API%255FKEY', 1) == 'API%5FKEY'
 
 
+@pytest.mark.parametrize('secret', ['x', 'a+', '密钥'])
+@pytest.mark.parametrize('passes', [1, 2, 3])
+@pytest.mark.parametrize('escape_case', ['upper', 'lower', 'mixed'])
+def test_short_encoded_secrets_have_no_length_exemption(secret, passes, escape_case):
+    from product.model_gateway import credential_scope, redact_transport
+    encoded = ''.join(f'%{byte:02X}' for byte in secret.encode('utf-8'))
+    for _ in range(passes - 1):
+        encoded = quote(encoded, safe='')
+    if escape_case == 'lower':
+        encoded = encoded.lower()
+    elif escape_case == 'mixed':
+        encoded = re.sub(r'%[0-9A-Fa-f]{2}',
+                         lambda match: match[0].lower() if match.start() % 2 else match[0].upper(), encoded)
+    with credential_scope({}, (secret,)):
+        assert redact_transport(encoded) == '***'
+        assert redact_transport('?credential=' + encoded) == '?credential=***'
+
+
+@pytest.mark.parametrize('secret', ['x', 'a+', '密钥'])
+def test_short_secret_in_decoded_query_scrubs_entire_value(secret):
+    from product.model_gateway import credential_scope, redact_transport
+    value = 'before-' + secret + '-after'
+    for _ in range(3):
+        value = quote(value, safe='')
+    with credential_scope({}, (secret,)):
+        assert redact_transport('?credential=' + value) == '?credential=***'
+
+
+def test_short_basic_password_is_redacted_in_logs_and_exceptions(caplog):
+    def handle(request):
+        logging.getLogger('httpcore.late_' + uuid4().hex).warning('password=%s', '%61%2b')
+        raise httpx.ConnectError('password=%61%2b')
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client, pytest.raises(httpx.TransportError) as caught:
+        ModelGateway().request('https://user:a%2B@fixture.test/v1', json={}, headers={}, client=client)
+    assert 'password=***' in caplog.text and '%61%2b' not in caplog.text
+    assert str(caught.value) == 'password=***'
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize('delimiter', ['?', '&'])
+def test_delimiter_heavy_query_redaction_is_linear(delimiter):
+    from time import perf_counter
+    from product.model_gateway import credential_scope, redact_transport
+    value = delimiter * 100000
+    with credential_scope({'Authorization': 'Bearer fixture-timing-key'}):
+        started = perf_counter()
+        result = redact_transport(value)
+        elapsed = perf_counter() - started
+    assert result == value
+    assert elapsed < .25, f'Redacting {delimiter!r} delimiters took {elapsed:.4f}s'
+
+
 @pytest.mark.parametrize('kind', ['gateway', 'pool', 'provider', 'go'])
 @pytest.mark.parametrize('error_type', [httpx.InvalidURL, httpx.ConnectError, ValueError])
 def test_transport_errors_have_no_retained_exception_chain(kind, error_type, monkeypatch):

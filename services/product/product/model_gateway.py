@@ -28,12 +28,12 @@ def redact_transport(value):
         sensitive = {'key', 'api_key', 'apikey', 'token', 'access_token', 'secret', 'password', 'auth', 'api-key'}
         decoded_value = _decode_multi(match[3])
         if (_decode_multi(match[2]).lower() in sensitive
-                or any(len(secret) >= 4 and secret in decoded_value for secret in secrets)):
+                or any(secret and secret in decoded_value for secret in secrets)):
             return match[1] + match[2] + '=***'
         return match[0]
-    text = re.sub(r"([?&])([^=&\s]+)=([^&\s\"']*)", query, text)
+    text = re.sub(r"([?&])([^=?&\s\"']+)=([^&\s\"']+)", query, text)
     for secret in secrets:
-        if len(secret) >= 4:
+        if secret:
             characters = []
             for character in secret:
                 if character == ' ':
@@ -43,8 +43,6 @@ def redact_transport(value):
                     characters.append('(?:' + re.escape(character) + '|' + encoded + ')')
             pattern = re.compile(''.join(characters), re.IGNORECASE)
             text = pattern.sub('***', text)
-        elif secret:
-            text = text.replace(secret, '***')
     text = re.sub(r'(?i)(https?://)[^/\s@]+@', r'\1***@', text)
     text = re.sub(r"(?i)(bearer\s+)[^\s\"']+", r'\1***', text)
     return text
