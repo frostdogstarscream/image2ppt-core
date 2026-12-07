@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import math
+import signal
 import os
 from pathlib import Path
 import shutil
@@ -29,6 +31,11 @@ def _terminate_process_tree(proc):
                            stderr=subprocess.DEVNULL, check=False, timeout=15)
         except (OSError, subprocess.SubprocessError):
             pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
     try:
         if proc.poll() is None:
             proc.kill()
@@ -40,10 +47,10 @@ def _terminate_process_tree(proc):
 def _run_compose_once(cmd, compile_dir, compile_timeout):
     with (compile_dir / 'compiler.stdout').open('w', encoding='utf-8') as out_f, (compile_dir / 'compiler.stderr').open('w', encoding='utf-8') as err_f:
         proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out_f,
-                                stderr=err_f, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+                                stderr=err_f, start_new_session=os.name != 'nt', creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         try:
             returncode = proc.wait(timeout=compile_timeout)
-        except subprocess.TimeoutExpired:
+        except BaseException:
             _terminate_process_tree(proc)
             raise
     if returncode != 0:
@@ -54,9 +61,10 @@ def _run_compose_once(cmd, compile_dir, compile_timeout):
 def compile_slide_irs(ir_paths: list[str | Path], output_dir: str | Path, *,
                       timeout_s: int | float | None = None, max_attempts: int = 2) -> dict:
     """Compile SlideIR 0.1 files into a verified multi-slide PPTX via compose_objects.mjs."""
-    if max_attempts < 1:
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
         raise ValueError('max_attempts must be at least 1')
-    if timeout_s is not None and not timeout_s > 0:
+    if timeout_s is not None and (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float))
+                                  or not math.isfinite(timeout_s) or timeout_s <= 0):
         raise ValueError('timeout_s must be positive')
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
