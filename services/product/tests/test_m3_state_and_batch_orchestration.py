@@ -176,3 +176,97 @@ def test_explicit_lineage_couples_and_restores_parent(monkeypatch, representatio
     merged = _merge_accepted_groups_into_state(before, after, {'badge', representation}, [])
     assert merged['asset_bundle'].suppressed_shape_ids == []
     assert merged['asset_bundle'].preserved_shell_shape_ids == ['badge']
+
+@pytest.mark.parametrize('depth', [2, 3])
+def test_transitive_lineage_grouping_and_rollback(monkeypatch, depth):
+    from product.native_synthesis.regional_gate import _merge_accepted_groups_into_state, build_disjoint_patch_groups
+    from product.native_synthesis.contracts import NativeSlideBlueprint
+    from product.native_synthesis import asset_cutout
+    chain = ['badge', 'child'] + (['intermediate'] if depth == 3 else []) + ['svec-child']
+    measured = SlideState(blueprint=NativeSlideBlueprint(shapes=[dict(id='badge', role='circle_badge', bbox=[20,20,40,40])]),
+                         text_nodes=[], parent_of={}, host_of={}, shape_styles={})
+    for parent, child in zip(chain, chain[1:]):
+        measured.lineage.record(parent, child, 'solid_png')
+    assert measured.lineage.source_for(chain[-1]) == 'badge'
+    assert list(measured.lineage.reprs_for('badge')) == chain[1:]
+    before = dict(measured=measured, asset_bundle=dict(assets=[], preserved_shell_shape_ids=['badge']))
+    after = dict(measured=measured, asset_bundle=dict(assets=[dict(id=chain[-1], bbox=[20,20,40,40], path='badge.png')],
+                                                  suppressed_shape_ids=chain[:-1]))
+    groups = build_disjoint_patch_groups(before, after, (100,100))
+    assert any({'badge', chain[-1]} <= set(group['object_ids']) for group in groups)
+    monkeypatch.setattr(asset_cutout, 'duplicate_badge_icons', lambda *a, **k: {chain[-1]})
+    merged = _merge_accepted_groups_into_state(before, after, set(chain), [])
+    assert merged['asset_bundle'].suppressed_shape_ids == []
+    assert merged['asset_bundle'].preserved_shell_shape_ids == ['badge']
+
+
+def test_lineage_cycles_and_surviving_siblings():
+    lineage = EntityLineage()
+    lineage.record('badge', 'badge', 'solid_png')
+    assert lineage.sources == {}
+    lineage.record('badge', 'child', 'solid_png')
+    lineage.record('child', 'tip', 'vector_custom')
+    lineage.record('badge', 'sibling', 'solid_png')
+    assert lineage.released_sources(['tip'], ['sibling']) == set()
+    assert lineage.released_sources(['tip'], []) == {'badge', 'child'}
+    lineage.record('tip', 'badge', 'solid_png')
+    assert {lineage.source_for(key) for key in ('badge', 'child', 'tip')} == {'badge'}
+    assert list(lineage.reprs_for('badge')) == ['child', 'tip', 'sibling']
+    assert len(lineage.ancestors_for('tip')) == 2
+
+
+@pytest.mark.parametrize('depth', [2, 3])
+def test_extraction_releases_entire_lost_chain(tmp_path, monkeypatch, depth):
+    from product.native_synthesis.assets import extractor
+    from product.native_synthesis import svg_vectorizer
+    from product.native_synthesis.contracts import NativeSlideBlueprint
+    monkeypatch.setattr(svg_vectorizer, 'try_vectorize_assets', lambda *a, **k: {})
+    chain = ['badge', 'child'] + (['intermediate'] if depth == 3 else []) + ['svec-child']
+    measured = SlideState(preserved_shell_shape_ids=['badge'])
+    for parent, child in zip(chain, chain[1:]):
+        measured.lineage.record(parent, child, 'solid_png')
+    def fallback(**kwargs):
+        kwargs['suppressed_shape_ids'].extend(chain[:-1])
+        kwargs['shape_suppression_owner']['badge'] = chain[-1]
+        Image.new('RGBA', (20,20), (0,0,0,0)).save(kwargs['png_path'])
+        kwargs['extracted_assets'].append(dict(id=chain[-1], asset_kind='icon', bbox=[20,20,20,20], path=kwargs['rel_asset_path']))
+    monkeypatch.setattr(extractor, '_extract_asset_pixels', fallback)
+    plan = NativeSlideBlueprint(shapes=[dict(id='badge', role='circle_badge', bbox=[15,15,30,30])],
+                               visual_assets=[dict(id=chain[-1], asset_kind='icon', parent_id='badge', bbox=[20,20,20,20])])
+    _, meta = extractor.extract_visual_assets(np.full((100,100,3), 255, np.uint8), plan, {}, {}, [], tmp_path,
+                                              use_matting=False, measured=measured)
+    assert meta['suppressed_shape_ids'] == []
+    assert meta['preserved_shell_shape_ids'] == ['badge']
+
+
+@pytest.mark.parametrize('external', [False, True])
+def test_nested_ir_resources_compile_without_touching_main(tmp_path, external):
+    from product.native_synthesis.emit.ir_emitter import synthesize_slide_ir
+    from product.native_synthesis.contracts import NativeSlideBlueprint
+    from product.native_synthesis.compiler_bridge import compile_slide_irs
+    from product.materialize import digest
+    root = tmp_path/'work'
+    (root/'assets').mkdir(parents=True)
+    source = root/'source.png'
+    Image.new('RGB', (160,90), 'white').save(source)
+    icon = root/'assets/icon.png'
+    Image.new('RGB', (20,20), 'red').save(icon)
+    plan = NativeSlideBlueprint(shapes=[dict(id='card',role='card',bbox=[5,5,80,70])],
+                               visual_assets=[dict(id='icon',asset_kind='icon',parent_id='card',bbox=[10,10,20,20])])
+    rgba = np.full((70,80,4), 255, dtype=np.uint8)
+    measured = SlideState(blueprint=plan, text_nodes=[], shape_styles={}, parent_of={'icon':'card'}, host_of={},
+                         decorations={'card': {'card_rgba': rgba, 'card_bbox': [5,5,80,70]}})
+    main = root/'slideir.json'
+    main.write_bytes(b'untouched')
+    destination = (tmp_path/'other' if external else root)/'nested/sub/candidate.json'
+    ir, path = synthesize_slide_ir(source, digest(source), (160,90), (160,90), measured,
+        dict(color='FFFFFF',asset_id='bg',asset_path='source.png',sha256=digest(source)),
+        extracted_assets=[dict(id='icon',asset_kind='icon',bbox=[10,10,20,20],parent_id='card',path='assets/icon.png',sha256=digest(icon))],
+        out_dir=root, output_ir_path=destination)
+    assert len(ir['assets']) >= 3
+    for relative in [ir['source_image'], *[asset['path'] for asset in ir['assets']]]:
+        assert (path.parent/relative).is_file()
+        assert (path.parent/relative).resolve().is_relative_to(path.parent.resolve())
+    compiled = compile_slide_irs([path], tmp_path/'compiled')
+    assert Path(compiled['pptx']).is_file()
+    assert main.read_bytes() == b'untouched'

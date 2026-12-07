@@ -3,11 +3,10 @@ from __future__ import annotations
 from ..core.lineage import EntityLineage
 from ..contracts import AssetBundle, AssetPatch, CVAnchorPack, CleanedOCRLine
 from PIL import Image
-from ..contracts import NativeShapeSpec, NativeSlideBlueprint
+from ..contracts import NativeShapeSpec, NativeSlideBlueprint, VisualAssetSpec
 from pathlib import Path
 from collections.abc import Sequence
 from ...contracts import Shape
-from ..contracts import VisualAssetSpec
 from ..core.geometry import clip_box as _clip_box
 from ..core.geometry import inter_area as _inter_area_box
 from ..core.geometry import union_box as _union_box
@@ -718,8 +717,9 @@ def extract_visual_assets(
             asset['sha256'] = digest(file)
         safe_assets.append(asset)
     dropped_ids = {a['id'] for a in extracted_assets} - {a['id'] for a in safe_assets}
-    suppressed_shape_ids = [sid for sid in suppressed_shape_ids if sid not in {lineage.source_for(aid) for aid in dropped_ids}]
-    shells.update(initial_shells & {lineage.source_for(aid) for aid in dropped_ids})
+    released = lineage.released_sources(dropped_ids, [a['id'] for a in safe_assets])
+    suppressed_shape_ids = [sid for sid in suppressed_shape_ids if sid not in released]
+    shells.update(initial_shells & released)
     suppressed_text_ids = [tid for tid in suppressed_text_ids if tid in initial_suppressed_text_ids or not icon_text_owners.get(tid) or not icon_text_owners[tid].issubset(dropped_ids)]
     extracted_assets = safe_assets
     for asset in extracted_assets:

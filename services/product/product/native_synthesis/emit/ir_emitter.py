@@ -1,5 +1,6 @@
 """Stage 6 SlideIR 0.1 DAG-topological emitter synchronized with `scripts/ir.mjs` & `scripts/pptx_xml.py`."""
 from __future__ import annotations
+from .resource_staging import stage_ir_resources
 from . import group_order as _helpers_group_order
 from ..core.geometry import clamp_canvas_bbox as _clamp_canvas_bbox
 from ..core.geometry import square_canvas_bbox as _square_canvas_bbox
@@ -46,8 +47,7 @@ def synthesize_slide_ir(
     promotion_report: list[dict] | None = None,
     output_ir_path: str | Path | None = None,
 ) -> tuple[dict, Path]:
-    """Assemble validated SlideIR 0.1 JSON via topological DFS over the unified
-    `shapes | host_photos` DAG without mutating `measured` or `extracted_assets`."""
+    """Emit SlideIR from the shape/photo DAG without mutating measured state or assets."""
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     staged_source = _helpers_group_order._stage_source(Path(source_path), source_sha256, out_root)
@@ -744,7 +744,7 @@ def synthesize_slide_ir(
                 if field in calibrated:
                     node[field] = copy.deepcopy(calibrated[field])
     ir_path = Path(output_ir_path) if output_ir_path is not None else out_root / 'slideir.json'
-    ir_path.parent.mkdir(parents=True, exist_ok=True)
+    stage_ir_resources(ir, out_root, ir_path)
     write(ir_path, ir)
     return ir, ir_path
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]

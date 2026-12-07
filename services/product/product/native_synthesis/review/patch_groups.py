@@ -198,10 +198,12 @@ def build_disjoint_patch_groups(
             oid = owners[oid]
         return oid
 
+    lineage = EntityLineage()
+    for measured in (m1, m2):
+        registry = measured.get('lineage') or EntityLineage()
+        lineage.sources.update(registry.sources)
+        lineage.kinds.update(registry.kinds)
     for oid in owners:
-        lineage = m2.get('lineage') or EntityLineage()
-        if oid not in lineage.sources and m1.get('lineage'):
-            lineage = m1['lineage']
         native_id = lineage.source_for(oid)
         if native_id in owners:
             owners[root(oid)] = root(native_id)

@@ -196,14 +196,11 @@ def _merge_accepted_groups_into_state(
     replacement_ids = {aid for aid in duplicates | rejected_replacements
                        if lineage.source_for(aid) != aid}
     surviving_ids = {a['id'] for a in merged_assets}
-    restored_ids = {lineage.source_for(aid)
-                    for aid in replacement_ids - surviving_ids}
-    restored_ids -= {lineage.source_for(aid)
-                     for aid in surviving_ids if lineage.source_for(aid) != aid}
+    restored_ids = lineage.released_sources(replacement_ids - surviving_ids, surviving_ids)
     restored_ids &= set(sup_s_merged)
     merged_shapes = {shape.id: shape for shape in bp1.shapes}
-    restored_ids = {sid for sid in restored_ids if sid in merged_shapes and not any(
-        asset.get('is_composite_widget') and _inter_area(merged_shapes[sid].bbox, asset['bbox']) > 0
+    restored_ids = {sid for sid in restored_ids if not any(
+        sid in merged_shapes and asset.get('is_composite_widget') and _inter_area(merged_shapes[sid].bbox, asset['bbox']) > 0
         for asset in merged_assets)}
     sup_s_merged = [sid for sid in sup_s_merged if sid not in restored_ids]
     sup_t_merged = [

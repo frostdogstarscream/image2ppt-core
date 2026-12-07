@@ -55,7 +55,11 @@ def validate_spec(spec):
 
 def _normalize_source_canvas(source_path, dst_path, target_w, target_h):
     with Image.open(source_path) as image:
-        image = image.convert('RGB')
+        if image.mode in ('RGBA', 'LA', 'PA') or (image.mode == 'P' and 'transparency' in image.info):
+            rgba = image.convert('RGBA')
+            image = Image.alpha_composite(Image.new('RGBA', rgba.size, 'white'), rgba).convert('RGB')
+        else:
+            image = image.convert('RGB')
         width, height = image.size
         if image.size == (target_w, target_h):
             image.save(dst_path)
