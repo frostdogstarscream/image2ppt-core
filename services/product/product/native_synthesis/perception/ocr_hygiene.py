@@ -581,7 +581,8 @@ DOCLAYOUT_TEXT_LABELS = frozenset({
 
 def is_text_stroke_ghost_anchor(src_lab: np.ndarray, cbox: list[float],
                                 ink_mask: np.ndarray, ocr_lines: list[CleanedOCRLine],
-                                category: str, source_kind: str) -> bool:
+                                category: str, source_kind: str,
+                                boundary_de2000: float | None = None) -> bool:
     """Reject OCR-sized strokes only when no distinct container surface exists."""
     if category not in ('container', 'pill_or_banner', 'accent_bar'):
         return False
@@ -607,13 +608,49 @@ def is_text_stroke_ghost_anchor(src_lab: np.ndarray, cbox: list[float],
     if coverage.mean() < 0.40 or not (bh <= 24.0 or bh <= 1.65 * max_line_h):
         return False
     interior = ~ink_mask[y0:y1, x0:x1].astype(bool)
-    if interior.mean() < 0.12 or interior.sum() < 12:
-        return True
     rx0, ry0, rx1, ry1 = max(0, x0-3), max(0, y0-3), min(width, x1+3), min(height, y1+3)
     ring = ~ink_mask[ry0:ry1, rx0:rx1].astype(bool)
     ring[y0-ry0:y1-ry0, x0-rx0:x1-rx0] = False
     if not ring.any():
         return False
-    inside_lab = np.median(src_lab[y0:y1, x0:x1][interior], axis=0)
     outside_lab = np.median(src_lab[ry0:ry1, rx0:rx1][ring], axis=0)
-    return bool(delta_e_cie2000(inside_lab, outside_lab) < 10.0)
+    crop = src_lab[y0:y1, x0:x1]
+    perimeter = np.ones(interior.shape, dtype=bool)
+    perimeter[2:-2, 2:-2] = False
+    if interior.mean() < 0.12 or interior.sum() < 12:
+        # A reversed ink mask may classify a solid badge fill as text.
+        samples = crop[perimeter]
+        spread = np.percentile(samples, 85, axis=0) - np.percentile(samples, 15, axis=0)
+        if np.all(spread <= 10.0) and delta_e_cie2000(np.median(samples, axis=0), outside_lab) >= 10.0:
+            return False
+        return True
+    inside_pixels = crop[interior]
+    inside_lab = np.median(inside_pixels, axis=0)
+    if bh >= 16.0 and bw >= 24.0:
+        # Ignore OCR ink, but retain border pixels outside the OCR footprint.
+        usable = interior | ~coverage
+        sides = [(slice(0, 2), slice(None)), (slice(-2, None), slice(None)),
+                 (slice(None), slice(0, 2)), (slice(None), slice(-2, None))]
+        distinct_sides = 0
+        continuous_sides = 0
+        for side in sides:
+            valid = usable[side]
+            if not valid.any():
+                continue
+            pixels = crop[side][valid]
+            contrast = np.maximum(delta_e_cie2000(pixels, outside_lab),
+                                  delta_e_cie2000(pixels, inside_lab))
+            if np.median(contrast) >= 8.0:
+                distinct_sides += 1
+            # Require distributed perimeter support, not isolated glyph pixels.
+            edge_contrast = np.maximum(delta_e_cie2000(crop[side], outside_lab),
+                                       delta_e_cie2000(crop[side], inside_lab))
+            supported = valid & (edge_contrast >= 8.0)
+            axis = 0 if supported.shape[0] == 2 else 1
+            if np.mean(np.any(supported, axis=axis)) >= 0.75:
+                continuous_sides += 1
+        if distinct_sides >= 3 or ((boundary_de2000 or 0.0) >= 12.0 and continuous_sides == 4):
+            return False
+    lightness_iqr = np.percentile(inside_pixels[:, 0], 75) - np.percentile(inside_pixels[:, 0], 25)
+    threshold = 4.5 if bh >= 15.0 and lightness_iqr <= 6.0 and interior.mean() >= 0.30 else 10.0
+    return bool(delta_e_cie2000(inside_lab, outside_lab) < threshold)

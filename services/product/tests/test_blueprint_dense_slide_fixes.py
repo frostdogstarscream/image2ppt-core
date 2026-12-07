@@ -53,6 +53,8 @@ def test_fallback_filters():
     bp = _build_deterministic_fallback_blueprint(CVAnchorPack(image_size=(150,100),anchors=anchors,ocr_lines=[line()]),150,100)
     assert {s.anchor_id for s in bp.shapes} == {'c3','c4','c5'}
     assert len(bp.visual_assets) == len(bp.text_blocks) == 1
+    assert all(a.anchor_id.startswith('v') for a in bp.visual_assets)
+    assert all(a.anchor_id.startswith('c') for a in bp.shapes)
 
 
 def test_legacy_actor():
@@ -90,6 +92,9 @@ def test_doclayout_text_labels(tmp_path):
                                   source_sha256='test',layout_data={'regions':regions})
     anchors = [a for a in pack.anchors if a.source_kind == 'doclayout']
     assert len(anchors) == 3
+    for anchor in anchors:
+        assert anchor.id.startswith('c' if anchor.category_hint == 'chart_or_table' else 'v')
+    assert sorted(a.id for a in anchors if a.id.startswith('v')) == ['v001', 'v002']
     assert {a.category_hint for a in anchors} == {'chart_or_table','icon','logo'}
 
 
@@ -101,3 +106,35 @@ def test_provider_token_body():
     actor.thinking_mode = None
     assert actor._build_body('json', {}, [], NativeSlideBlueprint)['max_tokens'] == 16000
     assert actor._build_body('json', {}, [], NativeSlideBlueprint, max_tokens=32768)['max_tokens'] == 32768
+
+
+@pytest.mark.parametrize('border', [(184,196,212), (51,51,51)])
+def test_bordered_white_dropdown_is_preserved(border):
+    rgb = np.full((60,140,3),255,dtype=np.uint8)
+    rgb[20:40,20:120] = border
+    rgb[22:38,22:118] = 255
+    ink = np.zeros(rgb.shape[:2],bool)
+    ink[25:35,30:110:3] = True
+    rgb[ink] = 0
+    ocr = CleanedOCRLine(id='l1',text='Dropdown',raw_bbox=[28,24,84,12],clean_bbox=[28,24,84,12])
+    assert not is_text_stroke_ghost_anchor(rgb_to_lab(rgb), [20,20,100,20], ink, [ocr],
+                                          'container', 'edge_wall_cc', boundary_de2000=39.94)
+
+
+@pytest.mark.parametrize('color,dense,height,expected', [
+    ((238,243,251), False, 20, False),
+    ((0,77,214), True, 20, False),
+    ((255,255,255), False, 13, True),
+])
+def test_pale_and_dense_pills_vs_plain_strokes(color, dense, height, expected):
+    rgb = np.full((60,140,3),255,dtype=np.uint8)
+    rgb[20:20+height,20:120] = color
+    ink = np.zeros(rgb.shape[:2],bool)
+    ink[23:20+height-3,25:115:3] = True
+    rgb[ink] = 255 if dense else 0
+    if dense:
+        ink[20:20+height,20:120] = True
+        assert ink[20:20+height,20:120].mean() > 0.90
+    ocr = CleanedOCRLine(id='l1',text='Label',raw_bbox=[22,22,96,height-4],clean_bbox=[22,22,96,height-4])
+    assert is_text_stroke_ghost_anchor(rgb_to_lab(rgb), [20,20,100,height], ink, [ocr],
+                                      'pill_or_banner', 'edge_wall_cc') is expected

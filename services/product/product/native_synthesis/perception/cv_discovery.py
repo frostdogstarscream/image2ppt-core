@@ -595,12 +595,12 @@ def build_cv_anchor_pack(
     final_anchors: list[CVAnchor] = []
     for idx_c, (prop, pmask) in enumerate(shape_items, 1):
         sb = prop['source_bbox']
-        if is_text_stroke_ghost_anchor(src_lab, sb, fg_ink_union, cleaned_ocr, prop['category_hint'], prop['source_kind']):
-            continue
         geom, rad_px, slant_px = _detect_corner_geometry(src_lab, sb, fg_ink_union)
         if prop.get('geometry_hint'):
             geom = prop['geometry_hint']
         bde = measure_boundary_de2000(src_lab, sb, fg_ink_union, is_ellipse=(geom == 'ellipse'))
+        if is_text_stroke_ghost_anchor(src_lab, sb, fg_ink_union, cleaned_ocr, prop['category_hint'], prop['source_kind'], boundary_de2000=bde):
+            continue
         from .canvas_field import _accept_pale_boundary
         if bde < 4.5 and not _accept_pale_boundary(src_lab, sb, fg_ink_union, cleaned_ocr, prop['category_hint'], bde) and prop['source_kind'] in ('edge_wall_cc', 'nested_cc') and prop['category_hint'] != 'scenery':
             continue
@@ -638,7 +638,6 @@ def build_cv_anchor_pack(
         ):
             continue
         bde = measure_boundary_de2000(src_lab, sb, fg_ink_union, is_ellipse=False)
-        aid = f'c{len(final_anchors) + 1:03d}'
         pol = _surface_polarity_hint(src_lab, sb, fg_ink_union)
         n_ocr = sum(1 for ln in cleaned_ocr if _inter_area(sb, ln.clean_bbox) >= 0.50 * max(1.0, ln.clean_bbox[2] * ln.clean_bbox[3]))
         mref = f'anchor:{aid}'
