@@ -605,7 +605,8 @@ def _align_text_grid(
                 est_w = max_em * 1.01 * (cur_pt * PX_PER_PT) + bullet_extra
                 if est_w > tn['bbox'][2] * 0.99:
                     raw_cand = round(((tn['bbox'][2] - bullet_extra) * 0.985) / (max_em * 1.01 * PX_PER_PT), 1)
-                    cand_pt = min(cur_pt, max(5.5, round(cur_pt * 0.72, 1), min(round(cur_pt - 0.5, 1), raw_cand)))
+                    floor_pt = 5.5 if cur_pt < 8.5 else 8.5
+                    cand_pt = min(cur_pt, max(floor_pt, round(cur_pt * 0.72, 1), min(round(cur_pt - 0.5, 1), raw_cand)))
                     fit_pt = cand_pt if fit_pt is None else min(fit_pt, cand_pt)
 
             # Vertical fit check for wrapped multi-line & bullet-list bodies inside card/subcard

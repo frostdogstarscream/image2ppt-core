@@ -395,7 +395,7 @@ def _text_row_center_bounds(tn, text_nodes, parent_of, shape, left, right):
 
 
 def _is_numbered_list_item(text: str) -> bool:
-    return bool(re.match(r'^\s*(?:\d+[.\u3001\)]|[\uff08(]\d+[)\uff09]|[\u2460-\u2469])\s*\S', text))
+    return bool(re.match(r'^\s*(?:\d{1,2}(?:\.(?!\d)|[\u3001\)])|[\uff08(]\d{1,2}[)\uff09]|[\u2460-\u2469])\s*\S', text))
 
 
 def _group_ocr_lines_into_rows(lines: Sequence[dict]) -> tuple[list[str], list[list[float]]]:

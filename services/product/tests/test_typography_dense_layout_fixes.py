@@ -51,3 +51,44 @@ def test_bullet_output(text,bullet):
 @pytest.mark.parametrize('text',['1. item','2\u3001item','3) item','(1) item','\uff081\uff09item','\u2460item'])
 def test_numbered_prefix(text):
     assert _is_numbered_list_item(text)
+
+
+@pytest.mark.parametrize('text', ['3.5% growth', '19.5%~23.5%', '2024.05.20 release'])
+@pytest.mark.parametrize('prefix', ['', '\u2022 '])
+def test_decimal_and_date_bullets(text, prefix):
+    assert not _is_numbered_list_item(text)
+    test_bullet_output(prefix + text, True)
+
+
+@pytest.mark.parametrize('text', ['1. Check oxygen', '2\u3001Ventilate', '(3) Tools', '\u2460 Safety'])
+def test_numbered_items_suppress_only_inferred_bullets(text):
+    assert _is_numbered_list_item(text)
+    test_bullet_output(text, False)
+    test_bullet_output('\u2022 ' + text, True)
+
+
+@pytest.mark.parametrize('size,minimum', [(7.0, 5.5), (12.0, 8.5), (8.5, 8.5)])
+def test_grid_horizontal_shrink_floor(size, minimum):
+    from product.native_synthesis.style_layout.text_grid import _align_text_grid
+
+    node = dict(id='body', text='Long line of body text\nSecond long line',
+                bbox=[20, 200, 28, 100], font=dict(size_pt=size), align='left', wrap=True)
+    blueprint = NativeSlideBlueprint(shapes=[dict(id='card', role='card', bbox=[10, 180, 80, 400])])
+    _align_text_grid([node], blueprint, {'body': 'card'}, (1280, 720),
+                     locked_fields={'body': {'bbox'}})
+    fitted = node['font']['size_pt']
+    assert minimum <= fitted <= size
+    if size != minimum:
+        assert fitted < size
+    if size == 7:
+        assert fitted < 8.5
+
+
+def test_narrow_ellipse_siblings_keep_separate_bounds():
+    blueprint = NativeSlideBlueprint(shapes=[dict(id='oval', role='subcard', geometry='ellipse',
+                                                 bbox=[100, 100, 300, 140])])
+    nodes = [dict(id=f'label{i}', text='AB', bbox=[x, 155, 28, 20],
+                  source_text_bbox=[x, 155, 28, 20], align='center', font=dict(size_pt=7))
+             for i, x in enumerate((180, 270))]
+    _enforce_ellipse_chord_bounds(nodes, blueprint, {n['id']: 'oval' for n in nodes}, (1280, 720))
+    assert [n['bbox'] for n in nodes] == [[180, 155, 28, 20], [270, 155, 28, 20]]

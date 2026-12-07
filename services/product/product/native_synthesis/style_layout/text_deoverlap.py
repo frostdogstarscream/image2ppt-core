@@ -196,7 +196,7 @@ def _enforce_ellipse_chord_bounds(
         cx0, cx1 = _container_usable_chord_x(p_sh, ty, ty + th, pad_x=8.0)
         nx = max(tx, cx0)
         nx1 = min(tx + tw, cx1)
-        if nx1 - nx < 36.0:
+        if nx1 - nx < 36.0 and not _has_horizontal_text_sibling(tn, text_nodes, parent_of):
             nx = cx0
             nx1 = cx1
         fitted_width = max(24.0, nx1 - nx)

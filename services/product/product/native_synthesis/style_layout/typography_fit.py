@@ -712,7 +712,7 @@ def _calibrate_text_block(
                 'line_spacing_pt': line_spacing,
                 'space_before_pt': 0.0,
                 'space_after_pt': after_pt,
-                **({'bullet': {'char': '•', 'color': dot_color, 'size_pct': 130}} if (is_b or tb.is_bullet_list) and not _is_numbered_list_item(line_txt) else {}),
+                **({'bullet': {'char': '•', 'color': dot_color, 'size_pct': 130}} if is_b or (tb.is_bullet_list and not _is_numbered_list_item(line_txt)) else {}),
             }
             for line_txt, is_b in bullet_lines if line_txt
         ]
