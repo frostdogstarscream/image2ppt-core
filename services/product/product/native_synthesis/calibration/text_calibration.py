@@ -178,6 +178,7 @@ def lock_office_peer_sizes(updates, ir, groups, locks):
     from ..style_measure import _set_text_size
 
     nodes = {n['id']: n for n in ir['nodes'] if n.get('type') == 'text'}
+    recoveries = {key for key, node in updates.items() if node.pop('_office_overflow_recovery', False)}
     for ids in groups:
         peers = [nodes[k] for k in ids if k in nodes]
         if len(peers) < 2:
@@ -196,6 +197,8 @@ def lock_office_peer_sizes(updates, ir, groups, locks):
         )
         for n in peers:
             key = n['id']
+            if key in recoveries:
+                continue
             if key not in updates and not agreed:
                 continue
             candidate = updates.setdefault(key, deepcopy(n))

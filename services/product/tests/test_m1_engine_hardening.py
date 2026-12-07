@@ -183,3 +183,87 @@ def test_multiline_wrap_recovery_updates_paragraphs_and_verifies(monkeypatch):
     monkeypatch.setattr(office_loop, '_office_card_overflows', lambda *args: {})
     monkeypatch.setattr(office_loop, '_native_layout_conflicts', lambda *args: {'severe_card_overflow_names': [], 'text_on_text_overlap_pairs': []})
     assert not office_loop._verify_calibrated_text({'ir': ir, 'measured': {}, 'source_rgb': image}, image, image, changes, before, after)
+
+
+@pytest.mark.parametrize('box', [[-30, 10, 20, 20], [10, -30, 20, 20], [120, 10, 20, 20]])
+@pytest.mark.parametrize('with_mask', [False, True])
+def test_off_canvas_fence_does_not_touch_canvas(box, with_mask):
+    bp = NativeSlideBlueprint(text_blocks=[dict(id='t', bbox=box)])
+    masks = {'t': np.ones((100, 100), bool)} if with_mask else {}
+    assert not claimed_text_fence_mask(100, 100, bp, {}, None, masks, []).any()
+    original = np.ones((100, 100), bool)
+    assert np.array_equal(icon_fence(original, box), original)
+
+
+def test_partial_negative_fence_and_rgba_clip_without_shifting():
+    bp = NativeSlideBlueprint(text_blocks=[dict(id='t', bbox=[-10, 10, 20, 20])])
+    fence = claimed_text_fence_mask(100, 100, bp, {}, None, {}, [])
+    assert fence[:, :10].any() and not fence[:, 10:].any()
+    assert fence[11, 0]
+    rgba = np.full((20, 20, 4), 255, np.uint8)
+    result, box = fence_rgba(rgba, [-10, 10, 20, 20], np.ones((100, 100), bool))
+    assert box == [-10, 10, 10, 20] and result.shape == (20, 10, 4)
+    with pytest.raises(ValueError, match='dimensions'):
+        fence_rgba(rgba, [0, 0, 10, 10], fence)
+
+
+@pytest.mark.parametrize('multiline_peer', [False, True])
+def test_office_loop_keeps_recovery_and_nested_run_sizes(tmp_path, monkeypatch, multiline_peer):
+    import json
+    from PIL import Image
+    from product.native_synthesis import pipeline
+    from product.materialize import digest
+    node = dict(id='t', type='text', text='a\nb\nc', bbox=[10, 10, 150, 60],
+                source_text_bbox=[10, 10, 150, 60], font={'size_pt': 18}, color='000000',
+                runs=[{'text': 'a', 'font': {'size_pt': 12, 'bold': True}}],
+                paragraphs=[{'text': 'a', 'font': {'size_pt': 18}, 'runs': [{'text': 'a', 'font': {'size_pt': 18, 'color': '123456'}}]}])
+    peer = dict(id='p', type='text', text='x\ny' if multiline_peer else 'x', bbox=[180, 10, 80, 60],
+                source_text_bbox=[180, 10, 80, 60], font={'size_pt': 18}, color='000000')
+    ir = {'nodes': [node, peer]}
+    path = tmp_path / 'base.json'
+    path.write_text(json.dumps(ir))
+    source = np.full((140, 300, 3), 255, np.uint8)
+    pages = [dict(ir=ir, ir_path=path, source_rgb=source, image_size=(300, 140), work_dir=tmp_path,
+                  measured={'font_peer_groups': [['t', 'p']]})]
+    def compile_(paths, directory):
+        directory.mkdir()
+        pptx = directory / 'test.pptx'
+        pptx.write_text(paths[0].read_text())
+        return {'pptx': pptx, 'previews': []}
+    def render_(pptx, paths, directory, *args):
+        directory.mkdir()
+        current = json.loads(paths[0].read_text())['nodes'][0]
+        reduced = current['font']['size_pt'] < 18
+        if reduced:
+            size = current['font']['size_pt']
+            assert current['runs'][0]['font'] == {'size_pt': round(12 * size / 18, 1), 'bold': True}
+            assert current['paragraphs'][0]['runs'][0]['font'] == {'size_pt': size, 'color': '123456'}
+            import importlib.util
+            import xml.etree.ElementTree as ET
+            spec = importlib.util.spec_from_file_location('m1_pptx_xml', Path(__file__).resolve().parents[3] / 'scripts/pptx_xml.py')
+            xml = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(xml)
+            compiled_node = deepcopy(current)
+            for para in compiled_node['paragraphs']:
+                para['color'] = current['color']
+                for span in [para, *para.get('runs', [])]:
+                    span['font'].update(latin='Arial', ea='Arial')
+            shape = ET.Element(xml.q('p:sp'))
+            ET.SubElement(shape, xml.q('p:txBody'))
+            xml._replace_paragraphs(shape, compiled_node, {'canvas': {'source_px': [300, 140], 'target_px': [300, 140]}})
+            assert [int(run.get('sz')) for run in shape.findall('.//a:rPr', xml.NS)] == [round(size * 100)]
+        picture = directory / 'page-01-before.png'
+        Image.new('RGB', (300, 140), (254 if reduced else 250,) * 3).save(picture)
+        rows = [dict(left=10, top=10+i*15, right=150, bottom=24+i*15) for i in range(3 if reduced else 5)]
+        objects = {'t': {'lines': rows}, 'p': {'lines': [dict(left=180, top=10+i*15, right=240, bottom=24+i*15) for i in range(2 if multiline_peer else 1)]}}
+        (directory / 'page-01-text.json').write_text(json.dumps(dict(pptx_sha256=digest(pptx), png_sha256=digest(picture), slide=1, source_px=[300, 140], objects=objects)))
+        return [picture], 'office_com'
+    monkeypatch.setattr(pipeline, 'compile_slide_irs', compile_)
+    monkeypatch.setattr(pipeline, '_render_deck_with_provenance', render_)
+    monkeypatch.setattr('product.native_synthesis.table_calibration.propose_table_calibration', lambda *a, **k: {})
+    monkeypatch.setattr('product.scorecard.fidelity', lambda src, img: dict(mae_rgb=float(255-img.mean()), ssim=.99, delta_e2000_p95=1))
+    package = compile_([path], tmp_path / 'baseline')
+    images, backend = render_(package['pptx'], [path], tmp_path / 'baseline_render')
+    pipeline._calibrate_office_text(pages, package, images, backend, tmp_path, max_office_renders=1)
+    assert pages[0]['ir']['nodes'][0]['font']['size_pt'] < 18
+    assert pages[0]['ir']['nodes'][1]['font']['size_pt'] == 18

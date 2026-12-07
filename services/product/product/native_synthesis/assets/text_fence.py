@@ -25,8 +25,10 @@ def claimed_text_fence_mask(h, w, bp, measured, anchor_pack, masks, suppressed_t
         if any(px <= x and py <= y and px + pw >= x + width and py + ph >= y + height
                for px, py, pw, ph in protected):
             continue
-        x0, y0 = max(0, int(x)), max(0, int(y))
-        x1, y1 = min(w, int(np.ceil(x + width))), min(h, int(np.ceil(y + height)))
+        x0, y0 = min(w, max(0, int(x))), min(h, max(0, int(y)))
+        x1, y1 = min(w, max(0, int(np.ceil(x + width)))), min(h, max(0, int(np.ceil(y + height))))
+        if x1 <= x0 or y1 <= y0:
+            continue
         stroke = np.zeros((h, w), dtype=np.uint8)
         keys = [block.id, 'ink:' + block.id]
         for oid in getattr(block, 'ocr_ids', []):
@@ -46,22 +48,31 @@ def claimed_text_fence_mask(h, w, bp, measured, anchor_pack, masks, suppressed_t
         if found:
             fence |= cv2.dilate(stroke, np.ones((3, 3), np.uint8)).astype(bool)
         else:
-            fence[y0 + 1:max(y0 + 1, y1 - 1), x0 + 1:max(x0 + 1, x1 - 1)] = True
+            left, top = max(0, int(x) + 1), max(0, int(y) + 1)
+            right, bottom = min(w, max(0, int(np.ceil(x + width)) - 1)), min(h, max(0, int(np.ceil(y + height)) - 1))
+            if right > left and bottom > top:
+                fence[top:bottom, left:right] = True
     return fence
 
 
 def icon_fence(fence, seed):
     result = fence.copy()
     x, y, width, height = seed
-    result[max(0, int(y) - 2):int(np.ceil(y + height)) + 2,
-           max(0, int(x) - 2):int(np.ceil(x + width)) + 2] = False
+    h, w = fence.shape
+    result[min(h, max(0, int(y) - 2)):min(h, max(0, int(np.ceil(y + height)) + 2)),
+           min(w, max(0, int(x) - 2)):min(w, max(0, int(np.ceil(x + width)) + 2))] = False
     return result
 
 
 def fence_rgba(rgba, box, fence):
     x, y, width, height = map(int, box)
     rgba = rgba.copy()
-    rgba[..., 3][fence[y:y + height, x:x + width]] = 0
+    if rgba.shape != (height, width, 4):
+        raise ValueError('RGBA dimensions must match the asset bbox')
+    h, w = fence.shape
+    x0, y0, x1, y1 = max(0, x), max(0, y), min(w, x + width), min(h, y + height)
+    if x1 > x0 and y1 > y0:
+        rgba[y0-y:y1-y, x0-x:x1-x, 3][fence[y0:y1, x0:x1]] = 0
     ys, xs = np.nonzero(rgba[..., 3])
     if len(xs) and min(xs.max() - xs.min() + 1, ys.max() - ys.min() + 1) >= 6:
         left, top, right, bottom = xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
@@ -77,10 +88,9 @@ def fence_extracted_icons(assets, seeds, fence, directory):
         with Image.open(path) as image:
             original = np.array(image.convert('RGBA'))
         barrier = icon_fence(fence, seeds[asset['id']])
-        x, y, width, height = map(int, asset['bbox'])
-        if not np.any(original[..., 3][barrier[y:y + height, x:x + width]]):
-            continue
         rgba, box = fence_rgba(original, asset['bbox'], barrier)
+        if box == list(asset['bbox']) and np.array_equal(original, rgba):
+            continue
         Image.fromarray(rgba).save(path)
         asset.update(bbox=box, sha256=digest(path))
         # A vector sibling still contains the pre-fence pixels.

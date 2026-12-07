@@ -62,9 +62,14 @@ def recover_overflow(node, rows, layouts, nodes, canvas, observed_rows):
         return None
     update = deepcopy(node)
     update['font']['size_pt'] = new_size
+    update['_office_overflow_recovery'] = True
     if extra_wrap and node.get('align', 'left') == 'left':
         update['bbox'][2] = max(width, min(max_right - x, width * 1.22))
     for target in [update, *update.get('paragraphs', [])]:
+        for run in target.get('runs', []):
+            font = run.get('font', {})
+            if 'size_pt' in font:
+                font['size_pt'] = round(float(font['size_pt']) * new_size / size, 1)
         if target is not update:
             target.setdefault('font', {})['size_pt'] = new_size
         if target.get('line_spacing_pt'):
