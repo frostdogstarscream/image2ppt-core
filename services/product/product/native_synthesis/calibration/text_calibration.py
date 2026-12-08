@@ -1,6 +1,7 @@
 """Propose small editable type adjustments from the original and actual Office glyphs."""
 
 from __future__ import annotations
+from ..style_layout.text_grid import _set_text_size
 
 from copy import deepcopy
 
@@ -184,7 +185,6 @@ def _paragraph_translation(source, rendered, boxes, office_rows, color):
 
 def lock_office_peer_sizes(updates, ir, groups, locks):
     """Accept a shared reduction only when single-line Office observations agree."""
-    from ..style_measure import _set_text_size
 
     nodes = {n['id']: n for n in ir['nodes'] if n.get('type') == 'text'}
     recoveries = {key for key, node in updates.items() if isinstance(node, OverflowRecovery)}

@@ -23,7 +23,7 @@ from .perception.theme_master import _geometric_median_stack
 from .perception.theme_master import _measure_slide_theme
 from .perception.theme_master import _quick_interior_fg_mask
 from .perception.theme_master import extract_deck_master_and_theme
-from .perception.ocr_hygiene import _estimate_char_em
+from .core.units import _estimate_char_em
 from .perception.ocr_hygiene import _line_local_bg_lab
 from .perception.ocr_hygiene import _col_runs_from_mask
 from .perception.ocr_hygiene import _deoverlap_ocr_rows_lab
@@ -39,3 +39,21 @@ from .perception.cv_discovery import _discover_polarity_agnostic_cv_candidates
 from .perception.cv_discovery import _assign_containment_and_grids
 from .perception.cv_discovery import _resolve_deck_page_entry
 from .perception.cv_discovery import build_cv_anchor_pack
+
+from .perception import (
+    anchor_records as _anchor_records, badge_prefix as _badge_prefix,
+    canvas_field as _canvas_field, cv_discovery as _cv_discovery,
+    icon_vector_pool as _icon_vector_pool, layerd_surface as _layerd_surface,
+    ocr_hygiene as _ocr_hygiene, ridge_outline as _ridge_outline, svg_pixels as _svg_pixels,
+    theme_master as _theme_master,
+)
+
+from .core import units as _units, geometry as _geometry, color_lab as _color_lab
+from ..facade import install_facade as _install_facade
+_modules = (
+    _anchor_records, _badge_prefix, _canvas_field, _cv_discovery, _icon_vector_pool,
+    _layerd_surface, _ocr_hygiene, _ridge_outline, _svg_pixels, _theme_master, _units, _geometry,
+    _color_lab,
+)
+_consumers = ('orchestration.page_runner', 'orchestration.deck_runner')
+_install_facade(__name__, _modules, tuple(__package__ + "." + name for name in _consumers))

@@ -98,23 +98,31 @@ test('authoring sidecar is optional but must describe the exact IR bytes',async(
   await assert.rejects(assertAuthoring(ir),/不是合法 JSON/);
 });
 
-// The two skill flavors have separate maintained sources, but two mirrors must
-// never drift: the installed Codex copy, and the protocol reference, which is
-// flavor-independent. Nothing else enforced this, so an edit to one side could
-// ship a stale skill silently.
+// Only the installed Codex copy is generated. Both skill sources describe the same protocol.
 test('skill copies stay byte-identical to their maintained sources',async()=>{
   const pairs=[
     ['../skills/image2ppt/SKILL.md','../.agents/skills/image2ppt/SKILL.md'],
     ['../skills/image2ppt/references/slideir.md','../.agents/skills/image2ppt/references/slideir.md'],
     ['../skills/image2ppt/references/core.md','../.agents/skills/image2ppt/references/core.md'],
     ['../skills/image2ppt/agents/openai.yaml','../.agents/skills/image2ppt/agents/openai.yaml'],
-    ['../skills/image2ppt/references/slideir.md','../skills/image2ppt-claude/references/slideir.md'],
   ];
   for(const [left,right] of pairs){
     const a=await fs.readFile(fileURLToPath(new URL(left,import.meta.url)));
     const b=await fs.readFile(fileURLToPath(new URL(right,import.meta.url)));
     assert.ok(a.equals(b),`${left} 与 ${right} 不再逐字节一致；改完维护源后请同步镜像`);
   }
+});
+
+test('independent skill references describe the same SlideIR example', async () => {
+  const examples = [];
+  for (const flavor of ['image2ppt', 'image2ppt-claude']) {
+    const url = new URL(`../skills/${flavor}/references/slideir.md`, import.meta.url);
+    const reference = await fs.readFile(url, 'utf8');
+    const example = reference.match(/```json\s*([\s\S]*?)```/);
+    assert.ok(example, `Missing SlideIR example in ${flavor}`);
+    examples.push(JSON.parse(example[1]));
+  }
+  assert.deepEqual(examples[0], examples[1]);
 });
 
 // A table node. The bounds below mirror native_table_arithmetic_gate.py, so an

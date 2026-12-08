@@ -13,32 +13,35 @@ from ..contracts import Shape
 from ..materialize import digest
 from ..adapters.vector_icons import try_vectorize_monochrome_icon
 from .contracts import (
-    AssetBundle, AssetPatch, CVAnchorPack, CleanedOCRLine,
-    NativeShapeSpec, NativeSlideBlueprint, VisualAssetSpec,
+    AssetBundle, AssetPatch, CVAnchorPack, CleanedOCRLine, NativeShapeSpec,
+    NativeSlideBlueprint, VisualAssetSpec,
 )
 from .cv_anchors import (
-    clean_ocr_lines, delta_e_cie2000, expand_logo_bbox_cc, matching_logo_bounds,
-    hex_to_rgb, measure_boundary_de2000, rgb_to_lab,
+    clean_ocr_lines, delta_e_cie2000, expand_logo_bbox_cc, matching_logo_bounds, hex_to_rgb,
+    measure_boundary_de2000, rgb_to_lab,
 )
 try:
-    from . import svg_vectorizer
+    import product.native_synthesis.svg_vectorizer as svg_vectorizer
 except ImportError:
     svg_vectorizer = None
 
-import sys as _sys
-from types import ModuleType as _ModuleType
-
-
-class _AssetCutoutFacade(_ModuleType):
-    """Forward legacy patches to the stages that resolve those helpers."""
-
-    def __setattr__(self, name, value):
-        for module_name, module in tuple(_sys.modules.items()):
-            if (not name.startswith('__')
-                    and module_name.startswith(__package__ + '.assets.')
-                    and isinstance(module, _ModuleType) and name in vars(module)):
-                setattr(module, name, value)
-        super().__setattr__(name, value)
-
-
-_sys.modules[__name__].__class__ = _AssetCutoutFacade
+from .assets import (
+    alpha_unmix as _alpha_unmix, extraction_context as _extraction_context,
+    extraction_delivery as _extraction_delivery,
+    extraction_preparation as _extraction_preparation, extractor as _extractor,
+    extractor_helpers as _extractor_helpers, icon_cutout as _icon_cutout,
+    icon_vector_pool as _icon_vector_pool, media_extraction as _media_extraction,
+    photo_clean as _photo_clean, post_alignment as _post_alignment,
+    sphere_disc_icons as _sphere_disc_icons, text_fence as _text_fence,
+    widget_backing as _widget_backing, widget_fallback as _widget_fallback,
+    widget_selector as _widget_selector, widget_solid_core as _widget_solid_core,
+)
+from ..facade import install_facade as _install_facade
+_modules = (
+    _alpha_unmix, _extraction_context, _extraction_delivery, _extraction_preparation, _extractor,
+    _extractor_helpers, _icon_cutout, _icon_vector_pool, _media_extraction, _photo_clean,
+    _post_alignment, _sphere_disc_icons, _text_fence, _widget_backing,
+    _widget_fallback, _widget_selector, _widget_solid_core,
+)
+_consumers = ('orchestration.stage_adapters', 'review.hybrid_merge')
+_install_facade(__name__, _modules, tuple(__package__ + "." + name for name in _consumers))

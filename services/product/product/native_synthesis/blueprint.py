@@ -27,3 +27,16 @@ from .planning.blueprint_vlm import extract_blueprint
 from .planning.sanitize_rules import _rescue_visual_surfaces
 from .planning.guide_render import BLUEPRINT_SYSTEM_PROMPT
 from ..vlm_provider import vision_actor
+
+from .planning import (
+    blueprint_sanitize as _blueprint_sanitize, blueprint_vlm as _blueprint_vlm,
+    column_split as _column_split, container_envelope as _container_envelope,
+    deck_harmonizer as _deck_harmonizer, guide_render as _guide_render,
+    sanitize_rules as _sanitize_rules, sanitize_text as _sanitize_text,
+)
+from ..facade import install_facade as _install_facade
+_modules = (
+    _blueprint_sanitize, _blueprint_vlm, _column_split, _container_envelope, _deck_harmonizer,
+    _guide_render, _sanitize_rules, _sanitize_text,
+)
+_install_facade(__name__, _modules)

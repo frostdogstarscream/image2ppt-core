@@ -204,8 +204,11 @@ def _original_chart_fits(chart_json, source_size, target_size):
 def _bar_gradients(source_path, bars):
     if source_path is None:
         return None
-    with Image.open(source_path) as source:
-        rgb = np.asarray(source.convert('RGB'))
+    if isinstance(source_path, np.ndarray):
+        rgb = source_path
+    else:
+        with Image.open(source_path) as source:
+            rgb = np.asarray(source.convert('RGB'))
     gradients = []
     for bar in bars:
         x, y, width, height = map(round, bar['bbox'])

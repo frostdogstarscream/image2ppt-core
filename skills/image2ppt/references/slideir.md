@@ -20,7 +20,7 @@ This protocol is a single-page reconstruction contract. It accepts `text`, `shap
     {
       "id": "title", "type": "text", "bbox": [120,80,1500,100], "z": 10,
       "evidence_ids": ["text-001"], "text": "业务规划",
-      "font": {"latin": "Arial", "ea": "Microsoft YaHei", "size_pt": 32},
+      "font": {"latin": "Microsoft YaHei", "ea": "Microsoft YaHei", "size_pt": 32},
       "bold": true, "color": "222222", "align": "left", "wrap": false
     }
   ]
@@ -28,6 +28,8 @@ This protocol is a single-page reconstruction contract. It accepts `text`, `shap
 ```
 
 ## Geometry and text
+
+SlideIR 0.1 describes a font with `{latin, ea, size_pt}`. Current `@oai/artifact-tool` packaging requires one presentation font family for a newly authored design. The product applies this rule in `emit/ir_normalize.py`.
 
 - `bbox` always means `[x, y, width, height]` in source-page pixels. All values must be finite; width and height positive. Nodes must stay within the page. For a horizontal/vertical line, use a thin positive rectangle rather than zero width/height.
 - Source and target must have the same aspect ratio within one pixel of rounding. No silent stretching/cropping. Target pixels describe a 96-DPI presentation canvas; the resulting EMU size is `target_px * 9525`.
@@ -71,7 +73,7 @@ A `chart` node is a native PowerPoint chart. It is accepted only where `doctor` 
 - Image node: `{id,type:"image",bbox,z,asset_id,evidence_ids:[]}`, plus optional `corner_radius_px`, `clip_geometry` (`rect`|`roundRect`|`ellipse`), and normalized `crop: [left, top, right, bottom]` (each in `[0, 1)`). Asset: `{id,path,contains_evidence_ids:[],purpose:"module"|"cleaned_background",sha256}`. Paths are local relative paths confined to the run directory; URLs and absolute/traversal paths are rejected. SHA-256 is checked before embedding. A decomposed region is still `purpose:"module"`; its reduced extent is expressed by `contains_evidence_ids`, not by a new purpose.
 - `background.asset_id` may reference a cleaned background. It is compiled beneath all nodes. Retained content ownership is validated. Declaring a background clean does not establish that it was successfully repaired; compare source and perturbation previews.
 - Rebuilding natively must never bake body/title text into `source-plate` or punch `alpha=0` text holes into lower container PNGs. Visual fidelity and native editability are evaluated under two-tier native-first tolerance (`configs/fidelity_tolerance.json`) plus exploded-view checks (`scorecard.py`), so minor pixel drift from local font substitution does not force fallback to flat crops.
-- Every asset must be used once (`purpose: "module"` or `"cleaned_background"`), keep solid cores opaque (`alpha=255`) with clean anti-aliased boundaries, and avoid `>=94%`-transparent ghost frames or slivers (`<10px`). Crop from the preserved page; do not redraw logos or photos.
+- Every asset must be used once (`purpose: "module"` or `"cleaned_background"`), keep solid cores opaque (`alpha=255`) with clean anti-aliased boundaries, and avoid `>=94%`-transparent ghost frames or slivers (`<14px` at canonical 1080p scale). Crop from the preserved page; do not redraw logos or photos.
 - Only PNG and JPEG are embedded. Convert other formats during preparation.
 
 ## Groups and review

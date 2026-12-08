@@ -1,9 +1,19 @@
 """Read-only asset preparation, extraction orchestration, and delivery gates."""
 from __future__ import annotations
+from .extraction_preparation import (
+    _prepare_text_exclusions, _prepare_asset_sources, _build_asset_ownership_rules,
+)
+from .extraction_delivery import (
+    _recover_standalone_widgets, _finalize_extraction_bundle,
+)
+from ..core.color_lab import rgb_to_lab
+from ..perception.canvas_field import matching_logo_bounds
+from ..perception.ocr_hygiene import clean_ocr_lines
+from .widget_solid_core import duplicate_badge_icons
 from ..core.lineage import EntityLineage
 from ..contracts import AssetBundle, AssetPatch, CVAnchorPack, CleanedOCRLine
 from .widget_selector import WidgetMode, select_widget_mode
-from .extraction_context import AssetExtractionContext
+from .extraction_context import AssetTarget, ExtractionOutputs, PixelExtraction, SlideExtractionInputs
 from PIL import Image
 from ..contracts import NativeShapeSpec, NativeSlideBlueprint, VisualAssetSpec
 from pathlib import Path
@@ -12,14 +22,12 @@ from ...contracts import Shape
 from ..core.geometry import clip_box as _clip_box
 from ..core.geometry import inter_area as _inter_area_box
 from ..core.geometry import union_box as _union_box
-from ..cv_anchors import clean_ocr_lines
 import cv2
 from ...materialize import digest
-from ..cv_anchors import matching_logo_bounds
 import math
 import numpy as np
-from ..cv_anchors import rgb_to_lab
 import shutil
+import inspect
 from .icon_cutout import _annular_cutout
 from .post_alignment import _build_decoupled_text_excl
 from .sphere_disc_icons import _container_inner_mask
@@ -64,7 +72,6 @@ def extract_visual_assets(
     Strictly immutable: NEVER mutates `blueprint`, `parent_of`, `shape_styles`, `ocr_lines`,
     or `measured['blueprint']` in place. Returns the `AssetBundle` in `meta['asset_bundle']`.
     """
-    from .. import asset_cutout as _facade
     h_img, w_img = source_rgb.shape[:2]
     source_lab = rgb_to_lab(source_rgb)
     out_root = Path(out_dir)
@@ -84,126 +91,16 @@ def extract_visual_assets(
     source_bboxes: dict[str, list[float]] = {}
     shape_recon_suspect: set[str] = set()
     host_of: dict[str, str] = {}
-    if isinstance(measured, dict):
-        for k, v in (measured.get('source_bboxes') or {}).items():
-            if isinstance(v, (list, tuple)) and len(v) == 4:
-                source_bboxes[str(k)] = [float(x) for x in v]
-        raw_susp = measured.get('shape_recon_suspect')
-        if isinstance(raw_susp, dict):
-            shape_recon_suspect = {str(k) for k, v in raw_susp.items() if v}
-        elif isinstance(raw_susp, (set, list, tuple)):
-            shape_recon_suspect = {str(x) for x in raw_susp}
-        if isinstance(measured.get('host_of'), dict):
-            host_of = {str(k): str(v) for k, v in measured['host_of'].items() if v is not None}
-    # Deep-copy working structures to guarantee 100% caller immutability
-    work_bp = blueprint.model_copy(deep=True)
-    work_parent_of = dict(parent_of or {})
-    work_styles = {str(k): dict(v) for k, v in (shape_styles or {}).items()}
-    anchor_by_id = {a.id: a for a in (anchor_pack.anchors if anchor_pack is not None else [])}
-    # Normalize AssetPatch entries
-    patch_by_id: dict[str, AssetPatch] = {}
-    for raw_p in (asset_patches or ()):
-        ap = raw_p if isinstance(raw_p, AssetPatch) else AssetPatch.model_validate(raw_p)
-        patch_by_id[ap.id] = ap
-        if ap.id.startswith('svec-'):
-            patch_by_id.setdefault(ap.id[5:], ap)
-        if ap.anchor_id:
-            patch_by_id.setdefault(f'anchor:{ap.anchor_id}', ap)
-    # Load clean background plate if already rendered in out_root (or pass1/)
-    bg_clean_rgb: np.ndarray | None = None
-    for cand_bg in (out_root / 'bg-clean.png', out_root / 'pass1' / 'bg-clean.png', save_dir.parent / 'bg-clean.png'):
-        if cand_bg.is_file():
-            try:
-                with Image.open(cand_bg) as im_bg:
-                    arr_bg = np.asarray(im_bg.convert('RGB'))
-                if arr_bg.shape == (h_img, w_img, 3):
-                    bg_clean_rgb = arr_bg
-                    break
-            except Exception:
-                pass
+    shape_recon_suspect, host_of, work_bp, work_parent_of, work_styles, anchor_by_id, patch_by_id, bg_clean_rgb = _prepare_asset_sources(
+        measured, source_bboxes, shape_recon_suspect, host_of, blueprint, parent_of, shape_styles,
+        anchor_pack, asset_patches, out_root, save_dir, h_img, w_img,
+    )
     # Obtain decoupled CleanedOCRLine + stroke masks (never using raw glued ocr_lines!)
     merged_masks: dict[str, np.ndarray] = dict(masks) if isinstance(masks, dict) else {}
-    if anchor_pack is not None and anchor_pack.ocr_lines:
-        cleaned_ocr: list[CleanedOCRLine] = list(anchor_pack.ocr_lines)
-        if not any(k.startswith('ink:') for k in merged_masks) and ocr_lines:
-            _, _, local_inks = clean_ocr_lines(source_rgb, ocr_lines)
-            merged_masks.update(local_inks)
-    elif ocr_lines:
-        cleaned_ocr, _, local_inks = clean_ocr_lines(source_rgb, ocr_lines)
-        merged_masks.update(local_inks)
-    else:
-        cleaned_ocr = []
-    native_ocr_ids = {oid for t in work_bp.text_blocks if not t.intrinsic for oid in t.ocr_ids}
-    icon_seeds = {v.id: list(v.bbox) for v in work_bp.visual_assets if v.asset_kind == 'icon'}
-    # OCR printed inside an extracted icon belongs to its pixels unless claimed by editable text.
-    icon_print = {
-        ln.id for ln in cleaned_ocr if ln.id not in native_ocr_ids
-        and any(_inter_area_box(ln.clean_bbox, box) >= 0.8 * ln.clean_bbox[2] * ln.clean_bbox[3]
-                for box in icon_seeds.values())
-    }
-    regular_text_boxes = [
-        ln.clean_bbox
-        for ln in cleaned_ocr
-        if ln.id not in icon_print and not ln.suspect_icon_ocr and not ln.intrinsic_hint and len(ln.text.strip()) > 1
-    ]
-    regular_text_boxes += [
-        t.bbox
-        for t in work_bp.text_blocks
-        if not t.intrinsic
-        and t.role != 'badge_symbol'
-        and not t.ocr_ids
-        and len((t.explicit_text or '').strip()) > 1
-    ]
-    # Trim pale inter-photo border bands on `work_bp` ONLY, unify photo grids, and clamp inside parent cards
-    card_shapes = [s for s in work_bp.shapes if s.role == 'card']
-    photo_slots = _homologous_row_slots(work_bp, 'photo', 0.12)
-    icon_slots = _homologous_row_slots(work_bp, 'icon', 0.20)
-    original_photos = [v.model_copy(deep=True) for v in work_bp.visual_assets if v.asset_kind == 'photo']
-    for va in work_bp.visual_assets:
-        if va.asset_kind == 'photo' and va.photo_clip not in ('parallelogram_right', 'parallelogram_left'):
-            px0 = max(0, int(round(va.bbox[0])))
-            py0 = max(0, int(round(va.bbox[1])))
-            px1 = min(w_img, int(round(va.bbox[0] + va.bbox[2])))
-            py1 = min(h_img, int(round(va.bbox[1] + va.bbox[3])))
-            if px1 > px0 + 40 and py1 > py0 + 40:
-                _, dx0, dy0, nw, nh = _trim_photo_border_bands(source_rgb[py0:py1, px0:px1])
-                peers = [
-                    v
-                    for v in original_photos
-                    if v.id != va.id
-                    and abs(v.bbox[1] - py0) <= 0.12 * va.bbox[3]
-                    and abs(v.bbox[2] - va.bbox[2]) <= 0.12 * va.bbox[2]
-                    and abs(v.bbox[3] - va.bbox[3]) <= 0.12 * va.bbox[3]
-                ]
-                slot = photo_slots.get(va.id)
-                if slot and (dx0 > 16 or slot[3] - nh > 16) and abs(slot[2] - va.bbox[2]) <= 0.12 * slot[2]:
-                    va.bbox = list(slot)
-                    continue
-                if len(peers) >= 2 and (dx0 > 16 or va.bbox[3] - nh > 16):
-                    continue
-                va.bbox = [float(px0 + dx0), float(py0 + dy0), float(nw), float(nh)]
-    _unify_photo_grid_bboxes(work_bp)
-    for va in work_bp.visual_assets:
-        if va.asset_kind == 'photo':
-            v_area = max(1.0, va.bbox[2] * va.bbox[3])
-            for cs in card_shapes:
-                c_area = cs.bbox[2] * cs.bbox[3]
-                if c_area > v_area * 1.08 and _inter_area_box(va.bbox, cs.bbox) >= 0.78 * v_area:
-                    cx0 = max(va.bbox[0], cs.bbox[0])
-                    cy0 = max(va.bbox[1], cs.bbox[1])
-                    cx1 = min(va.bbox[0] + va.bbox[2], cs.bbox[0] + cs.bbox[2])
-                    cy1 = min(va.bbox[1] + va.bbox[3], cs.bbox[1] + cs.bbox[3])
-                    if cx1 - cx0 >= 40.0 and cy1 - cy0 >= 40.0:
-                        va.bbox = [round(cx0, 1), round(cy0, 1), round(cx1 - cx0, 1), round(cy1 - cy0, 1)]
-                    break
-    _discover_photo_white_icons_readonly(source_rgb, work_bp, work_parent_of)
-    shape_by_id = {s.id: s for s in work_bp.shapes}
-    photo_boxes = [a.bbox for a in work_bp.visual_assets if a.asset_kind == 'photo']
-    # Photo analysis can discover additional icon seeds after OCR ownership is resolved.
-    icon_seeds.update({a.id: list(a.bbox) for a in work_bp.visual_assets if a.asset_kind == 'icon'})
-    icon_boxes = list(icon_seeds.values())
-    text_excl = _build_decoupled_text_excl(source_rgb, source_lab, work_bp,
-                                          [ln for ln in cleaned_ocr if ln.id not in icon_print], merged_masks, icon_boxes)
+    cleaned_ocr, icon_seeds, icon_print, regular_text_boxes, icon_slots, photo_boxes, text_excl = _prepare_text_exclusions(
+        anchor_pack, ocr_lines, merged_masks, source_rgb, work_bp, w_img, h_img, work_parent_of,
+        source_lab,
+    )
     extracted_assets: list[dict] = []
     vector_shapes: list[Shape] = []
     shells = set((measured or {}).get('preserved_shell_shape_ids', ()))
@@ -219,63 +116,10 @@ def extract_visual_assets(
     raw_discovered_dividers: list[tuple[list[float], str | None]] = []
     quality_by_id: dict[str, dict] = {}
     matting_mod = None
-    if use_matting:
-        try:
-            from ... import matting as _m
-            if _m.available():
-                matting_mod = _m
-        except Exception:
-            matting_mod = None
-    def _resolve_asset_patch(va: VisualAssetSpec) -> AssetPatch | None:
-        if va.id in patch_by_id:
-            return patch_by_id[va.id]
-        if va.anchor_id and f'anchor:{va.anchor_id}' in patch_by_id:
-            return patch_by_id[f'anchor:{va.anchor_id}']
-        return None
-    def _resolve_seed_bbox(obj_id: str, layout_box: Sequence[float], anchor_id: str | None = None, merge_ids: Sequence[str] = ()) -> list[float]:
-        sb = [float(v) for v in layout_box[:4]]
-        if obj_id in source_bboxes:
-            sb = _union_box(sb, source_bboxes[obj_id])
-        if anchor_id and anchor_id in anchor_by_id:
-            sb = _union_box(sb, anchor_by_id[anchor_id].source_bbox)
-        for mid in (merge_ids or ()):
-            if mid in anchor_by_id:
-                sb = _union_box(sb, anchor_by_id[mid].source_bbox)
-        return sb
-    icon_text_owners = {}
-    initial_suppressed_text_ids = set(suppressed_text_ids)
-    def _suppress_icon_duplicate_texts(icon_box: Sequence[float], asset_id: str) -> None:
-        for tb in work_bp.text_blocks:
-            t_txt = str(tb.explicit_text or '').strip()
-            if not t_txt and tb.ocr_ids:
-                t_txt = ''.join(ln.text for ln in cleaned_ocr if ln.id in tb.ocr_ids).strip()
-            has_suspect_ocr = any(ln.id in (tb.ocr_ids or ()) and ln.suspect_icon_ocr for ln in cleaned_ocr)
-            is_badge_or_glyph = tb.role == 'badge_symbol' or has_suspect_ocr or (len(t_txt) == 1 and not ('\u4e00' <= t_txt <= '\u9fff'))
-            if (
-                is_badge_or_glyph
-                and len(t_txt) <= 2
-                and not _is_multi_cjk_word(t_txt)
-                and _inter_area_box(tb.bbox, icon_box) >= 0.45 * max(1.0, tb.bbox[2] * tb.bbox[3])
-            ):
-                icon_text_owners.setdefault(tb.id, set()).add(asset_id)
-                if tb.id not in suppressed_text_ids:
-                    suppressed_text_ids.append(tb.id)
-    def _has_regular_child_text(sh_id: str, sh_box: Sequence[float], *, has_icon_asset: bool = False) -> bool:
-        for tb in work_bp.text_blocks:
-            if tb.id in suppressed_text_ids or getattr(tb, 'intrinsic', False):
-                continue
-            is_child = (work_parent_of.get(tb.id) == sh_id) or (
-                _inter_area_box(tb.bbox, sh_box) >= 0.65 * max(1.0, tb.bbox[2] * tb.bbox[3])
-            )
-            if not is_child:
-                continue
-            t_txt = str(tb.explicit_text or '').strip()
-            if not t_txt and tb.ocr_ids:
-                t_txt = ''.join(ln.text for ln in cleaned_ocr if ln.id in tb.ocr_ids).strip()
-            if has_icon_asset and tb.role == 'badge_symbol' and len(t_txt) <= 2 and not _is_multi_cjk_word(t_txt):
-                continue
-            return True
-        return False
+    matting_mod, _resolve_asset_patch, _resolve_seed_bbox, icon_text_owners, initial_suppressed_text_ids, _suppress_icon_duplicate_texts, _has_regular_child_text = _build_asset_ownership_rules(
+        use_matting, matting_mod, patch_by_id, source_bboxes, anchor_by_id, suppressed_text_ids,
+        work_bp, cleaned_ocr, work_parent_of,
+    )
     extracted_icon_boxes: list[list[float]] = []
     handled_shape_widgets: set[str] = set()
     hero_fg_mask = np.zeros((h_img, w_img), dtype=bool)
@@ -284,6 +128,54 @@ def extract_visual_assets(
         + [v for v in work_bp.visual_assets if v.asset_kind not in ('hero_cutout', 'photo')]
         + [v for v in work_bp.visual_assets if v.asset_kind == 'photo']
     )
+    ring_results, vec_results = _discover_candidate_vectors(
+        work_bp, measured, text_free_surface, h_img, w_img, ocr_lines, patch_by_id, source_rgb, shells,
+        shape_recon_suspect, save_dir, out_root, icon_vector_pool,
+    )
+    emit_recovered, finalize_icon_boxes = _build_icon_finalizer(
+        save_dir, rel_prefix, extracted_assets, quality_by_id, work_bp, out_root, w_img, h_img,
+        source_bboxes, vector_shapes,
+    )
+    icons_finalized = False
+    slide = SlideExtractionInputs(
+        _has_regular_child_text=_has_regular_child_text, _resolve_seed_bbox=_resolve_seed_bbox,
+        _suppress_icon_duplicate_texts=_suppress_icon_duplicate_texts, bg_clean_rgb=bg_clean_rgb,
+        cleaned_ocr=cleaned_ocr, h_img=h_img, host_of=host_of, icon_blueprint=icon_blueprint,
+        icon_shapes=icon_shapes, lama_client=lama_client, layer_dir=layer_dir,
+        matting_mod=matting_mod, photo_boxes=photo_boxes, shape_recon_suspect=shape_recon_suspect,
+        source_bboxes=source_bboxes, source_lab=source_lab, source_rgb=source_rgb,
+        text_excl=text_excl, text_free_surface=text_free_surface, w_img=w_img, work_bp=work_bp,
+        work_parent_of=work_parent_of, work_styles=work_styles,
+    )
+    outputs = ExtractionOutputs(
+        extracted_assets=extracted_assets, extracted_icon_boxes=extracted_icon_boxes,
+        handled_shape_widgets=handled_shape_widgets, hero_fg_mask=hero_fg_mask,
+        quality_by_id=quality_by_id, raw_discovered_dividers=raw_discovered_dividers,
+        shape_suppression_owner=shape_suppression_owner, suppressed_shape_ids=suppressed_shape_ids,
+        vector_shapes=vector_shapes, lineage=lineage,
+    )
+    # Older injected extractors accept individual keywords.
+    accepts_context = "context" in inspect.signature(_extract_asset_pixels).parameters
+    icons_finalized = _extract_ordered_candidates(
+        slide, outputs, ordered_vas, icons_finalized, finalize_icon_boxes, _resolve_asset_patch,
+        ring_results, vec_results, emit_recovered, icon_slots, anchor_pack, icon_seeds,
+        regular_text_boxes, icon_print, claimed_fence, save_dir, rel_prefix, accepts_context,
+    )
+    divider_specs = _recover_standalone_widgets(
+        slide, outputs, shells, patch_by_id, save_dir, rel_prefix,
+    )
+    fence_extracted_icons(extracted_assets, icon_seeds, claimed_fence, save_dir)
+    return _finalize_extraction_bundle(
+        slide, outputs, icons_finalized, finalize_icon_boxes, shells, vec_results, emit_recovered,
+        out_root, suppressed_text_ids, initial_suppressed_text_ids, icon_text_owners, measured,
+        divider_specs,
+    )
+
+
+def _discover_candidate_vectors(
+    work_bp, measured, text_free_surface, h_img, w_img, ocr_lines, patch_by_id, source_rgb, shells,
+    shape_recon_suspect, save_dir, out_root, icon_vector_pool,
+):
     logo_boxes = [v.bbox for v in work_bp.visual_assets if v.asset_kind in ('logo', 'embedded_ui')]
     measured_texts = {t['id']: t for t in (measured or {}).get('text_nodes', [])}
     clean_surface_active = text_free_surface is not None
@@ -326,11 +218,18 @@ def extract_visual_assets(
             candidates.append(dict(id='shell_' + shape.id, bbox=box, kind='badge',
                                    erase_text_bboxes=[b for b in editable_boxes if _inter_area_box(b, box) > 0]))
     try:
-        from .. import svg_vectorizer
+        import product.native_synthesis.assets.svg_vectorizer as svg_vectorizer
         vec_results = svg_vectorizer.try_vectorize_assets(source_rgb, candidates, vector_ocr, save_dir / 'vectorized', cache_dir=out_root / 'cache', clean_rgb=text_free_surface.plate_rgb if clean_surface_active else None, icon_pool=icon_vector_pool, settled_mask=text_free_surface.settled_mask if clean_surface_active else None)
     except Exception:
         # Optional inference must never interrupt the established bitmap path.
         vec_results = {}
+    return ring_results, vec_results
+
+
+def _build_icon_finalizer(
+    save_dir, rel_prefix, extracted_assets, quality_by_id, work_bp, out_root, w_img, h_img,
+    source_bboxes, vector_shapes,
+):
     def emit_recovered(aid, kind, result, hollow=False, parent_id=None):
         rgba, box = (result if hollow else (result['rgba'], result['bbox']))
         destination = save_dir / f'{aid}.png'
@@ -352,7 +251,7 @@ def extract_visual_assets(
         quality_by_id[aid] = {'mode': 'hollow_ring' if hollow else 'unlimited_svg'}
         return box, rgba
     def finalize_icon_boxes():
-        duplicates = _facade.duplicate_badge_icons(extracted_assets, work_bp)
+        duplicates = duplicate_badge_icons(extracted_assets, work_bp)
         extracted_assets[:] = [a for a in extracted_assets if a['id'] not in duplicates]
         actual = {a['id']: a for a in extracted_assets if a.get('asset_kind') == 'icon'}
         for icon in work_bp.visual_assets:
@@ -392,10 +291,17 @@ def extract_visual_assets(
         return [list(a['bbox']) for a in actual.values()] + [
             list(s.bbox) for s in vector_shapes if s.id.startswith('svec-')
         ]
-    icons_finalized = False
+    return emit_recovered, finalize_icon_boxes
+
+
+def _extract_ordered_candidates(
+    slide, outputs, ordered_vas, icons_finalized, finalize_icon_boxes, _resolve_asset_patch,
+    ring_results, vec_results, emit_recovered, icon_slots, anchor_pack, icon_seeds,
+    regular_text_boxes, icon_print, claimed_fence, save_dir, rel_prefix, accepts_context,
+):
     for va in ordered_vas:
         if va.asset_kind == 'photo' and not icons_finalized:
-            extracted_icon_boxes = finalize_icon_boxes()
+            outputs.extracted_icon_boxes[:] = finalize_icon_boxes()
             icons_finalized = True
         ap = _resolve_asset_patch(va)
         re_mode = (ap.re_extract_mode or 'auto') if ap is not None else 'auto'
@@ -405,24 +311,24 @@ def extract_visual_assets(
             hollow = va.id in ring_results
             box, rgba = emit_recovered(va.id, va.asset_kind, ring_results[va.id] if hollow else vec_results[va.id], hollow)
             if va.asset_kind == 'icon':
-                extracted_icon_boxes.append(list(box))
+                outputs.extracted_icon_boxes.append(list(box))
             else:
                 rx, ry, rw, rh = map(int, box)
-                hero_fg_mask[ry:ry+rh, rx:rx+rw] |= rgba[..., 3] >= 96
+                outputs.hero_fg_mask[ry:ry+rh, rx:rx+rw] |= rgba[..., 3] >= 96
             continue
-        base_box = list(ap.bbox) if (ap is not None and ap.bbox is not None) else _resolve_seed_bbox(
+        base_box = list(ap.bbox) if (ap is not None and ap.bbox is not None) else slide._resolve_seed_bbox(
             va.id, va.bbox, getattr(va, 'anchor_id', None), getattr(va, 'merge_anchor_ids', ()),
         )
         peer_slot = icon_slots.get(va.id)
         if peer_slot and ap is None and (base_box[2] > 1.45 * peer_slot[2] or base_box[3] > 1.45 * peer_slot[3]):
             base_box = list(peer_slot)
-            source_bboxes[va.id] = list(base_box)
+            slide.source_bboxes[va.id] = list(base_box)
         if va.asset_kind == 'logo' and anchor_pack is not None and anchor_pack.theme.master_logo_bbox:
-            if base_box[1] <= 0.18 * h_img and matching_logo_bounds(base_box, anchor_pack.theme.master_logo_bbox):
+            if base_box[1] <= 0.18 * slide.h_img and matching_logo_bounds(base_box, anchor_pack.theme.master_logo_bbox):
                 base_box = _union_box(base_box, anchor_pack.theme.master_logo_bbox)
         if va.asset_kind == 'logo':
             exp_box = _expand_asset_bbox_outward_cc(
-                source_rgb, source_lab, base_box,
+                slide.source_rgb, slide.source_lab, base_box,
                 asset_kind='logo',
                 text_excl=None,
                 pad_px_override=(ap.pad_px if ap is not None else None),
@@ -438,11 +344,11 @@ def extract_visual_assets(
                 limits[key] = choose(limits.get(key, value), value)
             b_cx = base_box[0] + base_box[2] * 0.5
             b_cy = base_box[1] + base_box[3] * 0.5
-            pid_va = work_parent_of.get(va.id)
-            p_va_sh = icon_shapes.get(pid_va) if pid_va else None
+            pid_va = slide.work_parent_of.get(va.id)
+            p_va_sh = slide.icon_shapes.get(pid_va) if pid_va else None
             encl_va = [
                 s
-                for s in icon_blueprint.shapes
+                for s in slide.icon_blueprint.shapes
                 if s.role != 'outer_group_frame'
                 and s.bbox[0] - 6.0 <= b_cx <= s.bbox[0] + s.bbox[2] + 6.0
                 and s.bbox[1] - 6.0 <= b_cy <= s.bbox[1] + s.bbox[3] + 6.0
@@ -463,14 +369,14 @@ def extract_visual_assets(
                 and b_cx >= p_va_sh.bbox[0] + p_va_sh.bbox[2] * 0.65
             )
             if is_dd_right and ap is None:
-                va.bbox = _clip_box(base_box, w_img, h_img)
+                va.bbox = _clip_box(base_box, slide.w_img, slide.h_img)
             else:
                 sib_r_lim: float | None = None
                 cont_rim_excl: np.ndarray | None = None
                 if pid_va or p_va_sh is not None:
                     r_sibs = [
                         ln.clean_bbox[0] - 2.0
-                        for ln in cleaned_ocr
+                        for ln in slide.cleaned_ocr
                         if not ln.suspect_icon_ocr and ln.id not in icon_print
                         and ln.clean_bbox[0] >= base_box[0] + base_box[2] * 0.65
                         and abs((ln.clean_bbox[1] + ln.clean_bbox[3] * 0.5) - b_cy) <= max(28.0, base_box[3])
@@ -478,25 +384,25 @@ def extract_visual_assets(
                     if r_sibs:
                         sib_r_lim = min(r_sibs)
                 if p_va_sh is not None and p_va_sh.role != 'outer_group_frame':
-                    p_ln = work_styles.get(p_va_sh.id, {}).get('line') or {}
+                    p_ln = slide.work_styles.get(p_va_sh.id, {}).get('line') or {}
                     has_p_border = (
                         p_va_sh.geometry == 'ellipse'
                         or p_va_sh.role in ('dropdown_box', 'header_pill', 'banner', 'circle_badge')
                         or _is_vivid_or_dark_stroke(p_ln, p_va_sh)
                     )
                     if has_p_border:
-                        cr_p = work_styles.get(p_va_sh.id, {}).get('corner_radius_px')
+                        cr_p = slide.work_styles.get(p_va_sh.id, {}).get('corner_radius_px')
                         if p_va_sh.bbox[3] <= 64.0:
                             cr_p = max(float(cr_p or 0.0), min(p_va_sh.bbox[2], p_va_sh.bbox[3]) * 0.5)
                         elif cr_p is None and p_va_sh.role in ('dropdown_box', 'header_pill', 'banner'):
                             cr_p = min(p_va_sh.bbox[2], p_va_sh.bbox[3]) * 0.5
-                        cont_rim_excl = ~_container_inner_mask(p_va_sh, 0, 0, w_img, h_img, inset_px=4, corner_radius_px=cr_p)
+                        cont_rim_excl = ~_container_inner_mask(p_va_sh, 0, 0, slide.w_img, slide.h_img, inset_px=4, corner_radius_px=cr_p)
                 pad_ovr = ap.pad_px if ap is not None else (24.0 if re_mode in ('padded_cc', 'reextract_padded') else None)
                 if sib_r_lim is not None:
                     limits['right_limit_x'] = min(limits.get('right_limit_x', sib_r_lim), sib_r_lim)
                 exp_box = _expand_asset_bbox_outward_cc(
-                    source_rgb,
-                    source_lab,
+                    slide.source_rgb,
+                    slide.source_lab,
                     base_box,
                     asset_kind='icon',
                     text_excl=icon_fence(claimed_fence, seed),
@@ -512,238 +418,28 @@ def extract_visual_assets(
                     exp_box = list(peer_slot)
                 va.bbox = exp_box
         elif ap is not None and ap.bbox is not None:
-            va.bbox = _clip_box(base_box, w_img, h_img)
+            va.bbox = _clip_box(base_box, slide.w_img, slide.h_img)
         x0 = max(0, int(round(va.bbox[0])))
         y0 = max(0, int(round(va.bbox[1])))
-        x1 = min(w_img, int(round(va.bbox[0] + va.bbox[2])))
-        y1 = min(h_img, int(round(va.bbox[1] + va.bbox[3])))
+        x1 = min(slide.w_img, int(round(va.bbox[0] + va.bbox[2])))
+        y1 = min(slide.h_img, int(round(va.bbox[1] + va.bbox[3])))
         if x1 <= x0 + 2 or y1 <= y0 + 2:
             continue
         bw, bh = x1 - x0, y1 - y0
-        crop = source_rgb[y0:y1, x0:x1].copy()
+        crop = slide.source_rgb[y0:y1, x0:x1].copy()
         png_path = save_dir / f'{va.id}.png'
         rel_asset_path = f'{rel_prefix}{png_path.name}'
         # A previous accepted SVG must not accompany a newly rejected bitmap.
         png_path.with_suffix('.svg').unlink(missing_ok=True)
-        context = AssetExtractionContext(
-            crop=crop, bw=bw, bh=bh, y1=y1, _has_regular_child_text=_has_regular_child_text,
-            _resolve_seed_bbox=_resolve_seed_bbox,
-            _suppress_icon_duplicate_texts=_suppress_icon_duplicate_texts, ap=ap, base_box=base_box,
-            bg_clean_rgb=bg_clean_rgb, cleaned_ocr=cleaned_ocr, extracted_assets=extracted_assets,
-            extracted_icon_boxes=extracted_icon_boxes, h_img=h_img,
-            handled_shape_widgets=handled_shape_widgets, hero_fg_mask=hero_fg_mask, host_of=host_of,
-            icon_blueprint=icon_blueprint, icon_shapes=icon_shapes, lama_client=lama_client,
-            layer_dir=layer_dir, limits=limits if va.asset_kind == 'icon' else None,
-            matting_mod=matting_mod, peer_slot=peer_slot, photo_boxes=photo_boxes, png_path=png_path,
-            quality_by_id=quality_by_id, raw_discovered_dividers=raw_discovered_dividers, re_mode=re_mode,
-            rel_asset_path=rel_asset_path, shape_recon_suspect=shape_recon_suspect,
-            sibling_boxes=sibling_boxes if va.asset_kind == 'icon' else None, sibling_limits=sibling_limits
-            if va.asset_kind == 'icon' else None, source_bboxes=source_bboxes, source_lab=source_lab,
-            source_rgb=source_rgb, suppressed_shape_ids=suppressed_shape_ids, text_excl=text_excl,
-            shape_suppression_owner=shape_suppression_owner, lineage=lineage,
-            text_free_surface=text_free_surface, va=va, vector_shapes=vector_shapes, w_img=w_img,
-            work_bp=work_bp, work_parent_of=work_parent_of, work_styles=work_styles, x0=x0, x1=x1, y0=y0,
+        target = AssetTarget(
+            va=va, ap=ap, base_box=base_box, re_mode=re_mode, limits=limits if va.asset_kind == 'icon'
+            else None, peer_slot=peer_slot, sibling_boxes=sibling_boxes if va.asset_kind == 'icon' else
+            None, sibling_limits=sibling_limits if va.asset_kind == 'icon' else None, crop=crop, x0=x0,
+            x1=x1, y0=y0, y1=y1, bw=bw, bh=bh, png_path=png_path, rel_asset_path=rel_asset_path,
         )
-        _extract_asset_pixels(**vars(context))
-    # Evaluate standalone childless `<=160px` suspect shapes / patched shapes that lacked a VisualAssetSpec child
-    shapes_with_assets: set[str] = set()
-    for a in work_bp.visual_assets:
-        p_aid = work_parent_of.get(a.id)
-        if p_aid:
-            shapes_with_assets.add(p_aid)
-        acx, acy = a.bbox[0] + a.bbox[2] * 0.5, a.bbox[1] + a.bbox[3] * 0.5
-        for s_chk in work_bp.shapes:
-            if s_chk.bbox[0] - 6.0 <= acx <= s_chk.bbox[0] + s_chk.bbox[2] + 6.0 and s_chk.bbox[1] - 6.0 <= acy <= s_chk.bbox[1] + s_chk.bbox[3] + 6.0:
-                shapes_with_assets.add(s_chk.id)
-    for sh in work_bp.shapes:
-        if sh.id in shells or sh.id in handled_shape_widgets or sh.id in suppressed_shape_ids:
-            continue
-        sh_patch = patch_by_id.get(sh.id)
-        if sh_patch is not None and sh_patch.re_extract_mode == 'drop':
-            suppressed_shape_ids.append(sh.id)
-            continue
-        is_patched_solid = sh_patch is not None and sh_patch.re_extract_mode in ('solid_core_png', 'solid_composite_png')
-        mode = select_widget_mode(sh, (w_img, h_img),
-                                  has_icon=sh.id in shapes_with_assets,
-                                  has_text=_has_regular_child_text(sh.id, sh.bbox),
-                                  reconstruction_suspect=sh.id in shape_recon_suspect,
-                                  force_composite=is_patched_solid)
-        if mode != WidgetMode.SOLID_COMPOSITE_PNG:
-            continue
-        sh_seed = list(sh_patch.bbox) if (sh_patch is not None and sh_patch.bbox is not None) else _resolve_seed_bbox(
-            sh.id, sh.bbox, getattr(sh, 'anchor_id', None), getattr(sh, 'merge_anchor_ids', ()),
-        )
-        sx0_s, sy0_s = max(0, int(round(sh_seed[0]))), max(0, int(round(sh_seed[1])))
-        sx1_s, sy1_s = min(w_img, int(round(sh_seed[0] + sh_seed[2]))), min(h_img, int(round(sh_seed[1] + sh_seed[3])))
-        sw_s, sh_s = sx1_s - sx0_s, sy1_s - sy0_s
-        if sw_s < 12 or sh_s < 12:
-            continue
-        if not is_patched_solid and sh.id not in shape_recon_suspect:
-            gy_sh, gx_sh = np.mgrid[sy0_s:sy0_s + sh_s, sx0_s:sx0_s + sw_s]
-            scx_s = sh.bbox[0] + sh.bbox[2] * 0.5
-            scy_s = sh.bbox[1] + sh.bbox[3] * 0.5
-            srad_s = min(sh.bbox[2], sh.bbox[3]) * 0.5 * 0.74
-            eval_excl_s = text_excl.copy()
-            eval_excl_s[sy0_s:sy0_s + sh_s, sx0_s:sx0_s + sw_s] |= (np.hypot(gx_sh - scx_s, gy_sh - scy_s) > max(5.0, srad_s))
-            b_out_s = _render_actual_parent_backing(
-                (sx0_s, sy0_s, sw_s, sh_s), source_rgb, work_bp, work_styles,
-                bg_clean_rgb=bg_clean_rgb, exclude_shape_ids={sh.id},
-            )
-            r_sh_s = _rasterize_shape_layer_onto(b_out_s, (sx0_s, sy0_s, sw_s, sh_s), sh, work_styles.get(sh.id))
-            g_sh = evaluate_widget_reconstruction(
-                r_sh_s, [sx0_s, sy0_s, sw_s, sh_s], [sx0_s, sy0_s, sw_s, sh_s],
-                source_rgb, b_out_s, text_ink_mask=eval_excl_s,
-            )
-            if g_sh['passed'] or g_sh.get('empty_source') or (g_sh['fg_recon_mae'] <= 18.0 and g_sh['de2000_p90'] <= 14.0):
-                continue
-        sc_sh = extract_solid_core_widget_png(
-            source_rgb,
-            sh_seed,
-            work_bp,
-            work_styles,
-            bg_clean_rgb=bg_clean_rgb,
-            exclude_shape_ids={sh.id},
-            text_excl=text_excl,
-            is_circle_badge=(sh.role == 'circle_badge'),
-        )
-        if sc_sh is not None:
-            rgba_s, (fx_s, fy_s, fw_s, fh_s), sc_m = sc_sh
-            aid_s = f'va_solid_{sh.id}'
-            png_s = save_dir / f'{aid_s}.png'
-            Image.fromarray(rgba_s).save(png_s)
-            suppressed_shape_ids.append(sh.id)
-            shape_suppression_owner[sh.id] = aid_s
-            lineage.record(sh.id, aid_s, 'solid_png')
-            _suppress_icon_duplicate_texts([float(fx_s), float(fy_s), float(fw_s), float(fh_s)], aid_s)
-            quality_by_id[aid_s] = {**sc_m, 'mode': 'standalone_shape_solid_fallback', 'replaced_shape_id': sh.id}
-            extracted_assets.append({
-                'id': aid_s,
-                'asset_kind': 'icon',
-                'bbox': [float(fx_s), float(fy_s), float(fw_s), float(fh_s)],
-                'raw_bbox': [float(fx_s), float(fy_s), float(fw_s), float(fh_s)],
-                'parent_id': work_parent_of.get(sh.id),
-                'path': f'{rel_prefix}{png_s.name}',
-                'sha256': digest(png_s),
-                'purpose': 'module',
-                'raw_cut_edge_px': int(sc_m.get('raw_cut_edge_px', 0)),
-                'description': f'Solid-core fallback widget for {sh.id}',
-            })
-    # Build deduplicated `NativeShapeSpec` objects for `AssetBundle.discovered_dividers`
-    divider_specs: list[NativeShapeSpec] = []
-    if raw_discovered_dividers:
-        existing_ids = {s.id for s in work_bp.shapes}
-        existing_divs = [s for s in work_bp.shapes if s.role == 'divider_line']
-        for dbox, d_pid in raw_discovered_dividers:
-            if any(abs(ed.bbox[0] - dbox[0]) <= 24.0 and abs(ed.bbox[1] - dbox[1]) <= 24.0 for ed in [*existing_divs, *divider_specs]):
-                continue
-            did = f'sh_div_{len(existing_ids) + len(divider_specs) + 1}'
-            while did in existing_ids:
-                did += '_d'
-            existing_ids.add(did)
-            divider_specs.append(NativeShapeSpec(
-                id=did,
-                role='divider_line',
-                geometry='line',
-                bbox=[round(float(v), 2) for v in dbox[:4]],
-                parent_id=d_pid,
-                fill_mode='none',
-                stroke_color='FFFFFF',
-                stroke_width_pt=1.5,
-            ))
-    fence_extracted_icons(extracted_assets, icon_seeds, claimed_fence, save_dir)
-    # CC extraction can grow an initially correct seed into a neighbouring panel.
-    # Compare the actual alpha extents against the other instances before publishing.
-    if not icons_finalized:
-        finalize_icon_boxes()
-    initial_shells = set(shells)
-    for shape in work_bp.shapes:
-        aid = 'shell_' + shape.id
-        if aid in vec_results:
-            emit_recovered(aid, 'icon', vec_results[aid], parent_id=work_parent_of.get(shape.id))
-            suppressed_shape_ids.append(shape.id)
-            shape_suppression_owner[shape.id] = aid
-            lineage.record(shape.id, aid, 'preserved_shell')
-            shells.discard(shape.id)
-    for source, representation in shape_suppression_owner.items():
-        if representation not in lineage.sources:
-            lineage.record(source, representation, 'solid_png')
-    safe_assets = []
-    for asset in extracted_assets:
-        if not asset.get('path'):
-            safe_assets.append(asset)
-            continue
-        file = out_root / asset['path']
-        if file.suffix.lower() != '.png':
-            safe_assets.append(asset)
-            continue
-        with Image.open(file) as image:
-            rgba = np.array(image.convert('RGBA'))
-        alpha = rgba[..., 3]
-        if np.mean(alpha < 8) >= .94 or not np.any(alpha == 255):
-            ys, xs = np.where(alpha >= 8)
-            if not xs.size:
-                file.unlink(missing_ok=True)
-                file.with_suffix('.svg').unlink(missing_ok=True)
-                asset.pop('svg_path', None)
-                continue
-            left, top, right, bottom = xs.min(), ys.min(), xs.max()+1, ys.max()+1
-            if min(right-left, bottom-top) < 14:
-                file.unlink(missing_ok=True)
-                file.with_suffix('.svg').unlink(missing_ok=True)
-                asset.pop('svg_path', None)
-                continue
-            crop = rgba[top:bottom, left:right].copy()
-            if np.mean(crop[..., 3] < 8) >= .94 or not np.any(crop[..., 3] == 255):
-                x, y, w, h = map(round, asset['bbox'])
-                local = source_rgb[max(0, y-2):min(h_img, y+h+2), max(0, x-2):min(w_img, x+w+2)]
-                if not local.size:
-                    file.unlink(missing_ok=True)
-                    file.with_suffix('.svg').unlink(missing_ok=True)
-                    asset.pop('svg_path', None)
-                    continue
-                backdrop = np.median(np.concatenate((local[0], local[-1], local[:, 0], local[:, -1])), axis=0)
-                opacity = crop[..., 3:4].astype(np.float32) / 255
-                crop[..., :3] = np.rint(crop[..., :3]*opacity + backdrop*(1-opacity)).astype(np.uint8)
-                crop[..., 3] = 255
-                asset['description'] = 'Solid-core PNG on local clean backing'
-                quality_by_id[asset['id']] = {'mode': 'solid_core_png'}
-            x, y, w, h = asset['bbox']
-            asset['bbox'] = [x+left*w/rgba.shape[1], y+top*h/rgba.shape[0], (right-left)*w/rgba.shape[1], (bottom-top)*h/rgba.shape[0]]
-            Image.fromarray(crop).save(file)
-            asset['is_svg_vector'] = False
-            file.with_suffix('.svg').unlink(missing_ok=True)
-            asset.pop('svg_path', None)
-            asset['sha256'] = digest(file)
-        safe_assets.append(asset)
-    dropped_ids = {a['id'] for a in extracted_assets} - {a['id'] for a in safe_assets}
-    released = lineage.released_sources(dropped_ids, [a['id'] for a in safe_assets])
-    suppressed_shape_ids = [sid for sid in suppressed_shape_ids if sid not in released]
-    shells.update(initial_shells & released)
-    suppressed_text_ids = [tid for tid in suppressed_text_ids if tid in initial_suppressed_text_ids or not icon_text_owners.get(tid) or not icon_text_owners[tid].issubset(dropped_ids)]
-    extracted_assets = safe_assets
-    for asset in extracted_assets:
-        if asset.get('is_hollow_ring'):
-            for text in (measured or {}).get('text_nodes', []):
-                if _is_text_in_asset_cavity(text, asset) and text['id'] in suppressed_text_ids:
-                    suppressed_text_ids.remove(text['id'])
-    if isinstance(measured, dict):
-        measured['suppressed_text_ids'] = list(suppressed_text_ids)
-    bundle = AssetBundle(
-        assets=extracted_assets,
-        preserved_shell_shape_ids=sorted(shells),
-        suppressed_shape_ids=list(dict.fromkeys(suppressed_shape_ids)),
-        suppressed_text_ids=list(dict.fromkeys(suppressed_text_ids)),
-        discovered_dividers=divider_specs,
-    )
-    if isinstance(measured, dict):
-        measured['_asset_bundle'] = bundle
-    meta = {
-        'asset_bundle': bundle,
-        'vector_shapes': vector_shapes,
-        'quality_by_id': quality_by_id,
-        'preserved_shell_shape_ids': sorted(shells),
-        'suppressed_shape_ids': list(bundle.suppressed_shape_ids),
-        'suppressed_text_ids': list(bundle.suppressed_text_ids),
-        'discovered_dividers': list(bundle.discovered_dividers),
-    }
-    return extracted_assets, meta
+        context = PixelExtraction(slide, target, outputs)
+        if accepts_context:
+            _extract_asset_pixels(context)
+        else:
+            _extract_asset_pixels(**context.legacy_keywords())
+    return icons_finalized

@@ -1,5 +1,9 @@
 """Style layout: surface sampling."""
 from __future__ import annotations
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import delta_e_rgb
+from ..core.color_lab import lab_chroma
+from ..core.color_lab import rgb_to_lab
 
 from ..contracts import NativeShapeSpec
 from ..contracts import VisualAssetSpec
@@ -7,10 +11,6 @@ from ..core.color_lab import hls_shift as _hls_shift
 from ..core.color_lab import parse_hex as _parse_hex
 from ..core.color_lab import rel_lum as _rel_lum
 from ..core.geometry import center_in as _center_in
-from ..cv_anchors import delta_e_cie2000
-from ..cv_anchors import delta_e_rgb
-from ..cv_anchors import lab_chroma
-from ..cv_anchors import rgb_to_lab
 from collections.abc import Sequence
 import copy
 import cv2
@@ -77,49 +77,7 @@ def _sample_shape_style(
         )
         return {'fill': 'none', **({'line': line} if line else {})}, None
 
-    # Estimate radius & adj defaults synchronized with scripts/ir.mjs & scripts/pptx_xml.py
-    lw_cur, lh_cur = max(1.0, float(shape.bbox[2])), max(1.0, float(shape.bbox[3]))
-    r_px = shape.corner_radius_px
-    adj_px = shape.adj_px
-    if shape.geometry == 'roundRect':
-        if r_px is None:
-            if shape.role in ('header_pill', 'banner'):
-                r_px = min(lw_cur, lh_cur) * 0.45
-            elif shape.role == 'dropdown_box':
-                r_px = min(10.0, min(lw_cur, lh_cur) * 0.24)
-            elif shape.role == 'subcard' and max(lw_cur, lh_cur) <= 138.0:
-                r_px = 16.0
-            elif shape.role in ('section_tag', 'accent_bar'):
-                r_px = min(10.0, min(lw_cur, lh_cur) * 0.45)
-            else:
-                r_px = min(18.0, min(lw_cur, lh_cur) * 0.14)
-        r_px = round(min(float(r_px), min(lw_cur, lh_cur) / 2.0), 1)
-    else:
-        r_px = None
-
-    if adj_px is None:
-        if shape.geometry == 'homePlate':
-            adj_px = round(min(lw_cur, lh_cur) * 0.28, 1)
-        elif shape.geometry == 'round2DiagRect':
-            adj_px = round(min(lw_cur, lh_cur) * 0.38, 1)
-        elif shape.geometry == 'round2SameRect':
-            base_r = shape.corner_radius_px if shape.corner_radius_px is not None else min(24.0, min(lw_cur, lh_cur) * 0.22)
-            adj_px = round(min(min(lw_cur, lh_cur) * 0.48, float(base_r)), 1)
-        elif shape.geometry == 'parallelogram':
-            adj_px = round(min(lw_cur * 0.25, lh_cur * 0.45), 1)
-
-    # Exterior backdrop estimate around shape
-    wx0, wy0 = max(0, x0 - 10), max(0, y0 - 10)
-    wx1, wy1 = min(w_img, x1 + 10), min(h_img, y1 + 10)
-    ring_m = np.ones((wy1 - wy0, wx1 - wx0), dtype=bool)
-    ring_m[max(0, y0 - wy0 - 1):min(wy1 - wy0, y1 - wy0 + 1), max(0, x0 - wx0 - 1):min(wx1 - wx0, x1 - wx0 + 1)] = False
-    if fg_exclusion is not None:
-        ring_m &= ~fg_exclusion[wy0:wy1, wx0:wx1]
-    win_rgb = source_rgb[wy0:wy1, wx0:wx1].astype(np.float32)
-    win_lab = lab_full[wy0:wy1, wx0:wx1]
-    ext_rgb = np.median(win_rgb[ring_m], axis=0) if int(ring_m.sum()) >= 8 else np.median(win_rgb.reshape(-1, 3), axis=0)
-    ext_lab = rgb_to_lab(ext_rgb)
-
+    r_px, adj_px, ext_rgb, ext_lab = _measure_shape_sampling_region(shape, x0, y0, w_img, x1, h_img, y1, fg_exclusion, source_rgb, lab_full)
     if (
         max(bw, bh) <= 80
         and shape.geometry in ('chevron', 'parallelogram', 'upArrow', 'rightArrow')
@@ -135,86 +93,7 @@ def _sample_shape_style(
                 style['adj_px'] = adj_px
             return style, None
 
-    # Build interior mask and augment local stroke/media exclusion
-    pad = min(4, max(1, min(bw, bh) // 8)) if min(bw, bh) > 8 else 0
-    badge_icons = [
-        ic for ic in (icons or [])
-        if shape.role == 'circle_badge'
-        and _center_in(ic.bbox, sbox)
-        and max(float(ic.bbox[2]), float(ic.bbox[3])) <= 0.94 * max(float(bw), float(bh))
-    ]
-    has_large_badge_icon = any(
-        max(float(ic.bbox[2]), float(ic.bbox[3])) >= 0.42 * min(float(bw), float(bh))
-        for ic in badge_icons
-    )
-    if shape.role == 'circle_badge':
-        gy, gx = np.mgrid[0:bh, 0:bw]
-        cx_l, cy_l = (bw - 1) * 0.5, (bh - 1) * 0.5
-        rad = max(1.0, min(bw, bh) * 0.5)
-        r_dist = np.hypot(gx - cx_l, gy - cy_l)
-        interior = r_dist <= (rad * (0.90 if has_large_badge_icon else 0.80))
-    elif shape.geometry == 'ellipse':
-        gy, gx = np.mgrid[0:bh, 0:bw]
-        cx_l, cy_l = (bw - 1) * 0.5, (bh - 1) * 0.5
-        interior = (((gx - cx_l) / max(1.0, bw * 0.44)) ** 2 + ((gy - cy_l) / max(1.0, bh * 0.44)) ** 2) <= 1.0
-    else:
-        interior = np.zeros((bh, bw), dtype=bool)
-        if pad > 0 and bh > 2 * pad and bw > 2 * pad:
-            interior[pad:bh - pad, pad:bw - pad] = True
-        else:
-            interior[:, :] = True
-        if shape.geometry in ('parallelogram', 'homePlate', 'round2DiagRect', 'snip1Rect'):
-            slant_m = max(6, int(round(float(shape.adj_px or min(bw * 0.22, bh * 0.45)))) + 2)
-            if bw > 2 * slant_m + 8:
-                interior[:, :slant_m] = False
-                interior[:, bw - slant_m:] = False
-        elif shape.geometry in ('roundRect', 'round2SameRect'):
-            c_rad = float(shape.corner_radius_px if shape.corner_radius_px is not None else min(bw, bh) * 0.18)
-            if c_rad >= 6.0 and bw > 2 * c_rad + 8 and bh > 12:
-                cr_i = max(2, int(round(min(c_rad * 0.55, bh * 0.40))))
-                interior[:cr_i, :cr_i] = False
-                interior[:cr_i, max(0, bw - cr_i):] = False
-                if shape.geometry == 'roundRect':
-                    interior[max(0, bh - cr_i):, :cr_i] = False
-                    interior[max(0, bh - cr_i):, max(0, bw - cr_i):] = False
-
-    base_excl = fg_exclusion[y0:y1, x0:x1] if fg_exclusion is not None else np.zeros((bh, bw), dtype=bool)
-    excl = _augment_shape_local_excl(patch_lab, base_excl, interior, sbox, icons or [], media_boxes or [])
-
-    if shape.role == 'circle_badge':
-        gy, gx = np.mgrid[0:bh, 0:bw]
-        rad = max(1.0, min(bw, bh) * 0.5)
-        r_dist = np.hypot(gx - (bw - 1) * 0.5, gy - (bh - 1) * 0.5)
-        if badge_icons:
-            # Exclude enclosed child icon interior (`s_pad_300` around `a_icon_cube_b`) while preserving outer annulus
-            ic_box_excl = excl.copy()
-            ring_min = max(3, int(round(min(bw, bh) * 0.08)))
-            for ic in badge_icons:
-                ix0_b = max(ring_min, int(round(float(ic.bbox[0]) - float(sbox[0]))))
-                iy0_b = max(ring_min, int(round(float(ic.bbox[1]) - float(sbox[1]))))
-                ix1_b = min(bw - ring_min, int(round(float(ic.bbox[0] + ic.bbox[2]) - float(sbox[0]))))
-                iy1_b = min(bh - ring_min, int(round(float(ic.bbox[1] + ic.bbox[3]) - float(sbox[1]))))
-                if ix1_b > ix0_b and iy1_b > iy0_b:
-                    ic_box_excl[iy0_b:iy1_b, ix0_b:ix1_b] = True
-            cand_annulus = interior & (~ic_box_excl)
-            if int(cand_annulus.sum()) >= 16:
-                excl = ic_box_excl
-                clean_int = cand_annulus
-            else:
-                clean_int = interior & (~excl) & (r_dist >= rad * 0.42)
-            if int(clean_int.sum()) < 16:
-                clean_int = interior & (~excl)
-            if int(clean_int.sum()) < 12:
-                clean_int = interior & (r_dist >= rad * 0.50)
-        else:
-            clean_int = interior & (~excl) & (r_dist >= rad * 0.25)
-            min_clean_badge = max(20, int(0.12 * interior.sum()))
-            if int(clean_int.sum()) < min_clean_badge:
-                clean_int = interior & (r_dist >= rad * 0.42)
-            if int(clean_int.sum()) < 16:
-                clean_int = interior
-    else:
-        clean_int = interior & (~excl)
+    interior, badge_icons, base_excl, clean_int = _shape_sampling_masks(shape, x0, y0, x1, y1, fg_exclusion, bw, bh, patch_lab, icons, sbox, media_boxes)
     if int(clean_int.sum()) < max(8, int(0.05 * interior.sum())) and not (shape.role == 'circle_badge' and bool(badge_icons) and int(clean_int.sum()) >= 12):
         clean_int = interior
 
@@ -238,62 +117,11 @@ def _sample_shape_style(
             out_l['line'] = {'color': shape.stroke_color.upper(), 'width_pt': max(0.75, float(shape.stroke_width_pt or 1.0))}
         # Decorations are measured independently of a fill lock.
 
-    # 1. Thin accent bars (`min(bw, bh) <= 20` — polarity-agnostic, supports vivid, neon, charcoal, silver, white)
-    if ((min(bw, bh) <= 20 and shape.role in ('accent_bar', 'section_tag', 'banner', 'header_pill'))
-            or (min(bw,bh)<18 and shape.role in ('card','subcard'))):
-        if min(bw, bh) <= 10 and shape.role in ('accent_bar', 'section_tag'):
-            pts_bar = patch.reshape(-1, 3).astype(np.float32)
-            lab_bar = patch_lab.reshape(-1, 3)
-            pct_core = 65
-        else:
-            pts_bar = patch[clean_int].astype(np.float32)
-            lab_bar = patch_lab[clean_int]
-            pct_core = 45
-        if len(lab_bar) >= 6:
-            de_b = delta_e_cie2000(lab_bar, ext_lab)
-            if float(de_b.max()) >= 5.0:
-                keep_b = de_b >= np.percentile(de_b, pct_core)
-                if int(keep_b.sum()) >= 4:
-                    pts_bar = pts_bar[keep_b]
-        med_b = np.median(pts_bar, axis=0) if len(pts_bar) else ext_rgb
-        out_bar: dict = {'fill': _hex(med_b), 'fill_opacity': 1.0}
-        if bh >= bw * 1.8 and bh >= 16:
-            top_b = np.median(patch[:max(2, bh // 3), :].reshape(-1, 3).astype(np.float32), axis=0)
-            bot_b = np.median(patch[-max(2, bh // 3):, :].reshape(-1, 3).astype(np.float32), axis=0)
-            if float(delta_e_rgb(top_b, bot_b)) >= 9.0 and float(delta_e_cie2000(rgb_to_lab(top_b), ext_lab)) >= 6.0 and float(delta_e_cie2000(rgb_to_lab(bot_b), ext_lab)) >= 6.0:
-                c0_b, c1_b = _hex(top_b), _hex(bot_b)
-                out_bar['fill'] = c0_b
-                out_bar['fill_gradient'] = {
-                    'angle_deg': 90.0,
-                    'stops': [{'offset': 0, 'color': c0_b, 'opacity': 1.0}, {'offset': 100000, 'color': c1_b, 'opacity': 1.0}],
-                }
-        if r_px is not None:
-            out_bar['corner_radius_px'] = r_px
-        if adj_px is not None:
-            out_bar['adj_px'] = adj_px
-        return {**out_bar, **out_l}, None
-
-    # 2. Connector arrows — sample core pixels contrasting with exterior backdrop (ZERO `_rel_lum > 0.30` crush!)
-    if shape.role == 'connector_arrow':
-        flat_rgb = patch.reshape(-1, 3).astype(np.float32)
-        flat_lab = patch_lab.reshape(-1, 3)
-        de_ar = delta_e_cie2000(flat_lab, ext_lab)
-        fg_ar = de_ar >= 10.0
-        if int(fg_ar.sum()) >= 6:
-            de_fg = de_ar[fg_ar]
-            rgb_fg = flat_rgb[fg_ar]
-            # Core 45% highest-contrast pixels resist exterior sky/dark AA rim dilution
-            core_ar = rgb_fg[de_fg >= np.percentile(de_fg, 55)]
-            ar_rgb = np.median(core_ar if len(core_ar) >= 3 else rgb_fg, axis=0)
-            c0 = _hex(ar_rgb)
-        else:
-            c0 = (shape.fill_color or _hex(ext_rgb)).upper()
-        out_ar: dict = {'fill': c0, 'fill_opacity': 1.0}
-        if r_px is not None:
-            out_ar['corner_radius_px'] = r_px
-        if adj_px is not None:
-            out_ar['adj_px'] = adj_px
-        return {**out_ar, **out_l}, None
+    result = _sample_bar_or_arrow(
+        bw, bh, shape, patch, patch_lab, clean_int, ext_lab, ext_rgb, r_px, adj_px, out_l,
+    )
+    if result is not None:
+        return result
 
     # 3. General containers, pills, frames, badges, dropdowns — polarity-agnostic Lab fitting
     yy, xx = np.nonzero(clean_int)
@@ -360,147 +188,10 @@ def _sample_shape_style(
             out_fade['adj_px'] = adj_px
         return {**out_fade, **out_l}, None
 
-    # Spatial gradient stop estimation without ANY light-surface min_l/max_l clamps
-    if len(yy_t) >= 16:
-        y_p28, y_p72 = np.percentile(yy_t, [28, 72])
-        x_p28, x_p72 = np.percentile(xx_t, [28, 72])
-        top_rgb = np.median(pts_t[yy_t <= y_p28], axis=0) if (yy_t <= y_p28).any() else med_rgb
-        bot_rgb = np.median(pts_t[yy_t >= y_p72], axis=0) if (yy_t >= y_p72).any() else med_rgb
-        left_rgb = np.median(pts_t[xx_t <= x_p28], axis=0) if (xx_t <= x_p28).any() else med_rgb
-        right_rgb = np.median(pts_t[xx_t >= x_p72], axis=0) if (xx_t >= x_p72).any() else med_rgb
-        # Prevent unseparated top header strips from fitting a full-height linear gradient across a flat card body
-        if shape.role in ('card', 'subcard') and bh >= 140:
-            mid_m = (yy_t >= bh * 0.36) & (yy_t <= bh * 0.68)
-            bot_m2 = yy_t >= bh * 0.70
-            if int(mid_m.sum()) >= 6 and int(bot_m2.sum()) >= 6:
-                mid_rgb_chk = np.median(pts_t[mid_m], axis=0)
-                bot_rgb_chk = np.median(pts_t[bot_m2], axis=0)
-                de_mid_bot = float(delta_e_cie2000(rgb_to_lab(mid_rgb_chk), rgb_to_lab(bot_rgb_chk)))
-                de_top_mid = float(delta_e_cie2000(rgb_to_lab(top_rgb), rgb_to_lab(mid_rgb_chk)))
-                if de_mid_bot <= 4.5 and de_top_mid >= 12.0:
-                    top_rgb = mid_rgb_chk
-    else:
-        top_rgb = bot_rgb = left_rgb = right_rgb = med_rgb
-
-    dv_de = float(delta_e_rgb(top_rgb, bot_rgb))
-    dh_de = float(delta_e_rgb(left_rgb, right_rgb))
-
-    # Adaptive opacity on semi_transparent / outer_group_frame over textured backdrops
-    if _is_locked(locked_fields, shape.id, 'fill_opacity'):
-        base_op = round(float(shape.fill_opacity), 2)
-    elif shape.id.startswith('sh_ppill_'):
-        base_op = 0.96
-    elif shape.role == 'outer_group_frame':
-        if shape.geometry == 'ellipse':
-            base_op = round(max(0.68, min(0.95, 0.96 - max(0.0, bg_std - 10.0) * 0.012)), 2)
-        else:
-            base_op = 1.0 if bg_std < 18.0 else round(max(0.75, min(0.95, 0.98 - (bg_std - 16.0) * 0.01)), 2)
-    elif shape.fill_mode == 'semi_transparent':
-        base_op = round(max(0.62, min(0.95, 0.96 - (bg_std - 12.0) * 0.012)), 2) if bg_std >= 12.0 else 1.0
-    elif shape.role == 'circle_badge' and L_med >= 82.0 and C_med < 22.0 and bg_std >= 8.0:
-        base_op = 0.88
-    else:
-        base_op = 1.0
-
-    want_subtle_grad = shape.fill_mode in ('semi_transparent', 'linear_gradient')
-    if shape.id.startswith('sh_ppill_') and dv_de < 4.5 and dh_de < 4.5:
-        want_subtle_grad = False
-
-    ds_subtle = 0.0 if C_med < 6.0 else 0.02
-    horizontal_plan = shape.fill_mode == 'linear_gradient' and float(shape.gradient_angle_deg or 0) % 180 == 0
-    if horizontal_plan and dh_de >= 2.0 and dh_de >= 1.5 * dv_de and len(xx_t) >= 16:
-        # Each robust color sample lies inside the shape. Fit the distance
-        # between the samples before evaluating the gradient at its two ends.
-        left_x = float(np.median(xx_t[xx_t <= x_p28]))
-        right_x = float(np.median(xx_t[xx_t >= x_p72]))
-        gradient = (right_rgb - left_rgb) / max(1.0, right_x - left_x)
-        c0 = _hex(np.clip(left_rgb - left_x * gradient, 0, 255))
-        c1 = _hex(np.clip(right_rgb + (bw - 1.0 - right_x) * gradient, 0, 255))
-        ang = 0.0
-    elif dv_de >= dh_de and dv_de >= 4.0:
-        c0, c1, ang = _hex(top_rgb), _hex(bot_rgb), 90.0
-    elif dh_de > dv_de and dh_de >= 4.5 and shape.role in ('header_pill', 'banner', 'section_tag', 'arrow_tag'):
-        c0, c1, ang = _hex(left_rgb), _hex(right_rgb), 0.0
-    elif want_subtle_grad:
-        # Polarity-preserving micro-gradient (~1.5% L shift, zero baby-blue clamp!)
-        c0 = _hls_shift(top_rgb, dl=0.015, ds=0.0)
-        c1 = _hls_shift(bot_rgb, dl=-0.015, ds=ds_subtle)
-        ang = 90.0
-    else:
-        c0 = _hex(med_rgb)
-        c1 = c0
-        ang = float(shape.gradient_angle_deg if shape.gradient_angle_deg is not None else 90.0)
-
-    out: dict = {'fill': c0, 'fill_opacity': base_op}
-    if c0 != c1 or shape.fill_mode == 'linear_gradient':
-        if c0 == c1:
-            c1 = _hls_shift(med_rgb, dl=-0.02 if L_med >= 20.0 else 0.02, ds=ds_subtle)
-        out['fill_gradient'] = {
-            'angle_deg': float(ang),
-            'stops': [
-                {'offset': 0, 'color': c0, 'opacity': base_op},
-                {'offset': 100000, 'color': c1, 'opacity': base_op},
-            ],
-        }
-
-    if r_px is not None:
-        out['corner_radius_px'] = r_px
-    if adj_px is not None:
-        out['adj_px'] = adj_px
-
-    # Polarity-adaptive border sampling / synthesis (zero hardcoded blueish 'DDE8F8'!)
-    dash_val = getattr(shape, 'stroke_dash', 'solid')
-    if _is_locked(locked_fields, shape.id, 'stroke_color') and shape.stroke_color:
-        out['line'] = {'color': shape.stroke_color.upper(), 'width_pt': max(0.75, float(shape.stroke_width_pt or 1.0))}
-    elif shape.role == 'circle_badge':
-        # Check if outer rim of circle_badge genuinely has a bright/contrasting ring
-        gy_b, gx_b = np.mgrid[0:bh, 0:bw]
-        rad_b = max(1.0, min(bw, bh) * 0.5)
-        rn_b = np.hypot(gx_b - (bw - 1) * 0.5, gy_b - (bh - 1) * 0.5) / rad_b
-        rim_m = (rn_b >= 0.88) & (rn_b <= 1.02) & (~base_excl)
-        if shape.stroke_color and shape.stroke_width_pt > 0:
-            b_col = shape.stroke_color.upper()
-            b_w = max(1.4, float(shape.stroke_width_pt or 2.0))
-            out['line'] = {'color': b_col, 'width_pt': b_w}
-        elif int(rim_m.sum()) >= 12:
-            rim_med_rgb = np.median(patch[rim_m].astype(np.float32), axis=0)
-            rim_de_in = float(delta_e_cie2000(rgb_to_lab(rim_med_rgb), med_lab))
-            if rim_de_in >= 5.5:
-                out['line'] = {'color': _hex(rim_med_rgb), 'width_pt': 2.0 if C_med >= 28.0 else 1.5}
-    elif shape.role in ('card', 'subcard', 'dropdown_box', 'outer_group_frame') and not shape.id.startswith('sh_ppill_'):
-        if shape.stroke_color and shape.stroke_width_pt > 0:
-            out['line'] = {'color': shape.stroke_color.upper(), 'width_pt': float(shape.stroke_width_pt)}
-        elif measure_outline:
-            line = _ridge_outline(source_rgb, fg_exclusion, shape)
-            if line:
-                out['line'] = line
-    elif shape.stroke_color and shape.stroke_width_pt > 0:
-        out['line'] = {'color': shape.stroke_color.upper(), 'width_pt': float(shape.stroke_width_pt)}
-
-    if 'line' in out and dash_val in ('dash', 'dot'):
-        out['line']['dash'] = dash_val
-
-    if shape.has_shadow:
-        sh_col = _hls_shift(med_rgb, dl=-0.30 if L_med >= 35.0 else -0.15, ds=0.0 if C_med < 6.0 else 0.10, max_l=0.35)
-        sh_op = 0.14 if shape.role in ('header_pill', 'banner', 'circle_badge') else 0.08
-        out['shadow'] = {'color': sh_col, 'opacity': sh_op, 'blur_px': 8.0, 'offset_x_px': 0.0, 'offset_y_px': 3.0}
-
-    # Analytic fill reconstruction error check for small widgets (`max(bw, bh) <= 160px`)
-    suspect_info: dict | None = None
-    if max(bw, bh) <= 160 and int(clean_int.sum()) >= 20:
-        pred_patch = _render_analytic_style_patch(bw, bh, out, ext_rgb[None, None, :])
-        obs_pts = patch[clean_int].astype(np.float32)
-        prd_pts = pred_patch[clean_int]
-        mae = float(np.abs(obs_pts - prd_pts).mean())
-        de_vals = delta_e_cie2000(rgb_to_lab(obs_pts), rgb_to_lab(prd_pts))
-        de_p90 = float(np.percentile(de_vals, 90))
-        if de_p90 > 14.0 or mae > 18.0:
-            suspect_info = {'mae': round(mae, 2), 'de2000_p90': round(de_p90, 2), 'suspect': True}
-
-    if out_l and 'fill_gradient' not in out_l:
-        out.pop('fill_gradient', None)
-    out.update(out_l)
-    return out, suspect_info
+    return _fit_container_fill_and_stroke(
+        yy_t, xx_t, pts_t, med_rgb, shape, bh, locked_fields, bg_std, L_med, C_med, bw, r_px, adj_px,
+        base_excl, patch, med_lab, measure_outline, source_rgb, fg_exclusion, clean_int, ext_rgb, out_l,
+    )
 
 
 def _is_horz_alpha_fade(st: dict) -> bool:
@@ -679,3 +370,342 @@ def _measure_icon_pad_width(orig_box, va, pcard, sib_text_x0, in_y0, in_y1, src_
             if len(active_c) >= 24:
                 meas_pw = float(max(active_c) - min(active_c) + 1)
     return meas_pw
+
+
+def _measure_shape_sampling_region(shape, x0, y0, w_img, x1, h_img, y1, fg_exclusion, source_rgb, lab_full):
+    # Estimate radius & adj defaults synchronized with scripts/ir.mjs & scripts/pptx_xml.py
+    lw_cur, lh_cur = max(1.0, float(shape.bbox[2])), max(1.0, float(shape.bbox[3]))
+    r_px = shape.corner_radius_px
+    adj_px = shape.adj_px
+    if shape.geometry == 'roundRect':
+        if r_px is None:
+            if shape.role in ('header_pill', 'banner'):
+                r_px = min(lw_cur, lh_cur) * 0.45
+            elif shape.role == 'dropdown_box':
+                r_px = min(10.0, min(lw_cur, lh_cur) * 0.24)
+            elif shape.role == 'subcard' and max(lw_cur, lh_cur) <= 138.0:
+                r_px = 16.0
+            elif shape.role in ('section_tag', 'accent_bar'):
+                r_px = min(10.0, min(lw_cur, lh_cur) * 0.45)
+            else:
+                r_px = min(18.0, min(lw_cur, lh_cur) * 0.14)
+        r_px = round(min(float(r_px), min(lw_cur, lh_cur) / 2.0), 1)
+    else:
+        r_px = None
+
+    if adj_px is None:
+        if shape.geometry == 'homePlate':
+            adj_px = round(min(lw_cur, lh_cur) * 0.28, 1)
+        elif shape.geometry == 'round2DiagRect':
+            adj_px = round(min(lw_cur, lh_cur) * 0.38, 1)
+        elif shape.geometry == 'round2SameRect':
+            base_r = shape.corner_radius_px if shape.corner_radius_px is not None else min(24.0, min(lw_cur, lh_cur) * 0.22)
+            adj_px = round(min(min(lw_cur, lh_cur) * 0.48, float(base_r)), 1)
+        elif shape.geometry == 'parallelogram':
+            adj_px = round(min(lw_cur * 0.25, lh_cur * 0.45), 1)
+
+    # Exterior backdrop estimate around shape
+    wx0, wy0 = max(0, x0 - 10), max(0, y0 - 10)
+    wx1, wy1 = min(w_img, x1 + 10), min(h_img, y1 + 10)
+    ring_m = np.ones((wy1 - wy0, wx1 - wx0), dtype=bool)
+    ring_m[max(0, y0 - wy0 - 1):min(wy1 - wy0, y1 - wy0 + 1), max(0, x0 - wx0 - 1):min(wx1 - wx0, x1 - wx0 + 1)] = False
+    if fg_exclusion is not None:
+        ring_m &= ~fg_exclusion[wy0:wy1, wx0:wx1]
+    win_rgb = source_rgb[wy0:wy1, wx0:wx1].astype(np.float32)
+    win_lab = lab_full[wy0:wy1, wx0:wx1]
+    ext_rgb = np.median(win_rgb[ring_m], axis=0) if int(ring_m.sum()) >= 8 else np.median(win_rgb.reshape(-1, 3), axis=0)
+    ext_lab = rgb_to_lab(ext_rgb)
+
+    return r_px, adj_px, ext_rgb, ext_lab
+
+
+def _shape_sampling_masks(shape, x0, y0, x1, y1, fg_exclusion, bw, bh, patch_lab, icons, sbox, media_boxes):
+    # Build interior mask and augment local stroke/media exclusion
+    pad = min(4, max(1, min(bw, bh) // 8)) if min(bw, bh) > 8 else 0
+    badge_icons = [
+        ic for ic in (icons or [])
+        if shape.role == 'circle_badge'
+        and _center_in(ic.bbox, sbox)
+        and max(float(ic.bbox[2]), float(ic.bbox[3])) <= 0.94 * max(float(bw), float(bh))
+    ]
+    has_large_badge_icon = any(
+        max(float(ic.bbox[2]), float(ic.bbox[3])) >= 0.42 * min(float(bw), float(bh))
+        for ic in badge_icons
+    )
+    if shape.role == 'circle_badge':
+        gy, gx = np.mgrid[0:bh, 0:bw]
+        cx_l, cy_l = (bw - 1) * 0.5, (bh - 1) * 0.5
+        rad = max(1.0, min(bw, bh) * 0.5)
+        r_dist = np.hypot(gx - cx_l, gy - cy_l)
+        interior = r_dist <= (rad * (0.90 if has_large_badge_icon else 0.80))
+    elif shape.geometry == 'ellipse':
+        gy, gx = np.mgrid[0:bh, 0:bw]
+        cx_l, cy_l = (bw - 1) * 0.5, (bh - 1) * 0.5
+        interior = (((gx - cx_l) / max(1.0, bw * 0.44)) ** 2 + ((gy - cy_l) / max(1.0, bh * 0.44)) ** 2) <= 1.0
+    else:
+        interior = np.zeros((bh, bw), dtype=bool)
+        if pad > 0 and bh > 2 * pad and bw > 2 * pad:
+            interior[pad:bh - pad, pad:bw - pad] = True
+        else:
+            interior[:, :] = True
+        if shape.geometry in ('parallelogram', 'homePlate', 'round2DiagRect', 'snip1Rect'):
+            slant_m = max(6, int(round(float(shape.adj_px or min(bw * 0.22, bh * 0.45)))) + 2)
+            if bw > 2 * slant_m + 8:
+                interior[:, :slant_m] = False
+                interior[:, bw - slant_m:] = False
+        elif shape.geometry in ('roundRect', 'round2SameRect'):
+            c_rad = float(shape.corner_radius_px if shape.corner_radius_px is not None else min(bw, bh) * 0.18)
+            if c_rad >= 6.0 and bw > 2 * c_rad + 8 and bh > 12:
+                cr_i = max(2, int(round(min(c_rad * 0.55, bh * 0.40))))
+                interior[:cr_i, :cr_i] = False
+                interior[:cr_i, max(0, bw - cr_i):] = False
+                if shape.geometry == 'roundRect':
+                    interior[max(0, bh - cr_i):, :cr_i] = False
+                    interior[max(0, bh - cr_i):, max(0, bw - cr_i):] = False
+
+    base_excl = fg_exclusion[y0:y1, x0:x1] if fg_exclusion is not None else np.zeros((bh, bw), dtype=bool)
+    excl = _augment_shape_local_excl(patch_lab, base_excl, interior, sbox, icons or [], media_boxes or [])
+
+    if shape.role == 'circle_badge':
+        gy, gx = np.mgrid[0:bh, 0:bw]
+        rad = max(1.0, min(bw, bh) * 0.5)
+        r_dist = np.hypot(gx - (bw - 1) * 0.5, gy - (bh - 1) * 0.5)
+        if badge_icons:
+            # Exclude enclosed child icon interior (`s_pad_300` around `a_icon_cube_b`) while preserving outer annulus
+            ic_box_excl = excl.copy()
+            ring_min = max(3, int(round(min(bw, bh) * 0.08)))
+            for ic in badge_icons:
+                ix0_b = max(ring_min, int(round(float(ic.bbox[0]) - float(sbox[0]))))
+                iy0_b = max(ring_min, int(round(float(ic.bbox[1]) - float(sbox[1]))))
+                ix1_b = min(bw - ring_min, int(round(float(ic.bbox[0] + ic.bbox[2]) - float(sbox[0]))))
+                iy1_b = min(bh - ring_min, int(round(float(ic.bbox[1] + ic.bbox[3]) - float(sbox[1]))))
+                if ix1_b > ix0_b and iy1_b > iy0_b:
+                    ic_box_excl[iy0_b:iy1_b, ix0_b:ix1_b] = True
+            cand_annulus = interior & (~ic_box_excl)
+            if int(cand_annulus.sum()) >= 16:
+                excl = ic_box_excl
+                clean_int = cand_annulus
+            else:
+                clean_int = interior & (~excl) & (r_dist >= rad * 0.42)
+            if int(clean_int.sum()) < 16:
+                clean_int = interior & (~excl)
+            if int(clean_int.sum()) < 12:
+                clean_int = interior & (r_dist >= rad * 0.50)
+        else:
+            clean_int = interior & (~excl) & (r_dist >= rad * 0.25)
+            min_clean_badge = max(20, int(0.12 * interior.sum()))
+            if int(clean_int.sum()) < min_clean_badge:
+                clean_int = interior & (r_dist >= rad * 0.42)
+            if int(clean_int.sum()) < 16:
+                clean_int = interior
+    else:
+        clean_int = interior & (~excl)
+    return interior, badge_icons, base_excl, clean_int
+
+
+def _sample_bar_or_arrow(
+    bw, bh, shape, patch, patch_lab, clean_int, ext_lab, ext_rgb, r_px, adj_px, out_l,
+):
+    # 1. Thin accent bars (`min(bw, bh) <= 20` — polarity-agnostic, supports vivid, neon, charcoal, silver, white)
+    if ((min(bw, bh) <= 20 and shape.role in ('accent_bar', 'section_tag', 'banner', 'header_pill'))
+            or (min(bw,bh)<18 and shape.role in ('card','subcard'))):
+        if min(bw, bh) <= 10 and shape.role in ('accent_bar', 'section_tag'):
+            pts_bar = patch.reshape(-1, 3).astype(np.float32)
+            lab_bar = patch_lab.reshape(-1, 3)
+            pct_core = 65
+        else:
+            pts_bar = patch[clean_int].astype(np.float32)
+            lab_bar = patch_lab[clean_int]
+            pct_core = 45
+        if len(lab_bar) >= 6:
+            de_b = delta_e_cie2000(lab_bar, ext_lab)
+            if float(de_b.max()) >= 5.0:
+                keep_b = de_b >= np.percentile(de_b, pct_core)
+                if int(keep_b.sum()) >= 4:
+                    pts_bar = pts_bar[keep_b]
+        med_b = np.median(pts_bar, axis=0) if len(pts_bar) else ext_rgb
+        out_bar: dict = {'fill': _hex(med_b), 'fill_opacity': 1.0}
+        if bh >= bw * 1.8 and bh >= 16:
+            top_b = np.median(patch[:max(2, bh // 3), :].reshape(-1, 3).astype(np.float32), axis=0)
+            bot_b = np.median(patch[-max(2, bh // 3):, :].reshape(-1, 3).astype(np.float32), axis=0)
+            if float(delta_e_rgb(top_b, bot_b)) >= 9.0 and float(delta_e_cie2000(rgb_to_lab(top_b), ext_lab)) >= 6.0 and float(delta_e_cie2000(rgb_to_lab(bot_b), ext_lab)) >= 6.0:
+                c0_b, c1_b = _hex(top_b), _hex(bot_b)
+                out_bar['fill'] = c0_b
+                out_bar['fill_gradient'] = {
+                    'angle_deg': 90.0,
+                    'stops': [{'offset': 0, 'color': c0_b, 'opacity': 1.0}, {'offset': 100000, 'color': c1_b, 'opacity': 1.0}],
+                }
+        if r_px is not None:
+            out_bar['corner_radius_px'] = r_px
+        if adj_px is not None:
+            out_bar['adj_px'] = adj_px
+        return {**out_bar, **out_l}, None
+
+    # 2. Connector arrows — sample core pixels contrasting with exterior backdrop (ZERO `_rel_lum > 0.30` crush!)
+    if shape.role == 'connector_arrow':
+        flat_rgb = patch.reshape(-1, 3).astype(np.float32)
+        flat_lab = patch_lab.reshape(-1, 3)
+        de_ar = delta_e_cie2000(flat_lab, ext_lab)
+        fg_ar = de_ar >= 10.0
+        if int(fg_ar.sum()) >= 6:
+            de_fg = de_ar[fg_ar]
+            rgb_fg = flat_rgb[fg_ar]
+            # Core 45% highest-contrast pixels resist exterior sky/dark AA rim dilution
+            core_ar = rgb_fg[de_fg >= np.percentile(de_fg, 55)]
+            ar_rgb = np.median(core_ar if len(core_ar) >= 3 else rgb_fg, axis=0)
+            c0 = _hex(ar_rgb)
+        else:
+            c0 = (shape.fill_color or _hex(ext_rgb)).upper()
+        out_ar: dict = {'fill': c0, 'fill_opacity': 1.0}
+        if r_px is not None:
+            out_ar['corner_radius_px'] = r_px
+        if adj_px is not None:
+            out_ar['adj_px'] = adj_px
+        return {**out_ar, **out_l}, None
+
+
+def _fit_container_fill_and_stroke(
+    yy_t, xx_t, pts_t, med_rgb, shape, bh, locked_fields, bg_std, L_med, C_med, bw, r_px, adj_px,
+    base_excl, patch, med_lab, measure_outline, source_rgb, fg_exclusion, clean_int, ext_rgb, out_l,
+):
+    # Spatial gradient stop estimation without ANY light-surface min_l/max_l clamps
+    if len(yy_t) >= 16:
+        y_p28, y_p72 = np.percentile(yy_t, [28, 72])
+        x_p28, x_p72 = np.percentile(xx_t, [28, 72])
+        top_rgb = np.median(pts_t[yy_t <= y_p28], axis=0) if (yy_t <= y_p28).any() else med_rgb
+        bot_rgb = np.median(pts_t[yy_t >= y_p72], axis=0) if (yy_t >= y_p72).any() else med_rgb
+        left_rgb = np.median(pts_t[xx_t <= x_p28], axis=0) if (xx_t <= x_p28).any() else med_rgb
+        right_rgb = np.median(pts_t[xx_t >= x_p72], axis=0) if (xx_t >= x_p72).any() else med_rgb
+        # Prevent unseparated top header strips from fitting a full-height linear gradient across a flat card body
+        if shape.role in ('card', 'subcard') and bh >= 140:
+            mid_m = (yy_t >= bh * 0.36) & (yy_t <= bh * 0.68)
+            bot_m2 = yy_t >= bh * 0.70
+            if int(mid_m.sum()) >= 6 and int(bot_m2.sum()) >= 6:
+                mid_rgb_chk = np.median(pts_t[mid_m], axis=0)
+                bot_rgb_chk = np.median(pts_t[bot_m2], axis=0)
+                de_mid_bot = float(delta_e_cie2000(rgb_to_lab(mid_rgb_chk), rgb_to_lab(bot_rgb_chk)))
+                de_top_mid = float(delta_e_cie2000(rgb_to_lab(top_rgb), rgb_to_lab(mid_rgb_chk)))
+                if de_mid_bot <= 4.5 and de_top_mid >= 12.0:
+                    top_rgb = mid_rgb_chk
+    else:
+        top_rgb = bot_rgb = left_rgb = right_rgb = med_rgb
+
+    dv_de = float(delta_e_rgb(top_rgb, bot_rgb))
+    dh_de = float(delta_e_rgb(left_rgb, right_rgb))
+
+    # Adaptive opacity on semi_transparent / outer_group_frame over textured backdrops
+    if _is_locked(locked_fields, shape.id, 'fill_opacity'):
+        base_op = round(float(shape.fill_opacity), 2)
+    elif shape.id.startswith('sh_ppill_'):
+        base_op = 0.96
+    elif shape.role == 'outer_group_frame':
+        if shape.geometry == 'ellipse':
+            base_op = round(max(0.68, min(0.95, 0.96 - max(0.0, bg_std - 10.0) * 0.012)), 2)
+        else:
+            base_op = 1.0 if bg_std < 18.0 else round(max(0.75, min(0.95, 0.98 - (bg_std - 16.0) * 0.01)), 2)
+    elif shape.fill_mode == 'semi_transparent':
+        base_op = round(max(0.62, min(0.95, 0.96 - (bg_std - 12.0) * 0.012)), 2) if bg_std >= 12.0 else 1.0
+    elif shape.role == 'circle_badge' and L_med >= 82.0 and C_med < 22.0 and bg_std >= 8.0:
+        base_op = 0.88
+    else:
+        base_op = 1.0
+
+    want_subtle_grad = shape.fill_mode in ('semi_transparent', 'linear_gradient')
+    if shape.id.startswith('sh_ppill_') and dv_de < 4.5 and dh_de < 4.5:
+        want_subtle_grad = False
+
+    ds_subtle = 0.0 if C_med < 6.0 else 0.02
+    horizontal_plan = shape.fill_mode == 'linear_gradient' and float(shape.gradient_angle_deg or 0) % 180 == 0
+    if horizontal_plan and dh_de >= 2.0 and dh_de >= 1.5 * dv_de and len(xx_t) >= 16:
+        # Each robust color sample lies inside the shape. Fit the distance
+        # between the samples before evaluating the gradient at its two ends.
+        left_x = float(np.median(xx_t[xx_t <= x_p28]))
+        right_x = float(np.median(xx_t[xx_t >= x_p72]))
+        gradient = (right_rgb - left_rgb) / max(1.0, right_x - left_x)
+        c0 = _hex(np.clip(left_rgb - left_x * gradient, 0, 255))
+        c1 = _hex(np.clip(right_rgb + (bw - 1.0 - right_x) * gradient, 0, 255))
+        ang = 0.0
+    elif dv_de >= dh_de and dv_de >= 4.0:
+        c0, c1, ang = _hex(top_rgb), _hex(bot_rgb), 90.0
+    elif dh_de > dv_de and dh_de >= 4.5 and shape.role in ('header_pill', 'banner', 'section_tag', 'arrow_tag'):
+        c0, c1, ang = _hex(left_rgb), _hex(right_rgb), 0.0
+    elif want_subtle_grad:
+        # Polarity-preserving micro-gradient (~1.5% L shift, zero baby-blue clamp!)
+        c0 = _hls_shift(top_rgb, dl=0.015, ds=0.0)
+        c1 = _hls_shift(bot_rgb, dl=-0.015, ds=ds_subtle)
+        ang = 90.0
+    else:
+        c0 = _hex(med_rgb)
+        c1 = c0
+        ang = float(shape.gradient_angle_deg if shape.gradient_angle_deg is not None else 90.0)
+
+    out: dict = {'fill': c0, 'fill_opacity': base_op}
+    if c0 != c1 or shape.fill_mode == 'linear_gradient':
+        if c0 == c1:
+            c1 = _hls_shift(med_rgb, dl=-0.02 if L_med >= 20.0 else 0.02, ds=ds_subtle)
+        out['fill_gradient'] = {
+            'angle_deg': float(ang),
+            'stops': [
+                {'offset': 0, 'color': c0, 'opacity': base_op},
+                {'offset': 100000, 'color': c1, 'opacity': base_op},
+            ],
+        }
+
+    if r_px is not None:
+        out['corner_radius_px'] = r_px
+    if adj_px is not None:
+        out['adj_px'] = adj_px
+
+    # Polarity-adaptive border sampling / synthesis (zero hardcoded blueish 'DDE8F8'!)
+    dash_val = getattr(shape, 'stroke_dash', 'solid')
+    if _is_locked(locked_fields, shape.id, 'stroke_color') and shape.stroke_color:
+        out['line'] = {'color': shape.stroke_color.upper(), 'width_pt': max(0.75, float(shape.stroke_width_pt or 1.0))}
+    elif shape.role == 'circle_badge':
+        # Check if outer rim of circle_badge genuinely has a bright/contrasting ring
+        gy_b, gx_b = np.mgrid[0:bh, 0:bw]
+        rad_b = max(1.0, min(bw, bh) * 0.5)
+        rn_b = np.hypot(gx_b - (bw - 1) * 0.5, gy_b - (bh - 1) * 0.5) / rad_b
+        rim_m = (rn_b >= 0.88) & (rn_b <= 1.02) & (~base_excl)
+        if shape.stroke_color and shape.stroke_width_pt > 0:
+            b_col = shape.stroke_color.upper()
+            b_w = max(1.4, float(shape.stroke_width_pt or 2.0))
+            out['line'] = {'color': b_col, 'width_pt': b_w}
+        elif int(rim_m.sum()) >= 12:
+            rim_med_rgb = np.median(patch[rim_m].astype(np.float32), axis=0)
+            rim_de_in = float(delta_e_cie2000(rgb_to_lab(rim_med_rgb), med_lab))
+            if rim_de_in >= 5.5:
+                out['line'] = {'color': _hex(rim_med_rgb), 'width_pt': 2.0 if C_med >= 28.0 else 1.5}
+    elif shape.role in ('card', 'subcard', 'dropdown_box', 'outer_group_frame') and not shape.id.startswith('sh_ppill_'):
+        if shape.stroke_color and shape.stroke_width_pt > 0:
+            out['line'] = {'color': shape.stroke_color.upper(), 'width_pt': float(shape.stroke_width_pt)}
+        elif measure_outline:
+            line = _ridge_outline(source_rgb, fg_exclusion, shape)
+            if line:
+                out['line'] = line
+    elif shape.stroke_color and shape.stroke_width_pt > 0:
+        out['line'] = {'color': shape.stroke_color.upper(), 'width_pt': float(shape.stroke_width_pt)}
+
+    if 'line' in out and dash_val in ('dash', 'dot'):
+        out['line']['dash'] = dash_val
+
+    if shape.has_shadow:
+        sh_col = _hls_shift(med_rgb, dl=-0.30 if L_med >= 35.0 else -0.15, ds=0.0 if C_med < 6.0 else 0.10, max_l=0.35)
+        sh_op = 0.14 if shape.role in ('header_pill', 'banner', 'circle_badge') else 0.08
+        out['shadow'] = {'color': sh_col, 'opacity': sh_op, 'blur_px': 8.0, 'offset_x_px': 0.0, 'offset_y_px': 3.0}
+
+    # Analytic fill reconstruction error check for small widgets (`max(bw, bh) <= 160px`)
+    suspect_info: dict | None = None
+    if max(bw, bh) <= 160 and int(clean_int.sum()) >= 20:
+        pred_patch = _render_analytic_style_patch(bw, bh, out, ext_rgb[None, None, :])
+        obs_pts = patch[clean_int].astype(np.float32)
+        prd_pts = pred_patch[clean_int]
+        mae = float(np.abs(obs_pts - prd_pts).mean())
+        de_vals = delta_e_cie2000(rgb_to_lab(obs_pts), rgb_to_lab(prd_pts))
+        de_p90 = float(np.percentile(de_vals, 90))
+        if de_p90 > 14.0 or mae > 18.0:
+            suspect_info = {'mae': round(mae, 2), 'de2000_p90': round(de_p90, 2), 'suspect': True}
+
+    if out_l and 'fill_gradient' not in out_l:
+        out.pop('fill_gradient', None)
+    out.update(out_l)
+    return out, suspect_info

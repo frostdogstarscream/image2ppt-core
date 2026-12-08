@@ -1,5 +1,6 @@
 """Keep alternate IR destinations self-contained under the compiler's path policy."""
 import hashlib
+from io import BytesIO
 from pathlib import Path
 import shutil
 import os
@@ -37,17 +38,33 @@ def stage_ir_resources(ir: dict, out_root: Path, ir_path: Path) -> None:
         asset['path'] = stage(asset['path'])
 
 
-def stage_card_resource(rgba, out_root):
-    """Atomically persist a content-addressed card raster."""
+def encode_card_resource(rgba):
     key = hashlib.sha256(rgba.tobytes() + str(rgba.shape).encode()).hexdigest()
-    path = out_root / 'assets' / f'card-{key}.png'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
+    with BytesIO() as stream:
+        Image.fromarray(rgba).save(stream, format='PNG')
+        return f'assets/card-{key}.png', stream.getvalue()
+
+
+def stage_card_resources(ir, measured, out_root):
+    for asset in ir['assets']:
+        ident = asset['id']
+        if not ident.startswith('ast-card-'):
+            continue
+        record = measured.get('decorations', {}).get(ident[len('ast-card-'):], {})
+        rgba = record.get('card_rgba')
+        if rgba is None:
+            continue
+        relative, payload = encode_card_resource(rgba)
+        if relative != asset['path']:
+            continue
+        path = out_root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == asset['sha256']:
+            continue
         with NamedTemporaryFile(dir=path.parent, prefix='.card-', delete=False) as handle:
             staged = Path(handle.name)
         try:
-            Image.fromarray(rgba).save(staged, format='PNG')
+            staged.write_bytes(payload)
             os.replace(staged, path)
         finally:
             staged.unlink(missing_ok=True)
-    return path

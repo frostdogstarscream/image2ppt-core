@@ -1,5 +1,9 @@
 """Style layout: scenery and runs."""
 from __future__ import annotations
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import lab_to_rgb
+from ..core.color_lab import rgb_to_lab
+from ..perception.canvas_field import measure_boundary_de2000
 from ..core.planar_fit import fit_planar_rgb
 
 from ..core.color_lab import contrast_ratio as _contrast_ratio
@@ -7,10 +11,6 @@ from ..core.color_lab import parse_hex as _parse_hex
 from ..core.color_lab import rgb_to_hex as _rgb_to_hex
 from ..core.geometry import center_in as _center_in
 from ..core.geometry import inter_area as _inter
-from ..cv_anchors import delta_e_cie2000
-from ..cv_anchors import lab_to_rgb
-from ..cv_anchors import measure_boundary_de2000
-from ..cv_anchors import rgb_to_lab
 from collections.abc import Sequence
 import math
 import numpy as np

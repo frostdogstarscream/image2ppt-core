@@ -1,5 +1,21 @@
 """Native reconstruction: stage adapters."""
 from __future__ import annotations
+from ...adapters.lama_adapter import LamaClient
+from ...config.loader import current_config
+from ...materialize import digest
+from ...repo_paths import ROOT
+from ..assets.extractor import extract_visual_assets
+from ..canvas.builder import build_clean_background
+from ..contracts import AssetBundle
+from ..contracts import CVAnchorPack
+from ..contracts import NativeSlideBlueprint
+from ..core.geometry import union_box as _union_box
+from ..core.state import clone_measured_state
+from ..core.state import normalize_asset_bundle
+from ..emit.ir_emitter import synthesize_slide_ir
+from ..style_layout.solver import refine_and_measure
+from ..style_layout.solver import solve_style_and_layout
+from .defaults import _SLIDE_IMG_EXTS
 from ..core.suppression import resolve_effective_suppressed_text_ids
 
 import copy
@@ -16,7 +32,6 @@ import numpy as np
 from PIL import Image
 
 
-from .. import pipeline as _pipe_ns
 
 def _override_signature(fn):
     """Native stage signatures are fixed; inspect only injected replacements."""
@@ -44,7 +59,7 @@ def _normalize_canvas(
 ) -> Path:
     # A filename is not a source identity. Keep its human-readable basename,
     # but isolate different image bytes before storing any normalized derivative.
-    content_dir = dest_dir / _pipe_ns.digest(src_path)[:24]
+    content_dir = dest_dir / digest(src_path)[:24]
     content_dir.mkdir(parents=True, exist_ok=True)
     with Image.open(src_path) as im:
         w, h = im.size
@@ -97,42 +112,42 @@ def _probe_lama_endpoint(url: str) -> bool:
         return False
 
 
-def _default_lama_client(cache_dir: Path) -> _pipe_ns.LamaClient | None:
-    service = _pipe_ns.current_config().services.big_lama
+def _default_lama_client(cache_dir: Path) -> LamaClient | None:
+    service = current_config().services.big_lama
     if not service.enabled:
         return None
-    cfg_file = _pipe_ns.ROOT / '.runtime/parallel-services.json'
+    cfg_file = ROOT / '.runtime/parallel-services.json'
     if not cfg_file.is_file():
         return None
     lama_cfg = (json.loads(cfg_file.read_text('utf-8')).get('lama') or {})
     url = service.url
     if url and lama_cfg.get('model_binding'):
         try:
-            if not _pipe_ns._probe_lama_endpoint(url):
+            if not _probe_lama_endpoint(url):
                 return None
-            return _pipe_ns.LamaClient(url, lama_cfg['model_binding'], cache_dir / 'lama', timeout=service.timeout_s)
+            return LamaClient(url, lama_cfg['model_binding'], cache_dir / 'lama', timeout=service.timeout_s)
         except Exception:
             return None
     return None
 
 
 def _default_ocr_manifest() -> str | None:
-    env_m = _pipe_ns.current_config().services.ocr.manifest_path
+    env_m = current_config().services.ocr.manifest_path
     if env_m and Path(env_m).is_file():
         return env_m
-    cfg_file = _pipe_ns.ROOT / '.runtime/parallel-services.json'
+    cfg_file = ROOT / '.runtime/parallel-services.json'
     if cfg_file.is_file():
         om = json.loads(cfg_file.read_text('utf-8')).get('ocr_manifest')
         if om and Path(om).is_file():
             return om
-    cand = _pipe_ns.ROOT / '.runtime/ocr-models.json'
+    cand = ROOT / '.runtime/ocr-models.json'
     return str(cand) if cand.is_file() else None
 
 
 def _run_stage2_solver(
     src_rgb: np.ndarray,
-    anchor_pack: _pipe_ns.CVAnchorPack,
-    blueprint: _pipe_ns.NativeSlideBlueprint,
+    anchor_pack: CVAnchorPack,
+    blueprint: NativeSlideBlueprint,
     ocr_lines: list[dict],
     fonts_data: dict,
     *,
@@ -143,7 +158,7 @@ def _run_stage2_solver(
     locked_fields: dict[str, set[str]] | None = None,
 ) -> dict:
     bp_in = blueprint.model_copy(deep=True)
-    solve_fn = getattr(_pipe_ns._style_measure_mod, 'solve_style_and_layout', None)
+    solve_fn = solve_style_and_layout
     if callable(solve_fn):
         res = _compatible_stage(solve_fn)(
             src_rgb,
@@ -159,7 +174,7 @@ def _run_stage2_solver(
             previous_decorations=previous_decorations,
         )
     else:
-        res = _compatible_stage(_pipe_ns._style_measure_mod.refine_and_measure)(
+        res = _compatible_stage(refine_and_measure)(
             src_rgb,
             bp_in,
             ocr_lines,
@@ -190,13 +205,13 @@ def _run_stage2_solver(
 def _extracted_source_boxes(measured, bundle):
     boxes = dict(measured.get('source_bboxes') or {})
     for text in measured.get('text_nodes', []):
-        box = _pipe_ns._clean_canvas_mod._union_box(text['bbox'], text.get('source_text_bbox'))
-        boxes[text['id']] = _pipe_ns._clean_canvas_mod._union_box(box, boxes.get(text['id']))
+        box = _union_box(text['bbox'], text.get('source_text_bbox'))
+        boxes[text['id']] = _union_box(box, boxes.get(text['id']))
     for asset in bundle.assets if bundle else ():
         box = asset.get('bbox')
         if asset.get('id') and box and len(box) == 4:
             for key in {asset['id'], asset['id'].removeprefix('svec-')}:
-                boxes[key] = _pipe_ns._clean_canvas_mod._union_box(box, boxes.get(key))
+                boxes[key] = _union_box(box, boxes.get(key))
     return boxes
 
 
@@ -211,13 +226,13 @@ def _run_stage3_clean_canvas(
     layer_dir: str | Path | None = None,
     layerd_prefixes=None,
     lama_client=None,
-    anchor_pack: _pipe_ns.CVAnchorPack | None = None,
+    anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
     extra_erase_mask: np.ndarray | None = None,
     mirror_root_copy: bool = False,
-    asset_bundle: _pipe_ns.AssetBundle | None = None,
+    asset_bundle: AssetBundle | None = None,
 ) -> dict:
-    fn = _pipe_ns._clean_canvas_mod.build_clean_background
+    fn = build_clean_background
     sig = _override_signature(fn)
     supports_out_filename = (
         sig is None or 'out_filename' in sig.parameters
@@ -228,7 +243,7 @@ def _run_stage3_clean_canvas(
     target_dir.mkdir(parents=True, exist_ok=True)
     out_fname = rel_out_path if supports_out_filename else Path(rel_out_path).name
 
-    source_boxes = _pipe_ns._extracted_source_boxes(measured, asset_bundle)
+    source_boxes = _extracted_source_boxes(measured, asset_bundle)
     confirmed_asset_ids: set[str] | None = None
     suppressed_shape_ids: set[str] | None = None
     if asset_bundle is not None:
@@ -308,7 +323,7 @@ def _run_stage3_clean_canvas(
             shutil.copy2(actual_p, wanted_p)
         if wanted_p.is_file():
             bg_out['asset_path'] = Path(rel_out_path).as_posix()
-            bg_out['sha256'] = _pipe_ns.digest(wanted_p)
+            bg_out['sha256'] = digest(wanted_p)
             if mirror_root_copy and rel_out_path != 'bg-clean.png':
                 shutil.copy2(wanted_p, wdir / 'bg-clean.png')
     return bg_out
@@ -323,21 +338,21 @@ def _run_stage4_extract_assets(
     assets_subdir: str,
     lama_client=None,
     use_matting: bool = True,
-    anchor_pack: _pipe_ns.CVAnchorPack | None = None,
+    anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
     asset_patches=None,
     layer_dir=None,
     text_free_surface=None,
     icon_vector_pool=None,
-) -> tuple[list[dict], _pipe_ns.AssetBundle]:
+) -> tuple[list[dict], AssetBundle]:
     """Run Stage 4 asset extraction without mutating caller `measured`, normalizing relative POSIX paths."""
-    fn = _pipe_ns._asset_cutout_mod.extract_visual_assets
+    fn = extract_visual_assets
     sig = _override_signature(fn)
     supports_subdir = (
         sig is None or 'assets_subdir' in sig.parameters
         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     )
-    sandbox_measured = _pipe_ns.clone_measured_state(measured)
+    sandbox_measured = clone_measured_state(measured)
     target_out = wdir if supports_subdir else (wdir / assets_subdir)
     target_out.mkdir(parents=True, exist_ok=True)
 
@@ -382,18 +397,18 @@ def _run_stage4_extract_assets(
                 rel_posix = f'{subdir_posix}/{Path(rel_posix).name}'
             a_copy['path'] = rel_posix
             if (wdir / rel_posix).is_file():
-                a_copy['sha256'] = _pipe_ns.digest(wdir / rel_posix)
+                a_copy['sha256'] = digest(wdir / rel_posix)
         norm_assets.append(a_copy)
 
     raw_bundle = None
     if isinstance(second_ret, dict) and 'asset_bundle' in second_ret:
         raw_bundle = second_ret['asset_bundle']
-    elif isinstance(second_ret, _pipe_ns.AssetBundle):
+    elif isinstance(second_ret, AssetBundle):
         raw_bundle = second_ret
     elif '_asset_bundle' in sandbox_measured:
         raw_bundle = sandbox_measured['_asset_bundle']
 
-    bundle = _pipe_ns.normalize_asset_bundle(raw_bundle, sandbox_measured)
+    bundle = normalize_asset_bundle(raw_bundle, sandbox_measured)
     bundle.assets = norm_assets
     # If legacy `extract_visual_assets` discovered dividers in-place on `sandbox_measured['blueprint']`, capture them!
     if not bundle.discovered_dividers:
@@ -415,16 +430,16 @@ def _run_stage6_synthesize_ir(
     image_size: tuple[int, int],
     measured: dict,
     bg_result: dict,
-    asset_bundle: _pipe_ns.AssetBundle,
+    asset_bundle: AssetBundle,
     ocr_lines: list[dict],
     out_dir: Path,
     ir_filename: str = 'slideir.json',
     layout_data: dict | None = None,
 ) -> tuple[dict, Path]:
-    fn = _pipe_ns._synthesizer_mod.synthesize_slide_ir
-    working_bundle = _pipe_ns.normalize_asset_bundle(asset_bundle)
+    fn = synthesize_slide_ir
+    working_bundle = normalize_asset_bundle(asset_bundle)
     working_bundle.suppressed_text_ids = sorted(resolve_effective_suppressed_text_ids(measured, working_bundle))
-    m_for_ir = _pipe_ns.clone_measured_state(measured)
+    m_for_ir = clone_measured_state(measured)
     m_for_ir['_asset_bundle'] = working_bundle
     # Legacy synthesizers receive the effective filter on a temporary clone only.
     sig = _override_signature(fn)
@@ -492,12 +507,12 @@ def unpack_slide_zip(zip_path: str | Path, dest_dir: str | Path) -> list[Path]:
         for info in zf.infolist():
             if info.is_dir():
                 continue
-            decoded = _pipe_ns._decode_zip_name(info)
+            decoded = _decode_zip_name(info)
             parts = [p for p in Path(decoded.replace('\\', '/')).parts if p not in ('', '.')]
             if not parts or '..' in parts or any(p == '__MACOSX' for p in parts) or parts[-1].startswith('._'):
                 continue
             base = parts[-1]
-            if Path(base).suffix.lower() not in _pipe_ns._SLIDE_IMG_EXTS:
+            if Path(base).suffix.lower() not in _SLIDE_IMG_EXTS:
                 continue
             dest = dest_root / base
             if dest in used_paths:

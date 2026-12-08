@@ -1,6 +1,7 @@
 """1-shot whole-slide visual self-review & deterministic locked-field patch application."""
 
 from __future__ import annotations
+from ...vlm_provider import vision_actor
 
 import inspect
 
@@ -34,7 +35,6 @@ STRICT RULES:
 - NEVER emit Unicode emojis or pictographs in added_texts or text_patches!
 - Do NOT ask to crop containers as PNGs; keep pure-native vector <p:sp> shapes."""
 
-from .. import one_shot_review as _osr_ns
 
 def _canonical_text_for_diff(text: str) -> str:
     """Normalize whitespace and punctuation variants to detect formatting-only edits."""
@@ -118,7 +118,7 @@ def request_one_shot_patch(
     binding = {}
     try:
         if has_vision_model(job, role='crop_review'):
-            factory = _osr_ns.vision_actor
+            factory = vision_actor
             actor = factory(job, role='crop_review') if 'role' in inspect.signature(factory).parameters else factory(job)
             model_tag = getattr(actor, 'model', None)
             binding = review_cache_binding(actor)
@@ -169,4 +169,6 @@ def request_one_shot_patch(
             write(receipt, rec)
             return RefinementPatch(verdict='UNAVAILABLE', notes=[f'crop_review_error:{rec["error"]}']), rec
 
-__all__ = [name for name in globals() if not name.startswith("__") and name != "_osr_ns"]
+
+
+__all__ = [name for name in globals() if not name.startswith("__")]

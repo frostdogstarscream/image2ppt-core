@@ -1,5 +1,7 @@
 """Unified local diagnostics and native reconstruction entry point."""
 from __future__ import annotations
+from ..emit.compiler_bridge import resolve_render_backend
+from .deck_runner import reconstruct_deck_native
 
 import argparse
 import json
@@ -10,8 +12,6 @@ import httpx
 from ...config import load_config, config_scope, redact_secrets, validate_provider_base_url
 from ...config.loader import ROOT
 from ...vlm_provider import SUPPORTED_PROVIDERS
-from ..compiler_bridge import resolve_render_backend
-from ..pipeline import reconstruct_deck_native
 
 
 def _configuration(args):

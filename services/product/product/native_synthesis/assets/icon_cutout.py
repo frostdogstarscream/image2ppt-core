@@ -1,16 +1,16 @@
 """Zero-clip icon recovery and annular asset extraction."""
 from __future__ import annotations
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import rgb_to_lab
+from ..perception.canvas_field import measure_boundary_de2000
 from ..contracts import NativeShapeSpec
 from ..contracts import NativeSlideBlueprint
 from ..contracts import VisualAssetSpec
 from ..core.geometry import inter_area as _inter_area_box
 from ..core.planar_fit import fit_planar_rgb, render_planar_rgb
 import cv2
-from ..cv_anchors import delta_e_cie2000
 import math
-from ..cv_anchors import measure_boundary_de2000
 import numpy as np
-from ..cv_anchors import rgb_to_lab
 from .sphere_disc_icons import _container_inner_mask
 from .alpha_unmix import _count_raw_cut_edge_px
 from .sphere_disc_icons import _extract_light_disc_icon
@@ -49,26 +49,9 @@ def _extract_icon_zero_clip(
             return None
         return (bx - origin_x - 2, by - origin_y - 2, bx + bw - origin_x + 2, by + bh - origin_y + 2)
 
-    enclosing = [
-        s for s in blueprint.shapes
-        if s.bbox[0] - 8.0 <= cx <= s.bbox[0] + s.bbox[2] + 8.0
-        and s.bbox[1] - 8.0 <= cy <= s.bbox[1] + s.bbox[3] + 8.0
-    ]
-    enclosing.sort(key=lambda s: s.bbox[2] * s.bbox[3])
-    pid = parent_of.get(va.id) or (enclosing[0].id if enclosing else None)
-    parent = shape_by_id.get(pid) if pid else (enclosing[0] if enclosing else None)
-    if (
-        enclosing
-        and parent is not None
-        and enclosing[0].id != parent.id
-        and enclosing[0].role in ('circle_badge', 'subcard', 'header_pill', 'banner', 'section_tag')
-        and (enclosing[0].bbox[2] * enclosing[0].bbox[3]) < 0.55 * (parent.bbox[2] * parent.bbox[3])
-    ):
-        parent = enclosing[0]
-
-    is_dark_parent = False
-    if parent is not None:
-        is_dark_parent = _is_dark_or_vivid_surface(source_rgb, source_lab, parent, shape_styles.get(parent.id), text_excl, va.bbox)
+    enclosing, parent, is_dark_parent = _resolve_cutout_parent(
+        blueprint, cx, cy, parent_of, va, shape_by_id, source_rgb, source_lab, shape_styles, text_excl,
+    )
 
     # Branch A: White icon inside saturated dark/blue circle_badge sphere (fall through to C/D if None!)
     if parent is not None and parent.role == 'circle_badge' and parent.geometry == 'ellipse' and is_dark_parent and parent.bbox[2] < 200.0:
@@ -78,29 +61,233 @@ def _extract_icon_zero_clip(
             rgba, box = _pad_transparent(rgba, box, (w_img, h_img), text_excl=text_excl)
             return rgba, box, raw_cut
 
-    # Branch B: Neutral white icon sitting over or right on the rim of a scenic photo tile
-    va_box = [bx, by, bw, bh]
-    matched_pb = (
-        next(
-            (
-                pb for pb in photo_boxes
-                if (
-                    (pb[0] - 12.0 <= cx <= pb[0] + pb[2] + 12.0 and pb[1] - 12.0 <= cy <= pb[1] + pb[3] + 12.0)
-                    or _inter_area_box(va_box, pb) >= 0.12 * max(1.0, bw * bh)
-                )
-            ),
-            None,
-        )
-        if (
-            parent is None
-            or parent.role == 'outer_group_frame'
-            or (
-                parent.role == 'card'
-                and (parent.bbox[2] * parent.bbox[3]) > max(40000.0, 1.5 * sum(p[2] * p[3] for p in photo_boxes[:1]))
-            )
-        )
-        else None
+    va_box, matched_pb = _match_photo_icon_region(bx, by, bw, bh, photo_boxes, cx, cy, parent)
+    result = _extract_photo_backed_icon(
+        matched_pb, bx, extra_cc_pad, by, w_img, bw, h_img, bh, source_rgb, text_excl, cx, cy,
     )
+    if result is not None:
+        return result
+
+    # Branch C: Icon inside dark/blue banner / header_pill / oval / subcard
+    result = _extract_dark_parent_icon(
+        parent, is_dark_parent, bx, extra_cc_pad, by, w_img, bw, h_img, bh, blueprint, parent_of,
+        source_lab, text_excl, shape_styles, source_rgb, discovered_dividers, cx, cy,
+        confirmed_local_bounds,
+    )
+    if result is not None:
+        return result
+
+    # Branch D: Colored/dark/light icon on card, subcard, dropdown_box, or pad
+    if parent is None or parent.geometry != 'ellipse':
+        disc = _extract_light_disc_icon(source_rgb, source_lab, va_box, text_excl)
+        if disc is not None:
+            return disc
+    card_parent = next((s for s in enclosing if s.bbox[2] * s.bbox[3] >= 9000.0 and s.role != 'outer_group_frame'), parent)
+    last_branch_d_cut = False
+
+    def _run_branch_d(extra_pad: int = 0) -> tuple[np.ndarray, tuple[int, int, int, int], int] | None:
+        nonlocal last_branch_d_cut
+        last_branch_d_cut = False
+        ex0 = max(0, int(math.floor(bx)) - 38 - extra_pad)
+        ey0 = max(0, int(math.floor(by)) - 38 - extra_pad)
+        ex1 = min(w_img, int(math.ceil(bx + bw)) + 44 + extra_pad)
+        ey1 = min(h_img, int(math.ceil(by + bh)) + 44 + extra_pad)
+        sib_left_limit: int | None = None
+        has_vivid_rim = False
+        has_real_card_border = False
+
+        ey0, ey1, ex1, has_real_card_border, has_vivid_rim, ex0 = _constrain_icon_search_to_card(
+            card_parent, blueprint, parent_of, parent, bx, bw, cy, sib_left_limit, ey0, ey1, ex1,
+            photo_boxes, shape_styles, has_real_card_border, source_lab, text_excl, has_vivid_rim, w_img,
+            h_img, source_rgb, ex0, extra_pad, by, cx,
+        )
+
+        if ex1 <= ex0 + 4 or ey1 <= ey0 + 4:
+            ex0, ey0 = max(0, int(round(bx))), max(0, int(round(by)))
+            ex1, ey1 = min(w_img, int(round(bx + bw))), min(h_img, int(round(by + bh)))
+        if sibling_limits:
+            ex0 = max(ex0, math.ceil(sibling_limits.get('left_limit_x', ex0)))
+            ey0 = max(ey0, math.ceil(sibling_limits.get('top_limit_y', ey0)))
+            ex1 = min(ex1, math.floor(sibling_limits.get('right_limit_x', ex1)))
+            ey1 = min(ey1, math.floor(sibling_limits.get('bottom_limit_y', ey1)))
+        if ex1 <= ex0 + 2 or ey1 <= ey0 + 2:
+            return None
+
+        sub = source_rgb[ey0:ey1, ex0:ex1].astype(np.float32)
+        sub_lab = source_lab[ey0:ey1, ex0:ex1]
+        t_sub = text_excl[ey0:ey1, ex0:ex1].copy()
+        inner_d: np.ndarray | None = None
+
+        # Keep `inner_d` capsule-arc mask active even when `extra_pad > 0` for dropdowns/pills/vivid-rim containers (fixes P08!)
+        inner_d, t_sub = _mask_icon_search_obstacles(
+            card_parent, has_vivid_rim, extra_pad, has_real_card_border, shape_styles, inner_d, ex0, ey0,
+            ex1, ey1, t_sub, photo_boxes, va_box, bw, bh, enclosing, blueprint, parent, parent_of, bx,
+        )
+
+        valid_px = sub[~t_sub]
+        valid_lab = sub_lab[~t_sub]
+        if len(valid_px) < 16:
+            valid_px = sub.reshape(-1, 3)
+            valid_lab = sub_lab.reshape(-1, 3)
+
+        # Polarity-agnostic background mode (works on both light cards and dark `#01264E` cyber panels!)
+        q_rgb = (valid_px.astype(np.int32) // 8) * 8 + 4
+        u_vals, u_cnts = np.unique(q_rgb, axis=0, return_counts=True)
+        mode_rgb = u_vals[u_cnts.argmax()].astype(np.float32)
+        inliers_bg = np.linalg.norm(valid_px - mode_rgb, axis=1) <= 20.0
+        bg_med = np.median(valid_px[inliers_bg], axis=0) if int(inliers_bg.sum()) >= 8 else np.median(valid_px, axis=0)
+        bg_med_lab = rgb_to_lab(bg_med)
+
+        dist = np.linalg.norm(sub - bg_med, axis=2)
+        de_bg = delta_e_cie2000(sub_lab, bg_med_lab)
+        sat_lift = np.abs((sub.max(axis=2) - sub.min(axis=2)) - float(bg_med.max() - bg_med.min()))
+        resp = np.maximum(np.maximum(dist, sat_lift * 1.15), de_bg * 2.2)
+
+        max_r = float(resp[~t_sub].max()) if (~t_sub).any() else float(resp.max())
+        thr_hi = max(30.0, min(115.0, max_r * 0.42))
+        thr_lo = max(22.0, thr_hi * 0.54)
+        strong = (resp >= thr_hi) & (~t_sub)
+        weak = (resp >= thr_lo) & (~t_sub)
+        if not strong.any():
+            return None
+
+        min_strong_px = 2 if max(bw, bh) < 24.0 else 4
+        n_w, w_labs, w_stats, _ = cv2.connectedComponentsWithStats(weak.astype(np.uint8), 8)
+        sub_h, sub_w = weak.shape
+        cand_fg = np.zeros_like(weak)
+        for k in range(1, n_w):
+            xc, yc, wc, hc, ac = [int(v) for v in w_stats[k]]
+            if ac < 6:
+                continue
+            comp = (w_labs == k)
+            if int((comp & strong).sum()) < min_strong_px:
+                continue
+            touches_rim = (xc == 0 or yc == 0 or (xc + wc) >= sub_w or (yc + hc) >= sub_h)
+            if touches_rim and ((wc >= 0.58 * sub_w and hc <= 6) or (hc >= 0.58 * sub_h and wc <= 6)):
+                continue
+            if extra_pad > 0 and touches_rim and hc >= 0.58 * sub_h and (float(ac) / float(max(1, wc * hc))) < 0.28:
+                continue
+            cand_fg |= comp
+        if not cand_fg.any():
+            return None
+
+        seed_lx, seed_ly = cx - ex0, cy - ey0
+        ys_s, xs_s = np.nonzero(strong & cand_fg)
+        if len(xs_s):
+            mx_s, my_s = float(np.median(xs_s)), float(np.median(ys_s))
+            if math.hypot(mx_s - seed_lx, my_s - seed_ly) <= 46.0:
+                seed_lx, seed_ly = mx_s, my_s
+        kept = _select_seed_components(cand_fg, (seed_lx, seed_ly), max_gap=18.0, min_area=5,
+                                       confirmed_box=confirmed_local_bounds(ex0, ey0))
+        if not kept.any():
+            return None
+
+        cut_ring_mask: np.ndarray | None = None
+        if inner_d is not None and inner_d.any():
+            cut_ring_mask = cv2.dilate((~inner_d).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+            if extra_pad == 0 and (int((kept & cut_ring_mask).sum()) >= 4 or (ex0 > 0 and kept[:, :2].any())):
+                last_branch_d_cut = True
+        elif extra_pad == 0 and (kept[0, :].any() or kept[-1, :].any() or kept[:, 0].any() or kept[:, -1].any()):
+            last_branch_d_cut = True
+
+        ys, xs = np.nonzero(kept)
+        kx0 = max(0, int(xs.min()) - 4)
+        ky0 = max(0, int(ys.min()) - 4)
+        kx1 = min(ex1 - ex0, int(xs.max()) + 5)
+        ky1 = min(ey1 - ey0, int(ys.max()) + 5)
+        crop_fg = source_rgb[ey0 + ky0:ey0 + ky1, ex0 + kx0:ex0 + kx1].astype(np.float32)
+        r_crop = resp[ky0:ky1, kx0:kx1]
+        kept_crop = kept[ky0:ky1, kx0:kx1]
+        core_k = cv2.erode(kept_crop.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+
+        a_resp = np.clip((r_crop - thr_lo * 0.72) / max(14.0, thr_hi - thr_lo * 0.72), 0.0, 1.0)
+        dil_k = cv2.dilate(kept_crop.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        a_resp[~dil_k] = 0.0
+        a_resp[a_resp < 0.06] = 0.0
+        a_resp[core_k] = 1.0
+
+        # Boundary-only AA unmixing; solid core retains exact source RGB
+        a_safe = np.maximum(a_resp, 0.16)[..., None]
+        unmixed = (crop_fg - (1.0 - a_resp[..., None]) * bg_med) / a_safe
+        rgb_out = np.where(
+            core_k[..., None],
+            crop_fg,
+            np.where(a_resp[..., None] > 0.02, np.clip(np.rint(unmixed), 0, 255), crop_fg),
+        ).astype(np.uint8)
+        raw_rgba = np.dstack([rgb_out, np.clip(np.rint(a_resp * 255.0), 0, 255).astype(np.uint8)])
+
+        # Measure raw_cut_edge_px on the full branch window BEFORE _pad_transparent!
+        full_raw_a = np.zeros((ey1 - ey0, ex1 - ex0), dtype=np.uint8)
+        full_raw_a[ky0:ky1, kx0:kx1] = raw_rgba[..., 3]
+        raw_full_rgba = np.dstack([source_rgb[ey0:ey1, ex0:ex1], full_raw_a])
+        raw_cut = _count_raw_cut_edge_px(raw_full_rgba, alpha_thr=24)
+
+        padded_rgba, final_box = _pad_transparent(
+            raw_rgba, (ex0 + kx0, ey0 + ky0, kx1 - kx0, ky1 - ky0), (w_img, h_img), text_excl=text_excl
+        )
+        if _is_displaced_icon_scrap(final_box, va_box):
+            return None
+        return padded_rgba, final_box, raw_cut
+
+    res0 = _run_branch_d(extra_pad=extra_cc_pad)
+    if res0 is None:
+        return None
+    was_cut0 = last_branch_d_cut
+    q0 = measure_icon_cutout_quality(res0[0], res0[1], source_rgb)
+    if was_cut0 or res0[2] > 0 or q0['border_clipped'] or q0['recon_mae'] > 24.0:
+        res1 = _run_branch_d(extra_pad=max(16, extra_cc_pad + 16))
+        if res1 is not None:
+            q1 = measure_icon_cutout_quality(res1[0], res1[1], source_rgb)
+            if (
+                (res1[2] == 0 and not q1['border_clipped'] and (was_cut0 or res0[2] > 0 or q0['border_clipped']))
+                or (res1[2] <= res0[2] and not q1['border_clipped'] and q1['recon_mae'] < q0['recon_mae'])
+            ):
+                return res1
+    return res0
+
+
+from ..core.suppression import _is_text_in_asset_cavity
+
+
+def _annular_cutout(source_rgb, bbox, text_boxes):
+    """Retain ring and interior emblems; remove only known text and cavity background."""
+    x, y, w, h = map(round, bbox)
+    if min(w, h) < 130 or not 0.70 <= w / h <= 1.42:
+        return None
+    inside = [
+        b for b in text_boxes
+        if len(b) == 4 and b[2] <= .88*w and b[3] <= .55*h
+        and _is_text_in_asset_cavity(b, bbox)
+    ]
+    if not inside:
+        return None
+    crop = source_rgb[y:y+h, x:x+w].copy()
+    if crop.shape[:2] != (h, w):
+        return None
+    border = np.concatenate((crop[0], crop[-1], crop[:, 0], crop[:, -1]))
+    background = np.median(border, axis=0)
+    distance = delta_e_cie2000(rgb_to_lab(crop), rgb_to_lab(np.broadcast_to(background, crop.shape)))
+    yy, xx = np.mgrid[:h, :w]
+    radius = np.hypot((xx-w/2)/(w/2), (yy-h/2)/(h/2))
+    annulus = (radius >= .70) & (radius <= .98)
+    cavity = radius < .66
+    # Reject solid badges and photographs: a ring needs both substantial colored rim
+    # and an interior dominated by the same background seen outside it.
+    if np.mean(distance[annulus] >= 9.5) < .28 or np.mean(distance[cavity] < 9.5) < .55:
+        return None
+    rgba = np.dstack((crop, np.where(distance < 9.5, 0, 255).astype(np.uint8)))
+    for tx, ty, tw, th in inside:
+        left, top = max(0, int(tx-x)), max(0, int(ty-y))
+        right, bottom = min(w, int(np.ceil(tx+tw-x))), min(h, int(np.ceil(ty+th-y)))
+        # Only non-background ink within known editable text bounds is erased.
+        ink = distance[top:bottom, left:right] >= 9.5
+        rgba[top:bottom, left:right][ink] = 0
+    return rgba
+
+
+def _extract_photo_backed_icon(
+    matched_pb, bx, extra_cc_pad, by, w_img, bw, h_img, bh, source_rgb, text_excl, cx, cy,
+):
     if matched_pb is not None:
         px0_b, py0_b, pw_b, ph_b = matched_pb
         ex0 = max(0, int(math.floor(px0_b)) + 3, int(math.floor(bx)) - 22 - extra_cc_pad)
@@ -135,7 +322,12 @@ def _extract_icon_zero_clip(
                     )
                     return padded, fbox, raw_cut
 
-    # Branch C: Icon inside dark/blue banner / header_pill / oval / subcard
+
+def _extract_dark_parent_icon(
+    parent, is_dark_parent, bx, extra_cc_pad, by, w_img, bw, h_img, bh, blueprint, parent_of,
+    source_lab, text_excl, shape_styles, source_rgb, discovered_dividers, cx, cy,
+    confirmed_local_bounds,
+):
     if parent is not None and is_dark_parent:
         pb = parent.bbox
         ex0 = max(0, int(pb[0]) + 1, int(math.floor(bx)) - 38 - extra_cc_pad)
@@ -317,351 +509,217 @@ def _extract_icon_zero_clip(
                 )
                 return padded, fbox, raw_cut
 
-    # Branch D: Colored/dark/light icon on card, subcard, dropdown_box, or pad
-    if parent is None or parent.geometry != 'ellipse':
-        disc = _extract_light_disc_icon(source_rgb, source_lab, va_box, text_excl)
-        if disc is not None:
-            return disc
-    card_parent = next((s for s in enclosing if s.bbox[2] * s.bbox[3] >= 9000.0 and s.role != 'outer_group_frame'), parent)
-    last_branch_d_cut = False
 
-    def _run_branch_d(extra_pad: int = 0) -> tuple[np.ndarray, tuple[int, int, int, int], int] | None:
-        nonlocal last_branch_d_cut
-        last_branch_d_cut = False
-        ex0 = max(0, int(math.floor(bx)) - 38 - extra_pad)
-        ey0 = max(0, int(math.floor(by)) - 38 - extra_pad)
-        ex1 = min(w_img, int(math.ceil(bx + bw)) + 44 + extra_pad)
-        ey1 = min(h_img, int(math.ceil(by + bh)) + 44 + extra_pad)
-        sib_left_limit: int | None = None
-        has_vivid_rim = False
-        has_real_card_border = False
+def _constrain_icon_search_to_card(
+    card_parent, blueprint, parent_of, parent, bx, bw, cy, sib_left_limit, ey0, ey1, ex1,
+    photo_boxes, shape_styles, has_real_card_border, source_lab, text_excl, has_vivid_rim, w_img,
+    h_img, source_rgb, ex0, extra_pad, by, cx,
+):
+    if card_parent is not None:
+        cpb = card_parent.bbox
+        sib_titles = [
+            t for t in blueprint.text_blocks
+            if (parent_of.get(t.id) == card_parent.id or (parent is not None and parent_of.get(t.id) == parent.id))
+            and t.bbox[0] >= bx + bw * 0.85
+        ]
+        if sib_titles:
+            st = min(sib_titles, key=lambda t: abs((t.bbox[1] + t.bbox[3] * 0.5) - cy))
+            sib_left_limit = int(st.bbox[0]) - 4
+            ey0 = min(ey0, max(int(cpb[1]) + 2, int(st.bbox[1]) - 18))
+            ey1 = max(ey1, min(int(cpb[1] + cpb[3]) - 2, int(st.bbox[1] + st.bbox[3]) + 18))
+            ex1 = min(sib_left_limit, max(ex1, sib_left_limit))
 
-        if card_parent is not None:
-            cpb = card_parent.bbox
-            sib_titles = [
-                t for t in blueprint.text_blocks
-                if (parent_of.get(t.id) == card_parent.id or (parent is not None and parent_of.get(t.id) == parent.id))
-                and t.bbox[0] >= bx + bw * 0.85
-            ]
-            if sib_titles:
-                st = min(sib_titles, key=lambda t: abs((t.bbox[1] + t.bbox[3] * 0.5) - cy))
-                sib_left_limit = int(st.bbox[0]) - 4
-                ey0 = min(ey0, max(int(cpb[1]) + 2, int(st.bbox[1]) - 18))
-                ey1 = max(ey1, min(int(cpb[1] + cpb[3]) - 2, int(st.bbox[1] + st.bbox[3]) + 18))
-                ex1 = min(sib_left_limit, max(ex1, sib_left_limit))
-
-            cpb_cx = cpb[0] + cpb[2] * 0.5
-            cpb_cy = cpb[1] + cpb[3] * 0.5
-            in_photo_overlay = (
-                card_parent.role != 'outer_group_frame'
-                and any(
-                    pb[0] <= cpb_cx <= pb[0] + pb[2]
-                    and pb[1] <= cpb_cy <= pb[1] + pb[3]
-                    and (cpb[2] * cpb[3]) < (pb[2] * pb[3])
-                    for pb in photo_boxes
-                )
+        cpb_cx = cpb[0] + cpb[2] * 0.5
+        cpb_cy = cpb[1] + cpb[3] * 0.5
+        in_photo_overlay = (
+            card_parent.role != 'outer_group_frame'
+            and any(
+                pb[0] <= cpb_cx <= pb[0] + pb[2]
+                and pb[1] <= cpb_cy <= pb[1] + pb[3]
+                and (cpb[2] * cpb[3]) < (pb[2] * pb[3])
+                for pb in photo_boxes
             )
-            cp_line = shape_styles.get(card_parent.id, {}).get('line') or {}
-            has_stroked_line = _is_vivid_or_dark_stroke(cp_line, card_parent)
-            has_real_card_border = has_stroked_line or measure_boundary_de2000(source_lab, cpb, text_excl) >= 7.5
-
-            if cpb[3] <= 80.0:
-                has_vivid_rim = bool(
-                    in_photo_overlay
-                    or card_parent.role in ('header_pill', 'banner', 'dropdown_box')
-                    or has_stroked_line
-                )
-                if not has_vivid_rim:
-                    cx0 = max(0, int(math.floor(cpb[0])))
-                    cy0 = max(0, int(math.floor(cpb[1])))
-                    cx1 = min(w_img, int(math.ceil(cpb[0] + cpb[2])))
-                    cy1 = min(h_img, int(math.ceil(cpb[1] + cpb[3])))
-                    rx0 = min(cx1 - 4, max(cx0, int(math.ceil(bx + bw)) + 6))
-                    if cy1 > cy0 + 8 and cx1 > rx0 + 4:
-                        rim_strips = [
-                            source_rgb[cy0:min(cy1, cy0 + 4), rx0:cx1],
-                            source_rgb[max(cy0, cy1 - 4):cy1, rx0:cx1],
-                        ]
-                        rim_px = np.concatenate([s.reshape(-1, 3) for s in rim_strips if s.size > 0], axis=0).astype(np.float32)
-                        if len(rim_px) > 0:
-                            ring_sat = float(np.percentile(rim_px.max(axis=1) - rim_px.min(axis=1), 85))
-                            ring_lum = float(np.percentile(rim_px.mean(axis=1), 15))
-                            has_vivid_rim = (ring_sat >= 65.0 and ring_lum <= 205.0)
-                if has_vivid_rim or in_photo_overlay:
-                    ex0 = max(ex0, int(cpb[0]) + (3 if extra_pad == 0 else 2))
-                else:
-                    ex0 = max(0, int(cpb[0]) - 16 - extra_pad, int(math.floor(bx)) - 28 - extra_pad)
-                ey0 = max(0, int(cpb[1]) + 2, int(math.floor(by)) - 22 - extra_pad)
-                ey1 = min(ey1, int(cpb[1] + cpb[3]) - 2 + min(2, extra_pad))
-                if card_parent.role == 'dropdown_box' and cx >= cpb[0] + cpb[2] * 0.65:
-                    ex0 = max(ex0, int(math.floor(bx)) - 8)
-                    ey0 = max(ey0, int(cpb[1]) + 4)
-                    ey1 = min(ey1, int(cpb[1] + cpb[3]) - 4)
-            else:
-                # Allow extra_pad > 0 to reach leftward past synthetic split-card walls (fixes P04 `icon_right_2` dot clip!)
-                if extra_pad == 0 or has_real_card_border:
-                    ex0 = max(ex0, int(cpb[0]) + 3 - min(3, extra_pad))
-                else:
-                    ex0 = max(0, int(cpb[0]) - extra_pad, ex0)
-                ey0 = max(ey0, int(cpb[1]) + 5 - min(5, extra_pad))
-                ey1 = min(ey1, int(cpb[1] + cpb[3]) - 5 + min(5, extra_pad))
-            ex1 = min(ex1, int(cpb[0] + cpb[2]) - 5 + min(5, extra_pad))
-            if sib_left_limit is not None:
-                ex1 = min(ex1, sib_left_limit)
-            if card_parent.role == 'dropdown_box' and cx >= cpb[0] + cpb[2] * 0.65:
-                ex1 = min(ex1, int(math.ceil(bx + bw)) + 8, int(cpb[0] + cpb[2]) - 14)
-
-        if ex1 <= ex0 + 4 or ey1 <= ey0 + 4:
-            ex0, ey0 = max(0, int(round(bx))), max(0, int(round(by)))
-            ex1, ey1 = min(w_img, int(round(bx + bw))), min(h_img, int(round(by + bh)))
-        if sibling_limits:
-            ex0 = max(ex0, math.ceil(sibling_limits.get('left_limit_x', ex0)))
-            ey0 = max(ey0, math.ceil(sibling_limits.get('top_limit_y', ey0)))
-            ex1 = min(ex1, math.floor(sibling_limits.get('right_limit_x', ex1)))
-            ey1 = min(ey1, math.floor(sibling_limits.get('bottom_limit_y', ey1)))
-        if ex1 <= ex0 + 2 or ey1 <= ey0 + 2:
-            return None
-
-        sub = source_rgb[ey0:ey1, ex0:ex1].astype(np.float32)
-        sub_lab = source_lab[ey0:ey1, ex0:ex1]
-        t_sub = text_excl[ey0:ey1, ex0:ex1].copy()
-        inner_d: np.ndarray | None = None
-
-        # Keep `inner_d` capsule-arc mask active even when `extra_pad > 0` for dropdowns/pills/vivid-rim containers (fixes P08!)
-        if card_parent is not None and card_parent.role != 'outer_group_frame':
-            cpb = card_parent.bbox
-            use_inner_d = (
-                has_vivid_rim
-                or card_parent.role in ('dropdown_box', 'header_pill', 'banner')
-                or (cpb[3] > 80.0 and (extra_pad == 0 or has_real_card_border))
-            )
-            if use_inner_d:
-                cr_cp = shape_styles.get(card_parent.id, {}).get('corner_radius_px')
-                if card_parent.bbox[3] <= 64.0 and (has_vivid_rim or card_parent.role in ('dropdown_box', 'header_pill', 'banner')):
-                    cr_cp = max(float(cr_cp or 0.0), card_parent.bbox[3] * 0.5)
-                inner_d = _container_inner_mask(
-                    card_parent, ex0, ey0, ex1 - ex0, ey1 - ey0, inset_px=3,
-                    corner_radius_px=cr_cp,
-                )
-                if inner_d.any():
-                    t_sub |= (~inner_d)
-
-        for pb in photo_boxes:
-            if (
-                card_parent is not None
-                and card_parent.role != 'outer_group_frame'
-                and (
-                    (card_parent.bbox[2] * card_parent.bbox[3]) < (pb[2] * pb[3])
-                    or _inter_area_box(va_box, pb) >= 0.15 * max(1.0, bw * bh)
-                )
-            ):
-                continue
-            px0_m = max(ex0, int(math.floor(pb[0])))
-            py0_m = max(ey0, int(math.floor(pb[1])))
-            px1_m = min(ex1, int(math.ceil(pb[0] + pb[2])))
-            py1_m = min(ey1, int(math.ceil(pb[1] + pb[3])))
-            if px1_m > px0_m and py1_m > py0_m:
-                t_sub[py0_m - ey0:py1_m - ey0, px0_m - ex0:px1_m - ex0] = True
-
-        enclosing_ids = {s.id for s in enclosing}
-        for sh in blueprint.shapes:
-            is_badge_sib = (
-                sh.role in ('header_pill', 'banner', 'section_tag', 'circle_badge')
-                and sh.id not in enclosing_ids
-                and (parent is None or sh.id != parent.id)
-            )
-            is_card_sib = sh.role in ('card', 'subcard') and sh.id not in enclosing_ids and (card_parent is None or sh.id != card_parent.id)
-            if not (is_badge_sib or is_card_sib):
-                continue
-            pad_sh = 6 if is_badge_sib else 2
-            sx0 = max(ex0, int(math.floor(sh.bbox[0])) - pad_sh)
-            sy0 = max(ey0, int(math.floor(sh.bbox[1])) - pad_sh)
-            sx1 = min(ex1, int(math.ceil(sh.bbox[0] + sh.bbox[2])) + pad_sh)
-            sy1 = min(ey1, int(math.ceil(sh.bbox[1] + sh.bbox[3])) + pad_sh)
-            if sx1 > sx0 and sy1 > sy0:
-                t_sub[sy0 - ey0:sy1 - ey0, sx0 - ex0:sx1 - ex0] = True
-
-        # Only apply `pad_inner` when `extra_pad == 0` AND `parent` actually has a distinct stroked border
-        # AND does not sever high-contrast icon ink (prevents P02 pale-pad crescent clip & P04 `icon_right_2` clip!)
-        if (
-            extra_pad == 0
-            and parent is not None
-            and parent.role in ('subcard', 'circle_badge')
-            and max(parent.bbox[2], parent.bbox[3]) <= 142.0
-            and not any(parent_of.get(t.id) == parent.id for t in blueprint.text_blocks)
-            and bx >= parent.bbox[0] - 2.0
-            and (bx + bw) <= (parent.bbox[0] + parent.bbox[2] + 2.0)
-        ):
-            p_line = shape_styles.get(parent.id, {}).get('line') or {}
-            p_has_stroke = (p_line.get('color') not in (None, 'FFFFFF', 'none') and float(p_line.get('width_pt', 0.0)) >= 1.0)
-            if p_has_stroke:
-                pad_inner = _container_inner_mask(
-                    parent, ex0, ey0, ex1 - ex0, ey1 - ey0, inset_px=4,
-                    corner_radius_px=shape_styles.get(parent.id, {}).get('corner_radius_px'),
-                )
-                if int((pad_inner & (~t_sub)).sum()) >= 24:
-                    t_sub |= (~pad_inner)
-
-        valid_px = sub[~t_sub]
-        valid_lab = sub_lab[~t_sub]
-        if len(valid_px) < 16:
-            valid_px = sub.reshape(-1, 3)
-            valid_lab = sub_lab.reshape(-1, 3)
-
-        # Polarity-agnostic background mode (works on both light cards and dark `#01264E` cyber panels!)
-        q_rgb = (valid_px.astype(np.int32) // 8) * 8 + 4
-        u_vals, u_cnts = np.unique(q_rgb, axis=0, return_counts=True)
-        mode_rgb = u_vals[u_cnts.argmax()].astype(np.float32)
-        inliers_bg = np.linalg.norm(valid_px - mode_rgb, axis=1) <= 20.0
-        bg_med = np.median(valid_px[inliers_bg], axis=0) if int(inliers_bg.sum()) >= 8 else np.median(valid_px, axis=0)
-        bg_med_lab = rgb_to_lab(bg_med)
-
-        dist = np.linalg.norm(sub - bg_med, axis=2)
-        de_bg = delta_e_cie2000(sub_lab, bg_med_lab)
-        sat_lift = np.abs((sub.max(axis=2) - sub.min(axis=2)) - float(bg_med.max() - bg_med.min()))
-        resp = np.maximum(np.maximum(dist, sat_lift * 1.15), de_bg * 2.2)
-
-        max_r = float(resp[~t_sub].max()) if (~t_sub).any() else float(resp.max())
-        thr_hi = max(30.0, min(115.0, max_r * 0.42))
-        thr_lo = max(22.0, thr_hi * 0.54)
-        strong = (resp >= thr_hi) & (~t_sub)
-        weak = (resp >= thr_lo) & (~t_sub)
-        if not strong.any():
-            return None
-
-        min_strong_px = 2 if max(bw, bh) < 24.0 else 4
-        n_w, w_labs, w_stats, _ = cv2.connectedComponentsWithStats(weak.astype(np.uint8), 8)
-        sub_h, sub_w = weak.shape
-        cand_fg = np.zeros_like(weak)
-        for k in range(1, n_w):
-            xc, yc, wc, hc, ac = [int(v) for v in w_stats[k]]
-            if ac < 6:
-                continue
-            comp = (w_labs == k)
-            if int((comp & strong).sum()) < min_strong_px:
-                continue
-            touches_rim = (xc == 0 or yc == 0 or (xc + wc) >= sub_w or (yc + hc) >= sub_h)
-            if touches_rim and ((wc >= 0.58 * sub_w and hc <= 6) or (hc >= 0.58 * sub_h and wc <= 6)):
-                continue
-            if extra_pad > 0 and touches_rim and hc >= 0.58 * sub_h and (float(ac) / float(max(1, wc * hc))) < 0.28:
-                continue
-            cand_fg |= comp
-        if not cand_fg.any():
-            return None
-
-        seed_lx, seed_ly = cx - ex0, cy - ey0
-        ys_s, xs_s = np.nonzero(strong & cand_fg)
-        if len(xs_s):
-            mx_s, my_s = float(np.median(xs_s)), float(np.median(ys_s))
-            if math.hypot(mx_s - seed_lx, my_s - seed_ly) <= 46.0:
-                seed_lx, seed_ly = mx_s, my_s
-        kept = _select_seed_components(cand_fg, (seed_lx, seed_ly), max_gap=18.0, min_area=5,
-                                       confirmed_box=confirmed_local_bounds(ex0, ey0))
-        if not kept.any():
-            return None
-
-        cut_ring_mask: np.ndarray | None = None
-        if inner_d is not None and inner_d.any():
-            cut_ring_mask = cv2.dilate((~inner_d).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-            if extra_pad == 0 and (int((kept & cut_ring_mask).sum()) >= 4 or (ex0 > 0 and kept[:, :2].any())):
-                last_branch_d_cut = True
-        elif extra_pad == 0 and (kept[0, :].any() or kept[-1, :].any() or kept[:, 0].any() or kept[:, -1].any()):
-            last_branch_d_cut = True
-
-        ys, xs = np.nonzero(kept)
-        kx0 = max(0, int(xs.min()) - 4)
-        ky0 = max(0, int(ys.min()) - 4)
-        kx1 = min(ex1 - ex0, int(xs.max()) + 5)
-        ky1 = min(ey1 - ey0, int(ys.max()) + 5)
-        crop_fg = source_rgb[ey0 + ky0:ey0 + ky1, ex0 + kx0:ex0 + kx1].astype(np.float32)
-        r_crop = resp[ky0:ky1, kx0:kx1]
-        kept_crop = kept[ky0:ky1, kx0:kx1]
-        core_k = cv2.erode(kept_crop.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-
-        a_resp = np.clip((r_crop - thr_lo * 0.72) / max(14.0, thr_hi - thr_lo * 0.72), 0.0, 1.0)
-        dil_k = cv2.dilate(kept_crop.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-        a_resp[~dil_k] = 0.0
-        a_resp[a_resp < 0.06] = 0.0
-        a_resp[core_k] = 1.0
-
-        # Boundary-only AA unmixing; solid core retains exact source RGB
-        a_safe = np.maximum(a_resp, 0.16)[..., None]
-        unmixed = (crop_fg - (1.0 - a_resp[..., None]) * bg_med) / a_safe
-        rgb_out = np.where(
-            core_k[..., None],
-            crop_fg,
-            np.where(a_resp[..., None] > 0.02, np.clip(np.rint(unmixed), 0, 255), crop_fg),
-        ).astype(np.uint8)
-        raw_rgba = np.dstack([rgb_out, np.clip(np.rint(a_resp * 255.0), 0, 255).astype(np.uint8)])
-
-        # Measure raw_cut_edge_px on the full branch window BEFORE _pad_transparent!
-        full_raw_a = np.zeros((ey1 - ey0, ex1 - ex0), dtype=np.uint8)
-        full_raw_a[ky0:ky1, kx0:kx1] = raw_rgba[..., 3]
-        raw_full_rgba = np.dstack([source_rgb[ey0:ey1, ex0:ex1], full_raw_a])
-        raw_cut = _count_raw_cut_edge_px(raw_full_rgba, alpha_thr=24)
-
-        padded_rgba, final_box = _pad_transparent(
-            raw_rgba, (ex0 + kx0, ey0 + ky0, kx1 - kx0, ky1 - ky0), (w_img, h_img), text_excl=text_excl
         )
-        if _is_displaced_icon_scrap(final_box, va_box):
-            return None
-        return padded_rgba, final_box, raw_cut
+        cp_line = shape_styles.get(card_parent.id, {}).get('line') or {}
+        has_stroked_line = _is_vivid_or_dark_stroke(cp_line, card_parent)
+        has_real_card_border = has_stroked_line or measure_boundary_de2000(source_lab, cpb, text_excl) >= 7.5
 
-    res0 = _run_branch_d(extra_pad=extra_cc_pad)
-    if res0 is None:
-        return None
-    was_cut0 = last_branch_d_cut
-    q0 = measure_icon_cutout_quality(res0[0], res0[1], source_rgb)
-    if was_cut0 or res0[2] > 0 or q0['border_clipped'] or q0['recon_mae'] > 24.0:
-        res1 = _run_branch_d(extra_pad=max(16, extra_cc_pad + 16))
-        if res1 is not None:
-            q1 = measure_icon_cutout_quality(res1[0], res1[1], source_rgb)
-            if (
-                (res1[2] == 0 and not q1['border_clipped'] and (was_cut0 or res0[2] > 0 or q0['border_clipped']))
-                or (res1[2] <= res0[2] and not q1['border_clipped'] and q1['recon_mae'] < q0['recon_mae'])
-            ):
-                return res1
-    return res0
+        if cpb[3] <= 80.0:
+            has_vivid_rim = bool(
+                in_photo_overlay
+                or card_parent.role in ('header_pill', 'banner', 'dropdown_box')
+                or has_stroked_line
+            )
+            if not has_vivid_rim:
+                cx0 = max(0, int(math.floor(cpb[0])))
+                cy0 = max(0, int(math.floor(cpb[1])))
+                cx1 = min(w_img, int(math.ceil(cpb[0] + cpb[2])))
+                cy1 = min(h_img, int(math.ceil(cpb[1] + cpb[3])))
+                rx0 = min(cx1 - 4, max(cx0, int(math.ceil(bx + bw)) + 6))
+                if cy1 > cy0 + 8 and cx1 > rx0 + 4:
+                    rim_strips = [
+                        source_rgb[cy0:min(cy1, cy0 + 4), rx0:cx1],
+                        source_rgb[max(cy0, cy1 - 4):cy1, rx0:cx1],
+                    ]
+                    rim_px = np.concatenate([s.reshape(-1, 3) for s in rim_strips if s.size > 0], axis=0).astype(np.float32)
+                    if len(rim_px) > 0:
+                        ring_sat = float(np.percentile(rim_px.max(axis=1) - rim_px.min(axis=1), 85))
+                        ring_lum = float(np.percentile(rim_px.mean(axis=1), 15))
+                        has_vivid_rim = (ring_sat >= 65.0 and ring_lum <= 205.0)
+            if has_vivid_rim or in_photo_overlay:
+                ex0 = max(ex0, int(cpb[0]) + (3 if extra_pad == 0 else 2))
+            else:
+                ex0 = max(0, int(cpb[0]) - 16 - extra_pad, int(math.floor(bx)) - 28 - extra_pad)
+            ey0 = max(0, int(cpb[1]) + 2, int(math.floor(by)) - 22 - extra_pad)
+            ey1 = min(ey1, int(cpb[1] + cpb[3]) - 2 + min(2, extra_pad))
+            if card_parent.role == 'dropdown_box' and cx >= cpb[0] + cpb[2] * 0.65:
+                ex0 = max(ex0, int(math.floor(bx)) - 8)
+                ey0 = max(ey0, int(cpb[1]) + 4)
+                ey1 = min(ey1, int(cpb[1] + cpb[3]) - 4)
+        else:
+            # Allow extra_pad > 0 to reach leftward past synthetic split-card walls (fixes P04 `icon_right_2` dot clip!)
+            if extra_pad == 0 or has_real_card_border:
+                ex0 = max(ex0, int(cpb[0]) + 3 - min(3, extra_pad))
+            else:
+                ex0 = max(0, int(cpb[0]) - extra_pad, ex0)
+            ey0 = max(ey0, int(cpb[1]) + 5 - min(5, extra_pad))
+            ey1 = min(ey1, int(cpb[1] + cpb[3]) - 5 + min(5, extra_pad))
+        ex1 = min(ex1, int(cpb[0] + cpb[2]) - 5 + min(5, extra_pad))
+        if sib_left_limit is not None:
+            ex1 = min(ex1, sib_left_limit)
+        if card_parent.role == 'dropdown_box' and cx >= cpb[0] + cpb[2] * 0.65:
+            ex1 = min(ex1, int(math.ceil(bx + bw)) + 8, int(cpb[0] + cpb[2]) - 14)
+    return ey0, ey1, ex1, has_real_card_border, has_vivid_rim, ex0
 
 
-def _is_text_in_asset_cavity(text, asset):
-    box = (text.get('source_text_bbox') or text['bbox']) if isinstance(text, dict) else text
-    x, y, w, h = asset['bbox'] if isinstance(asset, dict) else asset
-    return (x + .18*w <= box[0] + .5*box[2] <= x + .82*w
-            and y + .18*h <= box[1] + .5*box[3] <= y + .82*h)
+def _mask_icon_search_obstacles(
+    card_parent, has_vivid_rim, extra_pad, has_real_card_border, shape_styles, inner_d, ex0, ey0,
+    ex1, ey1, t_sub, photo_boxes, va_box, bw, bh, enclosing, blueprint, parent, parent_of, bx,
+):
+    if card_parent is not None and card_parent.role != 'outer_group_frame':
+        cpb = card_parent.bbox
+        use_inner_d = (
+            has_vivid_rim
+            or card_parent.role in ('dropdown_box', 'header_pill', 'banner')
+            or (cpb[3] > 80.0 and (extra_pad == 0 or has_real_card_border))
+        )
+        if use_inner_d:
+            cr_cp = shape_styles.get(card_parent.id, {}).get('corner_radius_px')
+            if card_parent.bbox[3] <= 64.0 and (has_vivid_rim or card_parent.role in ('dropdown_box', 'header_pill', 'banner')):
+                cr_cp = max(float(cr_cp or 0.0), card_parent.bbox[3] * 0.5)
+            inner_d = _container_inner_mask(
+                card_parent, ex0, ey0, ex1 - ex0, ey1 - ey0, inset_px=3,
+                corner_radius_px=cr_cp,
+            )
+            if inner_d.any():
+                t_sub |= (~inner_d)
+
+    for pb in photo_boxes:
+        if (
+            card_parent is not None
+            and card_parent.role != 'outer_group_frame'
+            and (
+                (card_parent.bbox[2] * card_parent.bbox[3]) < (pb[2] * pb[3])
+                or _inter_area_box(va_box, pb) >= 0.15 * max(1.0, bw * bh)
+            )
+        ):
+            continue
+        px0_m = max(ex0, int(math.floor(pb[0])))
+        py0_m = max(ey0, int(math.floor(pb[1])))
+        px1_m = min(ex1, int(math.ceil(pb[0] + pb[2])))
+        py1_m = min(ey1, int(math.ceil(pb[1] + pb[3])))
+        if px1_m > px0_m and py1_m > py0_m:
+            t_sub[py0_m - ey0:py1_m - ey0, px0_m - ex0:px1_m - ex0] = True
+
+    enclosing_ids = {s.id for s in enclosing}
+    for sh in blueprint.shapes:
+        is_badge_sib = (
+            sh.role in ('header_pill', 'banner', 'section_tag', 'circle_badge')
+            and sh.id not in enclosing_ids
+            and (parent is None or sh.id != parent.id)
+        )
+        is_card_sib = sh.role in ('card', 'subcard') and sh.id not in enclosing_ids and (card_parent is None or sh.id != card_parent.id)
+        if not (is_badge_sib or is_card_sib):
+            continue
+        pad_sh = 6 if is_badge_sib else 2
+        sx0 = max(ex0, int(math.floor(sh.bbox[0])) - pad_sh)
+        sy0 = max(ey0, int(math.floor(sh.bbox[1])) - pad_sh)
+        sx1 = min(ex1, int(math.ceil(sh.bbox[0] + sh.bbox[2])) + pad_sh)
+        sy1 = min(ey1, int(math.ceil(sh.bbox[1] + sh.bbox[3])) + pad_sh)
+        if sx1 > sx0 and sy1 > sy0:
+            t_sub[sy0 - ey0:sy1 - ey0, sx0 - ex0:sx1 - ex0] = True
+
+    # Only apply `pad_inner` when `extra_pad == 0` AND `parent` actually has a distinct stroked border
+    # AND does not sever high-contrast icon ink (prevents P02 pale-pad crescent clip & P04 `icon_right_2` clip!)
+    if (
+        extra_pad == 0
+        and parent is not None
+        and parent.role in ('subcard', 'circle_badge')
+        and max(parent.bbox[2], parent.bbox[3]) <= 142.0
+        and not any(parent_of.get(t.id) == parent.id for t in blueprint.text_blocks)
+        and bx >= parent.bbox[0] - 2.0
+        and (bx + bw) <= (parent.bbox[0] + parent.bbox[2] + 2.0)
+    ):
+        p_line = shape_styles.get(parent.id, {}).get('line') or {}
+        p_has_stroke = (p_line.get('color') not in (None, 'FFFFFF', 'none') and float(p_line.get('width_pt', 0.0)) >= 1.0)
+        if p_has_stroke:
+            pad_inner = _container_inner_mask(
+                parent, ex0, ey0, ex1 - ex0, ey1 - ey0, inset_px=4,
+                corner_radius_px=shape_styles.get(parent.id, {}).get('corner_radius_px'),
+            )
+            if int((pad_inner & (~t_sub)).sum()) >= 24:
+                t_sub |= (~pad_inner)
+    return inner_d, t_sub
 
 
-def _annular_cutout(source_rgb, bbox, text_boxes):
-    """Retain ring and interior emblems; remove only known text and cavity background."""
-    x, y, w, h = map(round, bbox)
-    if min(w, h) < 130 or not 0.70 <= w / h <= 1.42:
-        return None
-    inside = [
-        b for b in text_boxes
-        if len(b) == 4 and b[2] <= .88*w and b[3] <= .55*h
-        and _is_text_in_asset_cavity(b, bbox)
+def _resolve_cutout_parent(
+    blueprint, cx, cy, parent_of, va, shape_by_id, source_rgb, source_lab, shape_styles, text_excl,
+):
+    enclosing = [
+        s for s in blueprint.shapes
+        if s.bbox[0] - 8.0 <= cx <= s.bbox[0] + s.bbox[2] + 8.0
+        and s.bbox[1] - 8.0 <= cy <= s.bbox[1] + s.bbox[3] + 8.0
     ]
-    if not inside:
-        return None
-    crop = source_rgb[y:y+h, x:x+w].copy()
-    if crop.shape[:2] != (h, w):
-        return None
-    border = np.concatenate((crop[0], crop[-1], crop[:, 0], crop[:, -1]))
-    background = np.median(border, axis=0)
-    distance = delta_e_cie2000(rgb_to_lab(crop), rgb_to_lab(np.broadcast_to(background, crop.shape)))
-    yy, xx = np.mgrid[:h, :w]
-    radius = np.hypot((xx-w/2)/(w/2), (yy-h/2)/(h/2))
-    annulus = (radius >= .70) & (radius <= .98)
-    cavity = radius < .66
-    # Reject solid badges and photographs: a ring needs both substantial colored rim
-    # and an interior dominated by the same background seen outside it.
-    if np.mean(distance[annulus] >= 9.5) < .28 or np.mean(distance[cavity] < 9.5) < .55:
-        return None
-    rgba = np.dstack((crop, np.where(distance < 9.5, 0, 255).astype(np.uint8)))
-    for tx, ty, tw, th in inside:
-        left, top = max(0, int(tx-x)), max(0, int(ty-y))
-        right, bottom = min(w, int(np.ceil(tx+tw-x))), min(h, int(np.ceil(ty+th-y)))
-        # Only non-background ink within known editable text bounds is erased.
-        ink = distance[top:bottom, left:right] >= 9.5
-        rgba[top:bottom, left:right][ink] = 0
-    return rgba
+    enclosing.sort(key=lambda s: s.bbox[2] * s.bbox[3])
+    pid = parent_of.get(va.id) or (enclosing[0].id if enclosing else None)
+    parent = shape_by_id.get(pid) if pid else (enclosing[0] if enclosing else None)
+    if (
+        enclosing
+        and parent is not None
+        and enclosing[0].id != parent.id
+        and enclosing[0].role in ('circle_badge', 'subcard', 'header_pill', 'banner', 'section_tag')
+        and (enclosing[0].bbox[2] * enclosing[0].bbox[3]) < 0.55 * (parent.bbox[2] * parent.bbox[3])
+    ):
+        parent = enclosing[0]
+
+    is_dark_parent = False
+    if parent is not None:
+        is_dark_parent = _is_dark_or_vivid_surface(source_rgb, source_lab, parent, shape_styles.get(parent.id), text_excl, va.bbox)
+    return enclosing, parent, is_dark_parent
+
+
+def _match_photo_icon_region(bx, by, bw, bh, photo_boxes, cx, cy, parent):
+    # Branch B: Neutral white icon sitting over or right on the rim of a scenic photo tile
+    va_box = [bx, by, bw, bh]
+    matched_pb = (
+        next(
+            (
+                pb for pb in photo_boxes
+                if (
+                    (pb[0] - 12.0 <= cx <= pb[0] + pb[2] + 12.0 and pb[1] - 12.0 <= cy <= pb[1] + pb[3] + 12.0)
+                    or _inter_area_box(va_box, pb) >= 0.12 * max(1.0, bw * bh)
+                )
+            ),
+            None,
+        )
+        if (
+            parent is None
+            or parent.role == 'outer_group_frame'
+            or (
+                parent.role == 'card'
+                and (parent.bbox[2] * parent.bbox[3]) > max(40000.0, 1.5 * sum(p[2] * p[3] for p in photo_boxes[:1]))
+            )
+        )
+        else None
+    )
+    return va_box, matched_pb

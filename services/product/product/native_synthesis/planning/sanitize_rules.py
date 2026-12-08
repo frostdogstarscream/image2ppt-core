@@ -1,12 +1,15 @@
 """planning / sanitize_rules implementation."""
 from __future__ import annotations
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import rgb_to_lab
+from ..perception.canvas_field import measure_boundary_de2000
+from ..perception.ridge_outline import _ridge_outline
 from ..contracts import CleanedOCRLine, NativeShapeSpec, TextBlockSpec
 from ..core.geometry import center_in as _center_in
 from ..core.geometry import clip_box_preserve_size as _clip_box
 from ..core.geometry import inter_area as _inter_area
 from ..core.geometry import iou as _iou
 from ..core.geometry import union_boxes as _union_boxes
-from ..cv_anchors import delta_e_cie2000, measure_boundary_de2000
 from collections import Counter
 from difflib import SequenceMatcher
 import cv2
@@ -364,121 +367,7 @@ def _rescue_visual_surfaces(_uniq, anchor_by_id, bp, fg_ink_mask, h, local_ocr_l
         bp.shapes.extend(rescued_shapes)
 
     # 4. Drop VLM-fallback phantom `icon_pad` / `circle_badge` / thin-bar shapes with `boundary_de2000 < 4.5`
-    if src_lab is not None:
-        excl_for_pads = fg_ink_mask.copy() if fg_ink_mask is not None else np.zeros((h, w), dtype=bool)
-        for va in bp.visual_assets:
-            if va.asset_kind == 'icon':
-                ix0 = max(0, int(round(va.bbox[0])))
-                iy0 = max(0, int(round(va.bbox[1])))
-                ix1 = min(w, int(round(va.bbox[0] + va.bbox[2])))
-                iy1 = min(h, int(round(va.bbox[1] + va.bbox[3])))
-                if ix1 > ix0 and iy1 > iy0:
-                    # Mask actual icon stroke pixels inside the icon bbox (never blinding true pad background around it)
-                    ic_sub = src_lab[iy0:iy1, ix0:ix1]
-                    bdr_ic = np.concatenate([ic_sub[0, :], ic_sub[-1, :], ic_sub[:, 0], ic_sub[:, -1]], axis=0)
-                    bg_ic = np.median(bdr_ic, axis=0)
-                    excl_for_pads[iy0:iy1, ix0:ix1] |= delta_e_cie2000(ic_sub, bg_ic) >= 10.0
-
-        dropped_parent_map: dict[str, str | None] = {}
-        kept_shapes: list[NativeShapeSpec] = []
-        for s in bp.shapes:
-            sw, sh_s = s.bbox[2], s.bbox[3]
-            if (
-                s.role in ('card', 'subcard', 'header_pill')
-                and s.fill_mode == 'none'
-                and not s.stroke_color
-                and bp.background.mode == 'scenery_cleanplate'
-                and measure_boundary_de2000(src_lab, s.bbox, excl_for_pads) < 5.5
-            ):
-                from ..style_measure import _ridge_outline
-
-                if not _ridge_outline(src_rgb, excl_for_pads, s):
-                    dropped_parent_map[s.id] = s.parent_id
-                    continue
-            is_small_pad = (
-                s.role == 'circle_badge'
-                or (s.role == 'subcard' and max(sw, sh_s) <= 115.0 and 0.62 <= (sw / max(1.0, sh_s)) <= 1.60)
-                or (s.role in ('section_tag', 'accent_bar') and min(sw, sh_s) <= 18.0)
-            )
-            if (
-                (
-                    (s.bbox_source == 'vlm_fallback' and not s.anchor_id)
-                    or (s.fill_mode == 'none' and bp.background.mode == 'scenery_cleanplate')
-                )
-                and not s.stroke_color
-                and s.role in ('subcard', 'header_pill')
-            ):
-                area = sw * sh_s
-                containers = [
-                    outer
-                    for outer in bp.shapes
-                    if outer.id != s.id
-                    and outer.role in ('card', 'banner', 'subcard', 'outer_group_frame')
-                    and outer.bbox[2] * outer.bbox[3] > area
-                    and _inter_area(s.bbox, outer.bbox) >= 0.80 * area
-                ]
-                wraps_text = any(tb.parent_id == s.id or _center_in(tb.bbox, s.bbox) for tb in bp.text_blocks)
-                if wraps_text and s.fill_mode == 'none' and bp.background.mode == 'scenery_cleanplate':
-                    from ..style_measure import _ridge_outline
-
-                    if not _ridge_outline(src_rgb, excl_for_pads, s):
-                        dropped_parent_map[s.id] = s.parent_id
-                        continue
-                siblings = s.fill_mode != 'none' and measure_boundary_de2000(src_lab, s.bbox, excl_for_pads) >= 1.8 and any(
-                    peer.id != s.id and peer.role == s.role and peer.id not in dropped_parent_map
-                    and (peer.anchor_id is not None or measure_boundary_de2000(src_lab, peer.bbox, excl_for_pads) >= 1.8)
-                    and (abs(peer.bbox[0]-s.bbox[0]) <= 18 or abs(peer.bbox[1]-s.bbox[1]) <= 18)
-                    and .68 <= peer.bbox[2]/max(1, sw) <= 1.48 and .68 <= peer.bbox[3]/max(1, sh_s) <= 1.48
-                    for peer in bp.shapes)
-                if wraps_text and not siblings and (containers or bp.background.mode == 'scenery_cleanplate'):
-                    x, y, bw, bh = (round(v) for v in s.bbox)
-
-                    def samples(box):
-                        bx, by, ww, hh = (round(v) for v in box)
-                        roi = np.s_[max(0, by) : max(0, min(h, by + hh)), max(0, bx) : max(0, min(w, bx + ww))]
-                        return src_lab[roi][~excl_for_pads[roi]]
-
-                    interior = samples(s.bbox)
-                    strips = [
-                        [x - 12, y, 8, bh],
-                        [x + bw + 4, y, 8, bh],
-                        [x, y - 12, bw, 8],
-                        [x, y + bh + 4, bw, 8],
-                    ]
-                    exterior = np.concatenate([samples(r) for r in strips])
-                    if min(len(interior), len(exterior)) >= 12:
-                        step = measure_boundary_de2000(src_lab, s.bbox, excl_for_pads)
-                        inside = np.median(interior, axis=0)
-                        parent = min(containers, key=lambda q: q.bbox[2] * q.bbox[3], default=None)
-                        redundant = False
-                        if s.role == 'subcard' and parent and parent.role == 'card' and step < 2.2:
-                            card_pixels = samples(parent.bbox)
-                            redundant = (
-                                len(card_pixels) >= 12
-                                and delta_e_cie2000(inside, np.median(card_pixels, axis=0)) <= 2.4
-                            )
-                        tinted = np.linalg.norm(inside[1:]) >= 4.5 and delta_e_cie2000(inside, np.median(exterior, axis=0)) >= 2.5
-                        if not tinted and (redundant or (step < 2.2 and delta_e_cie2000(inside, np.median(exterior, axis=0)) <= 2.4)):
-                            dropped_parent_map[s.id] = s.parent_id or (parent.id if parent else None)
-                            continue
-            if s.bbox_source == 'vlm_fallback' and not s.anchor_id and is_small_pad:
-                bde = measure_boundary_de2000(src_lab, s.bbox, excl_for_pads, is_ellipse=(s.geometry == 'ellipse'))
-                if bde < 4.5 and not (s.geometry == 'ellipse' and has_visible_ellipse_surface(src_lab, s.bbox, excl_for_pads)):
-                    dropped_parent_map[s.id] = s.parent_id
-                    continue
-            kept_shapes.append(s)
-
-        if dropped_parent_map:
-            bp.shapes = kept_shapes
-            for s in bp.shapes:
-                while s.parent_id in dropped_parent_map:
-                    s.parent_id = dropped_parent_map[s.parent_id]
-            for va in bp.visual_assets:
-                while va.parent_id in dropped_parent_map:
-                    va.parent_id = dropped_parent_map[va.parent_id]
-            for tb in bp.text_blocks:
-                while tb.parent_id in dropped_parent_map:
-                    tb.parent_id = dropped_parent_map[tb.parent_id]
+    _rescue_continuous_surfaces(src_lab, fg_ink_mask, h, w, bp, src_rgb)
 
     # Collapse redundant inner `subcard` wrappers filling >= 85% of an enclosing `banner` (`P09` inner hairline)
     banners = [s for s in bp.shapes if s.role == 'banner']
@@ -494,7 +383,6 @@ def _rescue_visual_surfaces(_uniq, anchor_by_id, bp, fg_ink_mask, h, local_ocr_l
                     and s.bbox[3] >= 0.55 * ban.bbox[3]
                     and _inter_area(s.bbox, ban.bbox) >= 0.85 * s_area_c
                 ):
-                    from ..cv_anchors import rgb_to_lab
                     colors = np.array([[list(bytes.fromhex(s.fill_color)), list(bytes.fromhex(ban.fill_color))]], dtype=np.uint8)
                     labs = rgb_to_lab(colors)[0]
                     if float(delta_e_cie2000(labs[0], labs[1])) >= 4.5:
@@ -668,3 +556,119 @@ def shrinks_continuous_pill_surface(src_lab, shape, original, candidate, ink):
             if de_wc <= 5 and de_we >= max(2.2, .55 * de_ce) and de_wc < de_we:
                 return True
     return False
+
+
+def _rescue_continuous_surfaces(src_lab, fg_ink_mask, h, w, bp, src_rgb):
+    if src_lab is not None:
+        excl_for_pads = fg_ink_mask.copy() if fg_ink_mask is not None else np.zeros((h, w), dtype=bool)
+        for va in bp.visual_assets:
+            if va.asset_kind == 'icon':
+                ix0 = max(0, int(round(va.bbox[0])))
+                iy0 = max(0, int(round(va.bbox[1])))
+                ix1 = min(w, int(round(va.bbox[0] + va.bbox[2])))
+                iy1 = min(h, int(round(va.bbox[1] + va.bbox[3])))
+                if ix1 > ix0 and iy1 > iy0:
+                    # Mask actual icon stroke pixels inside the icon bbox (never blinding true pad background around it)
+                    ic_sub = src_lab[iy0:iy1, ix0:ix1]
+                    bdr_ic = np.concatenate([ic_sub[0, :], ic_sub[-1, :], ic_sub[:, 0], ic_sub[:, -1]], axis=0)
+                    bg_ic = np.median(bdr_ic, axis=0)
+                    excl_for_pads[iy0:iy1, ix0:ix1] |= delta_e_cie2000(ic_sub, bg_ic) >= 10.0
+
+        dropped_parent_map: dict[str, str | None] = {}
+        kept_shapes: list[NativeShapeSpec] = []
+        for s in bp.shapes:
+            sw, sh_s = s.bbox[2], s.bbox[3]
+            if (
+                s.role in ('card', 'subcard', 'header_pill')
+                and s.fill_mode == 'none'
+                and not s.stroke_color
+                and bp.background.mode == 'scenery_cleanplate'
+                and measure_boundary_de2000(src_lab, s.bbox, excl_for_pads) < 5.5
+            ):
+
+                if not _ridge_outline(src_rgb, excl_for_pads, s):
+                    dropped_parent_map[s.id] = s.parent_id
+                    continue
+            is_small_pad = (
+                s.role == 'circle_badge'
+                or (s.role == 'subcard' and max(sw, sh_s) <= 115.0 and 0.62 <= (sw / max(1.0, sh_s)) <= 1.60)
+                or (s.role in ('section_tag', 'accent_bar') and min(sw, sh_s) <= 18.0)
+            )
+            if (
+                (
+                    (s.bbox_source == 'vlm_fallback' and not s.anchor_id)
+                    or (s.fill_mode == 'none' and bp.background.mode == 'scenery_cleanplate')
+                )
+                and not s.stroke_color
+                and s.role in ('subcard', 'header_pill')
+            ):
+                area = sw * sh_s
+                containers = [
+                    outer
+                    for outer in bp.shapes
+                    if outer.id != s.id
+                    and outer.role in ('card', 'banner', 'subcard', 'outer_group_frame')
+                    and outer.bbox[2] * outer.bbox[3] > area
+                    and _inter_area(s.bbox, outer.bbox) >= 0.80 * area
+                ]
+                wraps_text = any(tb.parent_id == s.id or _center_in(tb.bbox, s.bbox) for tb in bp.text_blocks)
+                if wraps_text and s.fill_mode == 'none' and bp.background.mode == 'scenery_cleanplate':
+
+                    if not _ridge_outline(src_rgb, excl_for_pads, s):
+                        dropped_parent_map[s.id] = s.parent_id
+                        continue
+                siblings = s.fill_mode != 'none' and measure_boundary_de2000(src_lab, s.bbox, excl_for_pads) >= 1.8 and any(
+                    peer.id != s.id and peer.role == s.role and peer.id not in dropped_parent_map
+                    and (peer.anchor_id is not None or measure_boundary_de2000(src_lab, peer.bbox, excl_for_pads) >= 1.8)
+                    and (abs(peer.bbox[0]-s.bbox[0]) <= 18 or abs(peer.bbox[1]-s.bbox[1]) <= 18)
+                    and .68 <= peer.bbox[2]/max(1, sw) <= 1.48 and .68 <= peer.bbox[3]/max(1, sh_s) <= 1.48
+                    for peer in bp.shapes)
+                if wraps_text and not siblings and (containers or bp.background.mode == 'scenery_cleanplate'):
+                    x, y, bw, bh = (round(v) for v in s.bbox)
+
+                    def samples(box):
+                        bx, by, ww, hh = (round(v) for v in box)
+                        roi = np.s_[max(0, by) : max(0, min(h, by + hh)), max(0, bx) : max(0, min(w, bx + ww))]
+                        return src_lab[roi][~excl_for_pads[roi]]
+
+                    interior = samples(s.bbox)
+                    strips = [
+                        [x - 12, y, 8, bh],
+                        [x + bw + 4, y, 8, bh],
+                        [x, y - 12, bw, 8],
+                        [x, y + bh + 4, bw, 8],
+                    ]
+                    exterior = np.concatenate([samples(r) for r in strips])
+                    if min(len(interior), len(exterior)) >= 12:
+                        step = measure_boundary_de2000(src_lab, s.bbox, excl_for_pads)
+                        inside = np.median(interior, axis=0)
+                        parent = min(containers, key=lambda q: q.bbox[2] * q.bbox[3], default=None)
+                        redundant = False
+                        if s.role == 'subcard' and parent and parent.role == 'card' and step < 2.2:
+                            card_pixels = samples(parent.bbox)
+                            redundant = (
+                                len(card_pixels) >= 12
+                                and delta_e_cie2000(inside, np.median(card_pixels, axis=0)) <= 2.4
+                            )
+                        tinted = np.linalg.norm(inside[1:]) >= 4.5 and delta_e_cie2000(inside, np.median(exterior, axis=0)) >= 2.5
+                        if not tinted and (redundant or (step < 2.2 and delta_e_cie2000(inside, np.median(exterior, axis=0)) <= 2.4)):
+                            dropped_parent_map[s.id] = s.parent_id or (parent.id if parent else None)
+                            continue
+            if s.bbox_source == 'vlm_fallback' and not s.anchor_id and is_small_pad:
+                bde = measure_boundary_de2000(src_lab, s.bbox, excl_for_pads, is_ellipse=(s.geometry == 'ellipse'))
+                if bde < 4.5 and not (s.geometry == 'ellipse' and has_visible_ellipse_surface(src_lab, s.bbox, excl_for_pads)):
+                    dropped_parent_map[s.id] = s.parent_id
+                    continue
+            kept_shapes.append(s)
+
+        if dropped_parent_map:
+            bp.shapes = kept_shapes
+            for s in bp.shapes:
+                while s.parent_id in dropped_parent_map:
+                    s.parent_id = dropped_parent_map[s.parent_id]
+            for va in bp.visual_assets:
+                while va.parent_id in dropped_parent_map:
+                    va.parent_id = dropped_parent_map[va.parent_id]
+            for tb in bp.text_blocks:
+                while tb.parent_id in dropped_parent_map:
+                    tb.parent_id = dropped_parent_map[tb.parent_id]

@@ -1,4 +1,17 @@
 """Focused style and layout passes, with the historical helper exports."""
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import delta_e_rgb
+from ..core.color_lab import lab_chroma
+from ..core.color_lab import lab_to_rgb
+from ..core.color_lab import rgb_to_hex
+from ..core.color_lab import rgb_to_lab
+from ..perception.canvas_field import measure_boundary_de2000
+from ..perception.canvas_field import measure_slant_adj_px
+from ..perception.cv_discovery import build_cv_anchor_pack
+from ..perception.cv_discovery import dark_banner_surface_bbox
+from ..perception.ocr_hygiene import clean_ocr_lines
+from ..planning.sanitize_rules import _ground_compact_children
+from ..planning.sanitize_rules import has_visible_ellipse_surface
 from .containment_dag import _display_backing_evidence
 from .typography_primitives import (
     _has_horizontal_text_sibling,
@@ -129,18 +142,28 @@ from ..contracts import NativeSlideBlueprint
 from ..contracts import TextBlockSpec
 from ..contracts import ThemePaletteSpec
 from ..contracts import VisualAssetSpec
-from ..cv_anchors import build_cv_anchor_pack
-from ..cv_anchors import clean_ocr_lines
-from ..cv_anchors import dark_banner_surface_bbox
-from ..cv_anchors import delta_e_cie2000
-from ..cv_anchors import delta_e_rgb
-from ..cv_anchors import lab_chroma
-from ..cv_anchors import lab_to_rgb
-from ..cv_anchors import measure_boundary_de2000
-from ..cv_anchors import measure_slant_adj_px
-from ..cv_anchors import rgb_to_hex
-from ..cv_anchors import rgb_to_lab
-from ..blueprint import has_visible_ellipse_surface
-from ..blueprint import _ground_compact_children
 from .font_metrics import resolve_font_path, _load_metrics_font, measure_text_width_px, estimate_wrapped_lines
+
+from .grid_typography import (
+    _fit_grouped_text_sizes,
+)
+from .shape_grounding import (
+    _ground_shape_anchors, _align_tier_frames, _recover_step_headers,
+)
+from .solver import (
+    _prepare_solver_ocr, _measure_solved_shapes, _measure_text_and_bullets,
+)
+from .surface_sampling import (
+    _measure_shape_sampling_region, _shape_sampling_masks, _sample_bar_or_arrow, _fit_container_fill_and_stroke,
+)
+from .text_grid import (
+    _align_titles_and_cards, _align_control_labels, _align_sibling_grid_members,
+)
+from .text_placement import (
+    _place_calibrated_text_box,
+)
+from .typography_fit import (
+    _resolve_text_lines, _sample_text_ink_color, _fit_display_text_size, _apply_paragraph_layout,
+)
+
 __all__ = [name for name in globals() if not name.startswith("__")]

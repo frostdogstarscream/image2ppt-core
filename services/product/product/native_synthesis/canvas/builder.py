@@ -2,9 +2,18 @@
 stroke-halo scenic text erase, and full source CC + radial drop-shadow footprint erase."""
 
 from __future__ import annotations
-from . import donor_and_layerd as _helpers_donor_and_layerd
-from . import footprint as _helpers_footprint
-from . import plane_and_lama as _helpers_plane_and_lama
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import rgb_to_lab
+from ..perception.canvas_field import expand_logo_bbox_cc
+from ..perception.canvas_field import matching_logo_bounds
+from .donor_and_layerd import _load_layerd_prefix_composites
+from .donor_and_layerd import _pre_scrub_text_and_logos_with_layerd
+from .donor_and_layerd import _try_layerd_base_fill
+from .plane_and_lama import _band_smooth_fill_large_holes
+from .plane_and_lama import _smooth_fill_components
+import product.native_synthesis.canvas.donor_and_layerd as _helpers_donor_and_layerd
+import product.native_synthesis.canvas.footprint as _helpers_footprint
+import product.native_synthesis.canvas.plane_and_lama as _helpers_plane_and_lama
 
 from ..core.geometry import union_box as _union_box
 
@@ -27,9 +36,7 @@ from ...materialize import digest
 
 from ..contracts import CVAnchorPack, NativeSlideBlueprint
 
-from ..cv_anchors import delta_e_cie2000, expand_logo_bbox_cc, matching_logo_bounds, rgb_to_lab
 
-from .. import clean_canvas as _cc_ns
 
 def build_clean_background(
     src_rgb: np.ndarray,
@@ -99,6 +106,106 @@ def build_clean_background(
     sup_shapes = set(suppressed_shape_ids or ())
     shape_u_boxes: dict[str, list[float]] = {}
     asset_u_boxes: dict[str, list[float]] = {}
+    untouched_scenery, static_master, excluded_owners = _collect_canvas_owner_boxes(
+        blueprint, _get_source_union_box, anchor_pack, shape_u_boxes, shells, all_seed_union, h,
+        src_rgb, asset_u_boxes, w, bg, static_master, extracted_assets, confirmed_asset_ids,
+    )
+    for shape in blueprint.shapes:
+        ub = shape_u_boxes.get(shape.id, shape.bbox)
+        if shape.id not in shells and (ub[1] <= .14*h or (ub[1] >= .72*h and ub[1]+ub[3] >= .75*h)):
+            _helpers_footprint._mask_bbox(excluded_owners, ub, pad=12)
+    if static_master is not None:
+        static_master = static_master.copy() & ~excluded_owners
+    if master_valid is not None:
+        master_valid = master_valid.copy() & ~excluded_owners
+    untouched_scenery &= ~excluded_owners
+    erase_mask = np.zeros((h, w), dtype=bool)
+
+    global_protect_mask = np.zeros((h, w), dtype=bool)
+    owners = np.zeros((h, w), dtype=np.uint16)
+
+    def count_owner(box, pad=0):
+        box = [box[0] - pad, box[1] - pad, box[2] + 2 * pad, box[3] + 2 * pad]
+        left, top = max(0, math.floor(box[0])), max(0, math.floor(box[1]))
+        right, bottom = min(w, math.ceil(box[0] + box[2])), min(h, math.ceil(box[1] + box[3]))
+        if right > left and bottom > top:
+            owners[top:bottom, left:right] += 1
+
+    opaque_boxes = []
+    opaque_shape_ids = set()
+    erase_mask, residual_protect, untouched_scenery, protection = _build_canvas_owner_masks(
+        blueprint, shape_styles, sup_shapes, shells, opaque_boxes, opaque_shape_ids, shape_u_boxes,
+        count_owner, asset_u_boxes, confirmed_asset_ids, global_protect_mask, _get_source_union_box,
+        clean_ocr_by_id, raw_ocr_by_id, owners, decorations, erase_mask, untouched_scenery,
+    )
+
+    logo_erase_mask = np.zeros_like(erase_mask)
+    non_logo_erase_mask = erase_mask.copy()
+    icon_repairs = []
+    extracted_by_id = {a['id']: a for a in extracted_assets}
+    shell_asset_support = {}
+    # 1. Erase ONLY confirmed extracted visual assets (NEVER erase unextracted icons/spheres/photos!)
+    non_logo_erase_mask, erase_mask, untouched_scenery = _mark_canvas_visual_footprints(
+        blueprint, confirmed_asset_ids, asset_u_boxes, extracted_by_id, out_root, h, w,
+        global_protect_mask, shell_asset_support, non_logo_erase_mask, erase_mask, untouched_scenery,
+        shells, shape_u_boxes, bg, src_rgb, src_lab, all_seed_union, protection, logo_erase_mask,
+        icon_repairs, static_master, resolved_master, extracted_assets, decorations, shape_styles,
+    )
+    erase_mask |= non_logo_erase_mask
+    global_protect_mask |= residual_protect & ~erase_mask
+
+    valid_prefixes = isinstance(layerd_prefixes, list) and all(
+        isinstance(entry, (tuple, list)) and len(entry) == 2
+        and isinstance(entry[1], np.ndarray) and entry[1].shape == (*src_rgb.shape[:2], 4)
+        for entry in layerd_prefixes
+    )
+    prefixes = layerd_prefixes if valid_prefixes else _load_layerd_prefix_composites(layer_dir, src_rgb)
+    candidates = []
+    work_src, layerd_settled_mask, erase_mask, scenic_text_boxes, scenic_records, scenic_mask, blocked_text, untouched_scenery = _protect_canvas_text_and_layers(
+        blueprint, _get_source_union_box, clean_ocr_by_id, opaque_boxes, candidates, asset_u_boxes,
+        confirmed_asset_ids, src_rgb, non_logo_erase_mask, extracted_by_id,
+        out_root, h, w, shells, shape_u_boxes, extracted_assets, prefixes, global_protect_mask,
+        all_seed_union, erase_mask, anchor_pack, opaque_shape_ids, shell_asset_support, masks,
+        ink_masks, raw_ocr_by_id, src_lab, untouched_scenery,
+    )
+
+    if has_extra_erase:
+        untouched_scenery &= ~extra_erase_mask.astype(bool)
+        erase_mask |= extra_erase_mask.astype(bool)
+    erase_mask = (erase_mask & ~layerd_settled_mask) | non_logo_erase_mask
+    erase_mask &= ~global_protect_mask
+    erase_mask &= ~untouched_scenery
+
+    opaque_mask = np.zeros((h, w), bool)
+    from ..assets.sphere_disc_icons import _container_inner_mask
+    # Use actual round/elliptical interiors, never their rectangular bounding boxes.
+    for shape in blueprint.shapes:
+        if shape.id in opaque_shape_ids and shape.geometry in ('rect', 'roundRect', 'ellipse'):
+            opaque_mask |= _container_inner_mask(shape, 0, 0, w, h, inset_px=2,
+                                                 corner_radius_px=shape_styles.get(shape.id, {}).get('corner_radius_px'))
+    partition = partition_canvas(erase_mask, global_protect_mask | untouched_scenery, opaque_mask)
+    covered = partition == CanvasState.ERASE_OPAQUE_COVERED
+    erase_mask = covered | (partition == CanvasState.ERASE_EXPOSED)
+
+    # 4. Hierarchical Infill:
+    # (1) master_plate / sibling donors -> (2) LayerD z=0 -> (3) flat-ring smooth prefill -> (4) Big-LaMa / Telea
+    work = work_src.copy()
+    donors: list[np.ndarray] = []
+    return _fill_clean_background(
+        donor_paths, w, h, donors, work, erase_mask, resolved_master, master_valid, scenic_mask,
+        excluded_owners, layer_dir, prefixes, bg, global_protect_mask, scenic_text_boxes, covered,
+        lama_client, static_master, untouched_scenery, work_src, layerd_settled_mask,
+        non_logo_erase_mask, src_lab, icon_repairs, all_seed_union, scenic_records, blocked_text,
+        out_filename, out_root,
+    )
+
+
+
+
+def _collect_canvas_owner_boxes(
+    blueprint, _get_source_union_box, anchor_pack, shape_u_boxes, shells, all_seed_union, h,
+    src_rgb, asset_u_boxes, w, bg, static_master, extracted_assets, confirmed_asset_ids,
+):
     for s in blueprint.shapes:
         ub = _get_source_union_box(s.id, s.bbox, getattr(s, 'anchor_id', None), getattr(s, 'merge_anchor_ids', ()))
         if s.role == 'header_pill' and anchor_pack is not None and not s.anchor_id:
@@ -147,29 +254,14 @@ def build_clean_background(
             _helpers_footprint._mask_bbox(excluded_owners, ub, pad=16)
         elif (confirmed_asset_ids is None or asset['id'] in confirmed_asset_ids) and (ub[1] <= .14*h or (ub[1] >= .72*h and ub[1]+ub[3] >= .75*h)):
             _helpers_footprint._mask_bbox(excluded_owners, ub, pad=12)
-    for shape in blueprint.shapes:
-        ub = shape_u_boxes.get(shape.id, shape.bbox)
-        if shape.id not in shells and (ub[1] <= .14*h or (ub[1] >= .72*h and ub[1]+ub[3] >= .75*h)):
-            _helpers_footprint._mask_bbox(excluded_owners, ub, pad=12)
-    if static_master is not None:
-        static_master = static_master.copy() & ~excluded_owners
-    if master_valid is not None:
-        master_valid = master_valid.copy() & ~excluded_owners
-    untouched_scenery &= ~excluded_owners
-    erase_mask = np.zeros((h, w), dtype=bool)
+    return untouched_scenery, static_master, excluded_owners
 
-    global_protect_mask = np.zeros((h, w), dtype=bool)
-    owners = np.zeros((h, w), dtype=np.uint16)
 
-    def count_owner(box, pad=0):
-        box = [box[0] - pad, box[1] - pad, box[2] + 2 * pad, box[3] + 2 * pad]
-        left, top = max(0, math.floor(box[0])), max(0, math.floor(box[1]))
-        right, bottom = min(w, math.ceil(box[0] + box[2])), min(h, math.ceil(box[1] + box[3]))
-        if right > left and bottom > top:
-            owners[top:bottom, left:right] += 1
-
-    opaque_boxes = []
-    opaque_shape_ids = set()
+def _build_canvas_owner_masks(
+    blueprint, shape_styles, sup_shapes, shells, opaque_boxes, opaque_shape_ids, shape_u_boxes,
+    count_owner, asset_u_boxes, confirmed_asset_ids, global_protect_mask, _get_source_union_box,
+    clean_ocr_by_id, raw_ocr_by_id, owners, decorations, erase_mask, untouched_scenery,
+):
     for s in blueprint.shapes:
         style = shape_styles.get(s.id) or {}
         opaque = (
@@ -226,13 +318,15 @@ def build_clean_background(
         global_protect_mask=global_protect_mask,
         known_core=known_core,
     )
+    return erase_mask, residual_protect, untouched_scenery, protection
 
-    logo_erase_mask = np.zeros_like(erase_mask)
-    non_logo_erase_mask = erase_mask.copy()
-    icon_repairs = []
-    extracted_by_id = {a['id']: a for a in extracted_assets}
-    shell_asset_support = {}
-    # 1. Erase ONLY confirmed extracted visual assets (NEVER erase unextracted icons/spheres/photos!)
+
+def _mark_canvas_visual_footprints(
+    blueprint, confirmed_asset_ids, asset_u_boxes, extracted_by_id, out_root, h, w,
+    global_protect_mask, shell_asset_support, non_logo_erase_mask, erase_mask, untouched_scenery,
+    shells, shape_u_boxes, bg, src_rgb, src_lab, all_seed_union, protection, logo_erase_mask,
+    icon_repairs, static_master, resolved_master, extracted_assets, decorations, shape_styles,
+):
     for a in blueprint.visual_assets:
         if confirmed_asset_ids is not None and a.id not in confirmed_asset_ids and f'svec-{a.id}' not in confirmed_asset_ids:
             continue
@@ -379,16 +473,16 @@ def build_clean_background(
             base_pad=b_pad,
             static_guard=static_master, master_plate=resolved_master,
         )
-    erase_mask |= non_logo_erase_mask
-    global_protect_mask |= residual_protect & ~erase_mask
+    return non_logo_erase_mask, erase_mask, untouched_scenery
 
-    valid_prefixes = isinstance(layerd_prefixes, list) and all(
-        isinstance(entry, (tuple, list)) and len(entry) == 2
-        and isinstance(entry[1], np.ndarray) and entry[1].shape == (*src_rgb.shape[:2], 4)
-        for entry in layerd_prefixes
-    )
-    prefixes = layerd_prefixes if valid_prefixes else _cc_ns._load_layerd_prefix_composites(layer_dir, src_rgb)
-    candidates = []
+
+def _protect_canvas_text_and_layers(
+    blueprint, _get_source_union_box, clean_ocr_by_id, opaque_boxes, candidates, asset_u_boxes,
+    confirmed_asset_ids, src_rgb, non_logo_erase_mask, extracted_by_id,
+    out_root, h, w, shells, shape_u_boxes, extracted_assets, prefixes, global_protect_mask,
+    all_seed_union, erase_mask, anchor_pack, opaque_shape_ids, shell_asset_support, masks,
+    ink_masks, raw_ocr_by_id, src_lab, untouched_scenery,
+):
     for tb in blueprint.text_blocks:
         box = _get_source_union_box(tb.id, tb.bbox)
         for oid in tb.ocr_ids or []:
@@ -421,7 +515,7 @@ def build_clean_background(
                 _helpers_footprint._mask_bbox(neighbor_cores, asset['bbox'])
             else:
                 neighbor_cores |= support
-    work_src, layerd_settled_mask, settled_ids = _cc_ns._pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, global_protect_mask, all_seed_union, neighbor_cores)
+    work_src, layerd_settled_mask, settled_ids = _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, global_protect_mask, all_seed_union, neighbor_cores)
     erase_mask = (erase_mask & ~layerd_settled_mask) | non_logo_erase_mask
 
     # 3. Stroke-Halo Erase for Scenic/Unparented Text (preserves >80% inter-stroke sky gradient!)
@@ -510,29 +604,16 @@ def build_clean_background(
         untouched_scenery &= ~text_mask
         scenic_mask |= text_mask
         erase_mask |= text_mask
+    return work_src, layerd_settled_mask, erase_mask, scenic_text_boxes, scenic_records, scenic_mask, blocked_text, untouched_scenery
 
-    if has_extra_erase:
-        untouched_scenery &= ~extra_erase_mask.astype(bool)
-        erase_mask |= extra_erase_mask.astype(bool)
-    erase_mask = (erase_mask & ~layerd_settled_mask) | non_logo_erase_mask
-    erase_mask &= ~global_protect_mask
-    erase_mask &= ~untouched_scenery
 
-    opaque_mask = np.zeros((h, w), bool)
-    from ..assets.sphere_disc_icons import _container_inner_mask
-    # Use actual round/elliptical interiors, never their rectangular bounding boxes.
-    for shape in blueprint.shapes:
-        if shape.id in opaque_shape_ids and shape.geometry in ('rect', 'roundRect', 'ellipse'):
-            opaque_mask |= _container_inner_mask(shape, 0, 0, w, h, inset_px=2,
-                                                 corner_radius_px=shape_styles.get(shape.id, {}).get('corner_radius_px'))
-    partition = partition_canvas(erase_mask, global_protect_mask | untouched_scenery, opaque_mask)
-    covered = partition == CanvasState.ERASE_OPAQUE_COVERED
-    erase_mask = covered | (partition == CanvasState.ERASE_EXPOSED)
-
-    # 4. Hierarchical Infill:
-    # (1) master_plate / sibling donors -> (2) LayerD z=0 -> (3) flat-ring smooth prefill -> (4) Big-LaMa / Telea
-    work = work_src.copy()
-    donors: list[np.ndarray] = []
+def _fill_clean_background(
+    donor_paths, w, h, donors, work, erase_mask, resolved_master, master_valid, scenic_mask,
+    excluded_owners, layer_dir, prefixes, bg, global_protect_mask, scenic_text_boxes, covered,
+    lama_client, static_master, untouched_scenery, work_src, layerd_settled_mask,
+    non_logo_erase_mask, src_lab, icon_repairs, all_seed_union, scenic_records, blocked_text,
+    out_filename, out_root,
+):
     for dp in donor_paths:
         p = Path(dp)
         if not p.is_file():
@@ -552,7 +633,7 @@ def build_clean_background(
     )
 
     if layer_dir is not None or prefixes:
-        work, rem_mask = _cc_ns._try_layerd_base_fill(work, rem_mask, Path(layer_dir) if layer_dir is not None else None, prefixes=prefixes)
+        work, rem_mask = _try_layerd_base_fill(work, rem_mask, Path(layer_dir) if layer_dir is not None else None, prefixes=prefixes)
 
     if bg.mode == 'scenery_cleanplate':
         _helpers_plane_and_lama._fill_highlight_text_bands(work, rem_mask, erase_mask | global_protect_mask, scenic_text_boxes)
@@ -577,8 +658,8 @@ def build_clean_background(
         seeded = np.unique(labels[exterior & traversable])
         safe_restored = restored & traversable & np.isin(labels, seeded[seeded != 0])
         smooth_excl[safe_restored] = False
-    work, rem_mask = _cc_ns._smooth_fill_components(work, rem_mask, smooth_excl)
-    work, rem_mask = _cc_ns._band_smooth_fill_large_holes(work, rem_mask, smooth_excl)
+    work, rem_mask = _smooth_fill_components(work, rem_mask, smooth_excl)
+    work, rem_mask = _band_smooth_fill_large_holes(work, rem_mask, smooth_excl)
 
     # Covered interiors are invisible beneath their opaque native containers.
     if (rem_mask & covered).any():
@@ -625,4 +706,4 @@ def build_clean_background(
         'sha256': digest(bg_file),
     }
 
-__all__ = [name for name in globals() if not name.startswith("__") and name != "_cc_ns"]
+__all__ = [name for name in globals() if not name.startswith("__")]

@@ -1,6 +1,10 @@
 """Phase 5A deterministic regional quality gate & Phase 5C atomic disjoint PatchGroup rollback."""
 
 from __future__ import annotations
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import hex_to_rgb
+from ..core.color_lab import rgb_to_lab
+from ..perception.canvas_field import measure_boundary_de2000
 from ..core.suppression import resolve_effective_suppressed_text_ids
 
 from ..core.geometry import inter_area as _inter_area
@@ -31,13 +35,11 @@ from ...scorecard import text_layout_conflicts
 
 from ..contracts import AssetBundle, NativeSlideBlueprint
 
-from ..cv_anchors import delta_e_cie2000, hex_to_rgb, rgb_to_lab
 
 _SLIVER_EXEMPT_ROLES = {'accent_bar', 'divider_line', 'connector_arrow', 'arrow_tag'}
 
 _SLIVER_EXEMPT_GEOMS = {'line', 'upArrow', 'downArrow', 'leftArrow', 'rightArrow'}
 
-from .. import regional_gate as _legacy_ns
 
 def _norm_text(t: str) -> str:
     return re.sub(r'\s+', '', t or '')
@@ -556,7 +558,6 @@ def _office_text_regressions(old_nodes, new_nodes, old_lines, new_lines, source_
 def detect_unpeeled_plate_containers(bg_clean_rgb: np.ndarray, ir: dict, *, source_rgb: np.ndarray | None = None) -> list[dict]:
     """Find bounded raster containers whose editable text has no editable backing."""
     from ..core.color_lab import rgb_to_lab, delta_e_cie2000
-    from ..cv_anchors import measure_boundary_de2000
     lab = rgb_to_lab(bg_clean_rgb)
     height, width = lab.shape[:2]
     outer = np.median(np.concatenate((lab[0],lab[-1],lab[:,0],lab[:,-1])),axis=0)
@@ -596,4 +597,6 @@ def detect_unpeeled_plate_containers(bg_clean_rgb: np.ndarray, ir: dict, *, sour
             findings.append(dict(bbox=box,text_ids=text_ids,reason='unpeeled_plate_container'))
     return findings
 
-__all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]
+
+
+__all__ = [name for name in globals() if not name.startswith("__")]

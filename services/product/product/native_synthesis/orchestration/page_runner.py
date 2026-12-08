@@ -1,5 +1,31 @@
 """Native reconstruction: page runner."""
 from __future__ import annotations
+from ... import layout_evidence
+from ...config.loader import config_scope
+from ...config.loader import current_config
+from ...config.loader import load_config
+from ...config.schema import Image2PPTConfig
+from ...fonts import font_manifest
+from ...materialize import write
+from ...perception_io import layer_evidence
+from ...perception_io import local_ocr
+from ...perception_io import snapshot
+from ...repo_paths import ROOT
+from ..contracts import CVAnchorPack
+from ..contracts import NativeSlideBlueprint
+from ..core.state import clone_measured_state
+from ..core.state import normalize_asset_bundle
+from ..perception.cv_discovery import build_cv_anchor_pack
+from ..perception.layerd_surface import build_text_free_plate
+from ..planning.blueprint_vlm import extract_blueprint
+from ..source_context import source_scene_context
+from .defaults import _UNSET
+from .stage_adapters import _default_lama_client
+from .stage_adapters import _default_ocr_manifest
+from .stage_adapters import _run_stage2_solver
+from .stage_adapters import _run_stage3_clean_canvas
+from .stage_adapters import _run_stage4_extract_assets
+from .stage_adapters import _run_stage6_synthesize_ir
 
 import copy
 from pathlib import Path
@@ -9,7 +35,6 @@ import numpy as np
 from PIL import Image
 
 
-from .. import pipeline as _pipe_ns
 
 
 def _prepare_page_perception(source_path, work_dir, *, fonts_data=None, ocr_data=None,
@@ -21,7 +46,7 @@ def _prepare_page_perception(source_path, work_dir, *, fonts_data=None, ocr_data
     pass1_dir = wdir / 'pass1'
     pass1_dir.mkdir(parents=True, exist_ok=True)
 
-    snap = _pipe_ns.snapshot(src_p, wdir / 'snapshot')
+    snap = snapshot(src_p, wdir / 'snapshot')
     canonical_src = Path(snap['path'])
     src_name = src_p.name if src_p.suffix.lower() == '.png' else f'{src_p.stem}.png'
     page_src_path = wdir / src_name
@@ -34,33 +59,33 @@ def _prepare_page_perception(source_path, work_dir, *, fonts_data=None, ocr_data
     cache_dir = wdir / 'cache'
     cache_dir.mkdir(parents=True, exist_ok=True)
     if ocr_data is None:
-        manifest_p = _pipe_ns._default_ocr_manifest()
+        manifest_p = _default_ocr_manifest()
         if not manifest_p:
             raise RuntimeError('OCR manifest unavailable for native_synthesis')
-        ocr_data = _pipe_ns.local_ocr(snap, cache_dir, manifest_p)
+        ocr_data = local_ocr(snap, cache_dir, manifest_p)
 
     ocr_lines = ocr_data.get('lines', [])
     if fonts_data is None:
-        fonts_data = _pipe_ns.font_manifest([str(ln.get('text', '')) for ln in ocr_lines])
+        fonts_data = font_manifest([str(ln.get('text', '')) for ln in ocr_lines])
 
-    if _pipe_ns.current_config().services.layerd.enabled and not precomputed and layer_dir is None and (_pipe_ns.ROOT / '.runtime/parallel-services.json').is_file():
+    if current_config().services.layerd.enabled and not precomputed and layer_dir is None and (ROOT / '.runtime/parallel-services.json').is_file():
         try:
-            layer_dir, _ = _pipe_ns.layer_evidence(snap, cache_dir)
+            layer_dir, _ = layer_evidence(snap, cache_dir)
         except Exception:
             layer_dir = None
 
-    if _pipe_ns.current_config().services.pp_doclayout.enabled and not precomputed and layout_data is None:
+    if current_config().services.pp_doclayout.enabled and not precomputed and layout_data is None:
         try:
-            if _pipe_ns.layout_evidence.available():
-                layout_data = _pipe_ns.layout_evidence.detect(snap, cache_dir)
+            if layout_evidence.available():
+                layout_data = layout_evidence.detect(snap, cache_dir)
         except Exception:
             layout_data = None
 
     if not precomputed and lama_client is None:
-        lama_client = _pipe_ns._default_lama_client(cache_dir)
+        lama_client = _default_lama_client(cache_dir)
 
     if anchor_pack is None or masks is None:
-        anchor_pack, masks = _pipe_ns.build_cv_anchor_pack(
+        anchor_pack, masks = build_cv_anchor_pack(
             src_rgb,
             ocr_data,
             cache_dir=cache_dir,
@@ -79,29 +104,29 @@ def reconstruct_page_native(
     source_path: str | Path,
     work_dir: str | Path,
     *,
-    config: _pipe_ns.Image2PPTConfig | dict | str | Path | None = None,
+    config: Image2PPTConfig | dict | str | Path | None = None,
     donor_paths: tuple[str | Path, ...] = (),
     fonts_data: dict | None = None,
     ocr_data: dict | None = None,
     layer_dir: str | Path | None = None,
     layout_data: dict | None = None,
-    anchor_pack: _pipe_ns.CVAnchorPack | None = None,
+    anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
     lama_client=None,
     deck_style: dict | None = None,
     deck_master: dict | None = None,
     job=None,
-    use_matting: bool = _pipe_ns._UNSET,
+    use_matting: bool = _UNSET,
     icon_vector_pool=None,
-    pre_blueprint: _pipe_ns.NativeSlideBlueprint | None = None,
+    pre_blueprint: NativeSlideBlueprint | None = None,
     pre_blueprint_receipt: dict | None = None,
 ) -> dict:
     """Run Stages 0–4 & 6 on one slide image with immutable `pass1/` snapshots."""
-    cfg = config if isinstance(config, _pipe_ns.Image2PPTConfig) else (_pipe_ns.load_config(config) if config is not None else _pipe_ns.current_config())
-    if use_matting is _pipe_ns._UNSET:
+    cfg = config if isinstance(config, Image2PPTConfig) else (load_config(config) if config is not None else current_config())
+    if use_matting is _UNSET:
         use_matting = cfg.synthesis.use_matting
-    with _pipe_ns.config_scope(cfg):
-        prep = _pipe_ns._prepare_page_perception(
+    with config_scope(cfg):
+        prep = _prepare_page_perception(
             source_path, work_dir, fonts_data=fonts_data, ocr_data=ocr_data, layer_dir=layer_dir,
             layout_data=layout_data, anchor_pack=anchor_pack, masks=masks, lama_client=lama_client,
             deck_master=deck_master, deck_style=deck_style, precomputed=pre_blueprint is not None,
@@ -118,7 +143,7 @@ def reconstruct_page_native(
         if pre_blueprint is not None:
             blueprint, bp_receipt = pre_blueprint, pre_blueprint_receipt or {}
         else:
-            blueprint, bp_receipt = _pipe_ns.extract_blueprint(
+            blueprint, bp_receipt = extract_blueprint(
                 page_src_path,
                 ocr_data,
                 layout_data,
@@ -131,8 +156,8 @@ def reconstruct_page_native(
                 job=job,
             )
 
-        text_free_surface = _pipe_ns.build_text_free_plate(src_rgb, blueprint, ocr_lines, layer_dir, anchor_pack=anchor_pack, masks=masks)
-        measured = _pipe_ns._run_stage2_solver(
+        text_free_surface = build_text_free_plate(src_rgb, blueprint, ocr_lines, layer_dir, anchor_pack=anchor_pack, masks=masks)
+        measured = _run_stage2_solver(
             src_rgb,
             anchor_pack,
             blueprint,
@@ -146,16 +171,16 @@ def reconstruct_page_native(
         # must never define its own exemption from the editable-text audit.
         raw_plan = (bp_receipt or {}).get('blueprint')
         if raw_plan and bp_receipt.get('source_sha256') == snap['source_sha256']:
-            context = _pipe_ns.source_scene_context(_pipe_ns.NativeSlideBlueprint.model_validate(raw_plan), snap['source_sha256'])
+            context = source_scene_context(NativeSlideBlueprint.model_validate(raw_plan), snap['source_sha256'])
         elif not raw_plan:
-            context = _pipe_ns.source_scene_context(blueprint, snap['source_sha256'])
+            context = source_scene_context(blueprint, snap['source_sha256'])
         else:
             context = {'source_sha256': snap['source_sha256'], 'panel_ids': [], 'embedded_ui': [], 'scenery': []}
-        _pipe_ns.write(wdir / 'native-source-context.json', context)
+        write(wdir / 'native-source-context.json', context)
         measured['source_panel_ids'] = context['panel_ids']
-        pass1_measured = _pipe_ns.clone_measured_state(measured)
+        pass1_measured = clone_measured_state(measured)
 
-        extracted_assets, asset_bundle = _pipe_ns._run_stage4_extract_assets(
+        extracted_assets, asset_bundle = _run_stage4_extract_assets(
             src_rgb,
             pass1_measured,
             ocr_lines,
@@ -171,7 +196,7 @@ def reconstruct_page_native(
         )
         pass1_measured['_asset_bundle'] = asset_bundle
 
-        bg_result = _pipe_ns._run_stage3_clean_canvas(
+        bg_result = _run_stage3_clean_canvas(
             src_rgb,
             pass1_measured,
             ocr_lines,
@@ -187,7 +212,7 @@ def reconstruct_page_native(
             asset_bundle=asset_bundle,
         )
 
-        ir, ir_path = _pipe_ns._run_stage6_synthesize_ir(
+        ir, ir_path = _run_stage6_synthesize_ir(
             source_path=page_src_path,
             source_sha256=snap['source_sha256'],
             image_size=(w, h),
@@ -202,8 +227,8 @@ def reconstruct_page_native(
         shutil.copy2(ir_path, pass1_dir / 'slideir.json')
 
         pass1_state = {
-            'measured': _pipe_ns.clone_measured_state(pass1_measured),
-            'asset_bundle': _pipe_ns.normalize_asset_bundle(asset_bundle),
+            'measured': clone_measured_state(pass1_measured),
+            'asset_bundle': normalize_asset_bundle(asset_bundle),
             'extracted_assets': copy.deepcopy(extracted_assets),
             'bg_result': copy.deepcopy(bg_result),
             'ir': copy.deepcopy(ir),

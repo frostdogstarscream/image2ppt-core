@@ -1,6 +1,21 @@
 """Phase 5B deterministic auto-repairs & 1:1 unscaled Crop-VLM closed-loop review."""
 
 from __future__ import annotations
+from ..calibration.text_calibration import center_locked_text_ids
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import hex_to_rgb
+from ..core.color_lab import rgb_to_hex
+from ..core.color_lab import rgb_to_lab
+from ..core.ink_masks import build_pixel_fg_ink_mask
+from ..core.ink_masks import build_shape_surface_excl_mask
+from ..core.ink_masks import sample_clean_surface_rgb_lab
+from ..core.state import normalize_asset_bundle
+from ..emit.data_graphics import text_ownership
+from ..perception.canvas_field import expand_logo_bbox_cc
+from ..perception.canvas_field import matching_logo_bounds
+from ..perception.canvas_field import measure_boundary_de2000
+from .gate_checks import _lab_otsu_fg_bg
+from .gate_checks import compute_sibling_overlaps
 
 from ..core.geometry import inter_area as _inter_area
 
@@ -33,25 +48,9 @@ from ..contracts import (
     strip_hallucinated_pictographs,
 )
 
-from ..cv_anchors import (
-    delta_e_cie2000,
-    expand_logo_bbox_cc,
-    matching_logo_bounds,
-    hex_to_rgb,
-    measure_boundary_de2000,
-    rgb_to_hex,
-    rgb_to_lab,
-)
 
-from ..one_shot_review import (
-    build_pixel_fg_ink_mask,
-    build_shape_surface_excl_mask,
-    sample_clean_surface_rgb_lab,
-)
 
-from ..regional_gate import _lab_otsu_fg_bg, compute_sibling_overlaps, normalize_asset_bundle
 
-from .. import crop_review as _legacy_ns
 
 def _expand_icon_bbox_cc(src_lab: np.ndarray, seed_bbox: Sequence[float], max_pad: int = 16) -> list[float]:
     """Deterministically expand a clipped icon bbox outward along connected foreground CCs."""
@@ -308,321 +307,22 @@ def run_deterministic_auto_repairs(
         resolved_trigs: set[str] = set()
 
         # 1. Clipped asset edges (`raw_cut_edge`) -> `padded_cc` / `reextract_padded`
-        if 'raw_cut_edge' in trigs:
-            for oid in oids:
-                base_id = oid[5:] if oid.startswith('svec-') else oid
-                va = va_by_id.get(base_id)
-                if va is None:
-                    continue
-                if va.asset_kind == 'logo':
-                    exp_bb = expand_logo_bbox_cc(src_rgb, va.bbox)
-                    if pack is not None and matching_logo_bounds(exp_bb, pack.theme.master_logo_bbox):
-                        mb = pack.theme.master_logo_bbox
-                        ux0, uy0 = min(exp_bb[0], mb[0]), min(exp_bb[1], mb[1])
-                        ux1, uy1 = max(exp_bb[0] + exp_bb[2], mb[0] + mb[2]), max(exp_bb[1] + exp_bb[3], mb[1] + mb[3])
-                        exp_bb = _clip_box([ux0, uy0, ux1 - ux0, uy1 - uy0], w, h)
-                    _upsert_asset_patch(va.id, bbox=exp_bb, re_extract_mode='padded_cc', pad_px=20.0)
-                    repair_log.append(f'auto_asset_padded_logo:{va.id}')
-                    resolved_trigs.add('raw_cut_edge')
-                elif va.asset_kind == 'icon':
-                    exp_bb = _expand_icon_bbox_cc(src_lab, va.bbox, max_pad=16)
-                    _upsert_asset_patch(va.id, bbox=exp_bb, re_extract_mode='reextract_padded', pad_px=12.0)
-                    repair_log.append(f'auto_asset_padded_icon:{va.id}')
-                    resolved_trigs.add('raw_cut_edge')
-
-        # 2. Hollowed / Low-contrast / Vectorized Invisible Icons (`P02`, `P07`, `P09`)
-        if trigs & {'hollowed_or_tiny_icon', 'icon_parent_low_contrast', 'missing_visual_asset'}:
-            for oid in oids:
-                is_svec = oid.startswith('svec-')
-                base_id = oid[5:] if is_svec else oid
-                va = va_by_id.get(base_id)
-                if va is None or va.asset_kind != 'icon':
-                    continue
-                pid = parent_of.get(va.id) or va.parent_id
-                p_hex = str((styles.get(pid or '') or {}).get('fill') or (pack.theme.canvas_primary_hex if pack else 'FFFFFF'))
-                p_lab = rgb_to_lab(np.array(hex_to_rgb(p_hex), dtype=np.float32))
-                anc_m = next((a for a in anchors if a.category_hint == 'icon' and _iou(va.bbox, a.source_bbox) >= 0.35), None)
-                slot_bb = list(anc_m.source_bbox) if anc_m is not None else _expand_icon_bbox_cc(src_lab, va.bbox, max_pad=8)
-
-                if 'hollowed_or_tiny_icon' in trigs or _is_multipolar_slot(src_lab, slot_bb, p_lab):
-                    mode = 'solid_composite_png'
-                elif is_svec:
-                    mode = 'disable_vectorize'
-                else:
-                    mode = 'solid_core_png'
-                _upsert_asset_patch(
-                    va.id,
-                    anchor_id=anc_m.id if anc_m else None,
-                    bbox=slot_bb,
-                    re_extract_mode=mode,
-                    pad_px=8.0,
-                )
-                repair_log.append(f'auto_icon_{mode}:{va.id}')
-                resolved_trigs.update(trigs & {'hollowed_or_tiny_icon', 'icon_parent_low_contrast', 'missing_visual_asset'})
-
-        # 3. High-MAE Shapes: Phantom Pad Drop, Childless Badge -> `solid_core_png` (`P03`), or `fg_ink_mask` Fill Resample
-        affected_graphics = graphics.keys() & set(oids)
-        if 'high_object_visual_error' in trigs and affected_graphics:
-            from ..data_graphics import text_ownership
-
-            _, _, invalid = text_ownership(measured, pass1_state['ir'])
-            for gid in sorted(affected_graphics):
-                refs = set(graphics[gid].get('evidence_ids', ()))
-                missing = sorted(tid for tid in invalid if 'ev-' + tid in refs)
-                field_reviews.append(dict(region=reg.region_id, graphic=gid, invalid_fields=missing))
-            if not (set(oids) - affected_graphics):
-                resolved_trigs.add('high_object_visual_error')
-        if 'high_object_visual_error' in trigs:
-            for oid in oids:
-                sh = sh_by_id.get(oid)
-                if sh is None:
-                    continue
-                is_ell = sh.geometry == 'ellipse'
-                # (a) Drop VLM-fallback phantom icon pad (`boundary_de2000 < 4.5`)
-                if (
-                    sh.bbox_source == 'vlm_fallback'
-                    and sh.role in ('circle_badge', 'subcard')
-                    and max(sh.bbox[2], sh.bbox[3]) <= 120.0
-                    and not texts_in_shape.get(sh.id)
-                ):
-                    bde = measure_boundary_de2000(src_lab, sh.bbox, fg_ink, is_ellipse=is_ell)
-                    if bde < 4.5:
-                        if sh.id not in dropped_ids:
-                            dropped_ids.append(sh.id)
-                        repair_log.append(f'auto_drop_phantom_pad:{sh.id}')
-                        resolved_trigs.add('high_object_visual_error')
-                        continue
-
-                # (b) Childless small composite/3D badge (`<=160px`, zero text) -> `solid_core_png` (`P03` spheres)
-                if (
-                    sh.role in ('circle_badge', 'subcard')
-                    and max(sh.bbox[2], sh.bbox[3]) <= 165.0
-                    and not texts_in_shape.get(sh.id)
-                    and reg.mae >= 18.0
-                ):
-                    sh_excl_b = build_shape_surface_excl_mask(sh, sh.bbox, fg_ink, bp)
-                    med_rgb, med_lab, _ = sample_clean_surface_rgb_lab(src_rgb, src_lab, sh.bbox, sh_excl_b, is_ellipse=is_ell)
-                    cur_hex = str((styles.get(sh.id) or {}).get('fill') or sh.fill_color)
-                    cur_lab = rgb_to_lab(np.array(hex_to_rgb(cur_hex), dtype=np.float32))
-                    fill_de = float(delta_e_cie2000(med_lab, cur_lab))
-                    # Check interior colour variance: high variance on non-ink pixels indicates 3D glossy/radial badge
-                    sx0, sy0 = max(0, int(sh.bbox[0])), max(0, int(sh.bbox[1]))
-                    sx1, sy1 = min(w, int(math.ceil(sh.bbox[0] + sh.bbox[2]))), min(h, int(math.ceil(sh.bbox[1] + sh.bbox[3])))
-                    sub_non_ink = src_lab[sy0:sy1, sx0:sx1][~sh_excl_b[sy0:sy1, sx0:sx1]]
-                    iqr_de = float(np.percentile(delta_e_cie2000(sub_non_ink, med_lab), 90)) if len(sub_non_ink) >= 16 else 0.0
-
-                    if iqr_de > 13.5:
-                        child_ics = icons_in_shape.get(sh.id) or []
-                        if child_ics:
-                            ic0 = child_ics[0]
-                            _upsert_asset_patch(
-                                ic0.id, bbox=list(sh.bbox), re_extract_mode='solid_core_png', pad_px=6.0,
-                            )
-                        else:
-                            new_aid = f'va_solid_{sh.id}'
-                            added_assets[new_aid] = VisualAssetSpec(
-                                id=new_aid, asset_kind='icon', bbox=list(sh.bbox), is_composite_widget=True,
-                            )
-                            _upsert_asset_patch(
-                                new_aid, bbox=list(sh.bbox), re_extract_mode='solid_core_png', pad_px=6.0,
-                            )
-                        if sh.id not in dropped_ids:
-                            dropped_ids.append(sh.id)
-                        repair_log.append(f'auto_badge_solid_core_png:{sh.id}')
-                        resolved_trigs.add('high_object_visual_error')
-                        continue
-
-                    if fill_de >= 8.0 and not _source_prefers_gradient(src_rgb, sh, styles.get(sh.id, {}), sh_excl_b, med_rgb):
-                        true_hex = rgb_to_hex(med_rgb)
-                        _upsert_shape_patch(sh.id, fill_color=true_hex)
-                        repair_log.append(f'auto_resample_fill:{sh.id}->{true_hex}')
-                        resolved_trigs.add('high_object_visual_error')
-                        continue
-
-                # (c) General container / accent_bar / banner `fg_ink_mask` fill resample & CVAnchor bbox snap (`P02`, `P09`)
-                src_bb = (measured.get('source_bboxes') or {}).get(sh.id) or sh.bbox
-                anc_sh = next(
-                    (a for a in anchors if a.id.startswith('c') and _iou(src_bb, a.source_bbox) >= 0.48 and a.boundary_de2000 >= 5.0),
-                    None,
-                )
-                sample_bb = list(anc_sh.source_bbox) if anc_sh is not None else list(src_bb)
-                sh_excl = build_shape_surface_excl_mask(sh, sample_bb, fg_ink, bp)
-                med_rgb, med_lab, cnt = sample_clean_surface_rgb_lab(src_rgb, src_lab, sample_bb, sh_excl, is_ellipse=is_ell)
-                min_clean_px = 24 if (float(sample_bb[2]) * float(sample_bb[3])) >= 4000.0 else 8
-                cur_hex = str((styles.get(sh.id) or {}).get('fill') or sh.fill_color)
-                cur_lab = rgb_to_lab(np.array(hex_to_rgb(cur_hex), dtype=np.float32))
-                sp_fields: dict = {}
-                if anc_sh is not None and max(abs(a - b) for a, b in zip(sh.bbox, anc_sh.source_bbox)) >= 6.0:
-                    sp_fields['anchor_id'] = anc_sh.id
-                    sp_fields['bbox'] = list(anc_sh.source_bbox)
-                thin_foreground = (
-                    sh.role in ('connector_arrow', 'accent_bar') or min(sh.bbox[2:]) <= 10
-                    or (max(sh.bbox[2:]) <= 80 and sh.geometry in ('rightArrow', 'leftArrow', 'upArrow', 'downArrow', 'chevron', 'parallelogram', 'homePlate'))
-                )
-                if not thin_foreground and cnt >= min_clean_px and float(delta_e_cie2000(med_lab, cur_lab)) >= 8.5 and sh.fill_mode != 'none':
-                    if not _source_prefers_gradient(src_rgb, sh, styles.get(sh.id, {}), sh_excl, med_rgb):
-                        sp_fields['fill_color'] = rgb_to_hex(med_rgb)
-                if sp_fields:
-                    _upsert_shape_patch(sh.id, **sp_fields)
-                    repair_log.append(f'auto_shape_patch:{sh.id}')
-                    resolved_trigs.add('high_object_visual_error')
-
-        # 4. Contrast Polarity Inversion & Pictographs
-        if 'hallucinated_pictograph' in trigs:
-            for oid in oids:
-                tn = tn_by_id.get(oid)
-                if tn is None:
-                    continue
-                cleaned = strip_hallucinated_pictographs(str(tn.get('text') or ''))
-                if not cleaned:
-                    if oid not in dropped_ids:
-                        dropped_ids.append(oid)
-                else:
-                    _upsert_text_patch(oid, text=cleaned)
-                repair_log.append(f'auto_strip_pictograph:{oid}')
-                resolved_trigs.add('hallucinated_pictograph')
-
-        if 'contrast_polarity_inversion' in trigs:
-            for oid in oids:
-                tn = tn_by_id.get(oid)
-                if tn is None:
-                    continue
-                src_tbb = tn.get('source_text_bbox') or tn.get('orig_bbox') or tn['bbox']
-                sx0_t = max(0, int(round(float(src_tbb[0]))))
-                sy0_t = max(0, int(round(float(src_tbb[1]))))
-                sx1_t = min(w, int(round(float(src_tbb[0]) + float(src_tbb[2]))))
-                sy1_t = min(h, int(round(float(src_tbb[1]) + float(src_tbb[3]))))
-                if sx1_t - sx0_t >= 4 and sy1_t - sy0_t >= 4:
-                    L_fg_s, L_bg_s, _ = _lab_otsu_fg_bg(src_lab[sy0_t:sy1_t, sx0_t:sx1_t])
-                else:
-                    L_fg_s, L_bg_s = 0.0, 0.0
-                if abs(L_fg_s - L_bg_s) >= 10.0:
-                    fix_hex = light_ink if L_fg_s > L_bg_s else dark_ink
-                else:
-                    _, med_bg_lab, _ = sample_clean_surface_rgb_lab(src_rgb, src_lab, tn['bbox'], fg_ink)
-                    fix_hex = dark_ink if float(med_bg_lab[0]) >= 62.0 else light_ink
-                _upsert_text_patch(oid, color=fix_hex)
-                repair_log.append(f'auto_polarity_ink:{oid}->{fix_hex}')
-                resolved_trigs.add('contrast_polarity_inversion')
+        affected_graphics = _repair_asset_edges_and_icons(
+            trigs, oids, va_by_id, src_rgb, pack, w, h, _upsert_asset_patch, repair_log, resolved_trigs,
+            src_lab, parent_of, styles, anchors, graphics, measured, pass1_state, field_reviews, reg,
+        )
+        _repair_region_appearance(
+            trigs, oids, sh_by_id, texts_in_shape, src_lab, fg_ink, dropped_ids, repair_log, resolved_trigs,
+            reg, bp, src_rgb, styles, w, h, icons_in_shape, _upsert_asset_patch, added_assets,
+            _upsert_shape_patch, measured, anchors, tn_by_id, _upsert_text_patch, light_ink, dark_ink,
+        )
 
         # 5. Sibling Overlap Reflow (`P05` trailing pill, `P06` text-photo overflow, `P02/P08/P09` bar-title overlap)
-        if trigs & {'sibling_shape_overlap', 'text_bar_overlap', 'text_photo_overlap'}:
-            ov_list = compute_sibling_overlaps(measured, bundle, ir=pass1_state.get('ir'))
-            for ov in ov_list:
-                if not (set(ov['ids']) & set(oids)):
-                    continue
-                kind = ov['kind']
-                if kind == 'sibling_shape_overlap':
-                    s_pair = [sh_by_id[i] for i in ov['ids'] if i in sh_by_id]
-                    if len(s_pair) == 2:
-                        # Prioritize reflowing the OCR-less / text-less sibling first, then unanchored, then later sibling (`P05 sh_res_pill_7`)
-                        mover = min(
-                            enumerate(s_pair),
-                            key=lambda idx_s: (
-                                bool(texts_in_shape.get(idx_s[1].id)),
-                                idx_s[1].bbox_source == 'cv_anchor',
-                                -idx_s[0],
-                            ),
-                        )[1]
-                        stay = s_pair[0] if mover.id == s_pair[1].id else s_pair[1]
-                        def _eff_sbox(sh_item: NativeShapeSpec) -> list[float]:
-                            sp_prev = shape_patches.get(sh_item.id)
-                            return list(sp_prev.bbox) if (sp_prev is not None and sp_prev.bbox is not None) else list(sh_item.bbox)
-
-                        stay_bb = _eff_sbox(stay)
-                        claimed_ancs = {s.anchor_id for s in bp.shapes if s.anchor_id} | {
-                            sp_v.anchor_id for sp_v in shape_patches.values() if sp_v.anchor_id
-                        }
-                        free_anc = next(
-                            (
-                                a for a in anchors
-                                if a.category_hint in ('container', 'pill_or_banner', 'circle_or_pad')
-                                and a.id not in claimed_ancs
-                                and abs(a.source_bbox[1] - stay_bb[1]) <= 22.0
-                                and abs(a.source_bbox[3] - stay_bb[3]) <= 18.0
-                                and not any(_iou(a.source_bbox, _eff_sbox(s_ex)) >= 0.45 for s_ex in bp.shapes if s_ex.id != mover.id)
-                            ),
-                            None,
-                        )
-                        if free_anc is not None:
-                            new_sbb = list(free_anc.source_bbox)
-                            anc_id = free_anc.id
-                        else:
-                            pid = parent_of.get(stay.id)
-                            row_peers = sorted(
-                                [
-                                    _eff_sbox(s) for s in bp.shapes
-                                    if s.id != mover.id
-                                    and s.role == stay.role
-                                    and parent_of.get(s.id) == pid
-                                    and abs(_eff_sbox(s)[1] - stay_bb[1]) <= 18.0
-                                ],
-                                key=lambda bb_p: bb_p[0],
-                            )
-                            gaps = [
-                                row_peers[k + 1][0] - (row_peers[k][0] + row_peers[k][2])
-                                for k in range(len(row_peers) - 1)
-                                if row_peers[k + 1][0] > row_peers[k][0] + row_peers[k][2]
-                            ]
-                            gap = float(median(gaps)) if gaps else 12.0
-                            nx0 = (row_peers[-1][0] + row_peers[-1][2] + gap) if row_peers else (stay_bb[0] + stay_bb[2] + 12.0)
-                            new_sbb = _clip_box([nx0, stay_bb[1], mover.bbox[2], stay_bb[3]], w, h)
-                            anc_id = None
-                        dx = new_sbb[0] - mover.bbox[0]
-                        dy = new_sbb[1] - mover.bbox[1]
-                        _upsert_shape_patch(mover.id, anchor_id=anc_id, bbox=new_sbb)
-                        for c_tid in texts_in_shape.get(mover.id, []):
-                            if c_tid in tn_by_id:
-                                ob = tn_by_id[c_tid]['bbox']
-                                _upsert_text_patch(c_tid, bbox=_clip_box([ob[0] + dx, ob[1] + dy, ob[2], ob[3]], w, h))
-                        for c_ic in icons_in_shape.get(mover.id, []):
-                            _upsert_asset_patch(
-                                c_ic.id,
-                                bbox=_clip_box([c_ic.bbox[0] + dx, c_ic.bbox[1] + dy, c_ic.bbox[2], c_ic.bbox[3]], w, h),
-                                re_extract_mode='auto',
-                            )
-                        repair_log.append(f'auto_reflow_sibling_shape:{mover.id}')
-                        resolved_trigs.add('sibling_shape_overlap')
-
-                elif kind == 'text_bar_overlap':
-                    tid = next((i for i in ov['ids'] if i in tn_by_id), None)
-                    bid = next((i for i in ov['ids'] if i in sh_by_id), None)
-                    if tid and bid:
-                        tbb = tn_by_id[tid]['bbox']
-                        bbb = sh_by_id[bid].bbox
-                        is_vert_bar = bbb[3] >= max(12.0, bbb[2] * 1.4) and bbb[2] <= 26.0
-                        is_horz_bar = bbb[2] > bbb[3] * 1.4 and bbb[3] <= 18.0
-                        if is_vert_bar and bbb[0] <= tbb[0] + tbb[2] * 0.35:
-                            nx0 = round(bbb[0] + bbb[2] + 8.0, 2)
-                            nw = (tbb[0] + tbb[2]) - nx0
-                            if nw >= max(32.0, tbb[2] * 0.55):
-                                _upsert_text_patch(tid, bbox=_clip_box([nx0, tbb[1], nw, tbb[3]], w, h))
-                                repair_log.append(f'auto_clear_bar_overlap:{tid}')
-                                resolved_trigs.add('text_bar_overlap')
-                        elif is_horz_bar:
-                            t_cy = tbb[1] + tbb[3] * 0.5
-                            b_cy = bbb[1] + bbb[3] * 0.5
-                            if t_cy >= b_cy:
-                                ny0 = round(bbb[1] + bbb[3] + 4.0, 2)
-                                nh = max(14.0, (tbb[1] + tbb[3]) - ny0)
-                                _upsert_text_patch(tid, bbox=_clip_box([tbb[0], ny0, tbb[2], nh], w, h))
-                            else:
-                                nh = max(14.0, round(bbb[1] - 3.0 - tbb[1], 2))
-                                _upsert_text_patch(tid, bbox=_clip_box([tbb[0], tbb[1], tbb[2], nh], w, h))
-                            repair_log.append(f'auto_clear_bar_overlap:{tid}')
-                            resolved_trigs.add('text_bar_overlap')
-
-                elif kind == 'text_photo_overlap':
-                    tid = next((i for i in ov['ids'] if i in tn_by_id), None)
-                    ph_id = next((i for i in ov['ids'] if i in va_by_id), None)
-                    if tid and ph_id:
-                        tbb = tn_by_id[tid]['bbox']
-                        pbb = va_by_id[ph_id].bbox
-                        if tbb[0] < pbb[0] - 24.0:
-                            nw = round(max(24.0, pbb[0] - 10.0 - tbb[0]), 2)
-                            _upsert_text_patch(tid, bbox=_clip_box([tbb[0], tbb[1], nw, tbb[3]], w, h))
-                            repair_log.append(f'auto_trim_photo_overflow:{tid}')
-                            resolved_trigs.add('text_photo_overlap')
+        _repair_region_overlaps(
+            trigs, measured, bundle, pass1_state, oids, sh_by_id, texts_in_shape, shape_patches, bp,
+            anchors, parent_of, w, h, _upsert_shape_patch, tn_by_id, _upsert_text_patch, icons_in_shape,
+            _upsert_asset_patch, repair_log, resolved_trigs, va_by_id,
+        )
 
         leftover = [t for t in reg.triggers if t not in resolved_trigs]
         if leftover:
@@ -634,7 +334,6 @@ def run_deterministic_auto_repairs(
 
     if office_render is not None and office_render.shape == src_rgb.shape:
         office_lines = pass1_state.get('office_text_lines') or {}
-        from ..text_calibration import center_locked_text_ids
         locked_centers = center_locked_text_ids(measured)
         for tid, text_node in tn_by_id.items():
             if tid in locked_centers:
@@ -644,7 +343,7 @@ def run_deterministic_auto_repairs(
             if (tid in text_patches or not office_lines.get(tid) or not ink_box
                     or len(color) != 6 or any(c not in '0123456789abcdefABCDEF' for c in color)):
                 continue
-            offset = _legacy_ns._text_ink_offset(src_rgb, office_render, ink_box, color)
+            offset = _text_ink_offset(src_rgb, office_render, ink_box, color)
             if offset:
                 x, y, tw, th = text_node['bbox']
                 dx, dy = offset
@@ -670,4 +369,339 @@ def run_deterministic_auto_repairs(
     }
     return patch_out, meta
 
-__all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]
+
+
+
+def _repair_asset_edges_and_icons(
+    trigs, oids, va_by_id, src_rgb, pack, w, h, _upsert_asset_patch, repair_log, resolved_trigs,
+    src_lab, parent_of, styles, anchors, graphics, measured, pass1_state, field_reviews, reg,
+):
+    if 'raw_cut_edge' in trigs:
+        for oid in oids:
+            base_id = oid[5:] if oid.startswith('svec-') else oid
+            va = va_by_id.get(base_id)
+            if va is None:
+                continue
+            if va.asset_kind == 'logo':
+                exp_bb = expand_logo_bbox_cc(src_rgb, va.bbox)
+                if pack is not None and matching_logo_bounds(exp_bb, pack.theme.master_logo_bbox):
+                    mb = pack.theme.master_logo_bbox
+                    ux0, uy0 = min(exp_bb[0], mb[0]), min(exp_bb[1], mb[1])
+                    ux1, uy1 = max(exp_bb[0] + exp_bb[2], mb[0] + mb[2]), max(exp_bb[1] + exp_bb[3], mb[1] + mb[3])
+                    exp_bb = _clip_box([ux0, uy0, ux1 - ux0, uy1 - uy0], w, h)
+                _upsert_asset_patch(va.id, bbox=exp_bb, re_extract_mode='padded_cc', pad_px=20.0)
+                repair_log.append(f'auto_asset_padded_logo:{va.id}')
+                resolved_trigs.add('raw_cut_edge')
+            elif va.asset_kind == 'icon':
+                exp_bb = _expand_icon_bbox_cc(src_lab, va.bbox, max_pad=16)
+                _upsert_asset_patch(va.id, bbox=exp_bb, re_extract_mode='reextract_padded', pad_px=12.0)
+                repair_log.append(f'auto_asset_padded_icon:{va.id}')
+                resolved_trigs.add('raw_cut_edge')
+
+    # 2. Hollowed / Low-contrast / Vectorized Invisible Icons (`P02`, `P07`, `P09`)
+    if trigs & {'hollowed_or_tiny_icon', 'icon_parent_low_contrast', 'missing_visual_asset'}:
+        for oid in oids:
+            is_svec = oid.startswith('svec-')
+            base_id = oid[5:] if is_svec else oid
+            va = va_by_id.get(base_id)
+            if va is None or va.asset_kind != 'icon':
+                continue
+            pid = parent_of.get(va.id) or va.parent_id
+            p_hex = str((styles.get(pid or '') or {}).get('fill') or (pack.theme.canvas_primary_hex if pack else 'FFFFFF'))
+            p_lab = rgb_to_lab(np.array(hex_to_rgb(p_hex), dtype=np.float32))
+            anc_m = next((a for a in anchors if a.category_hint == 'icon' and _iou(va.bbox, a.source_bbox) >= 0.35), None)
+            slot_bb = list(anc_m.source_bbox) if anc_m is not None else _expand_icon_bbox_cc(src_lab, va.bbox, max_pad=8)
+
+            if 'hollowed_or_tiny_icon' in trigs or _is_multipolar_slot(src_lab, slot_bb, p_lab):
+                mode = 'solid_composite_png'
+            elif is_svec:
+                mode = 'disable_vectorize'
+            else:
+                mode = 'solid_core_png'
+            _upsert_asset_patch(
+                va.id,
+                anchor_id=anc_m.id if anc_m else None,
+                bbox=slot_bb,
+                re_extract_mode=mode,
+                pad_px=8.0,
+            )
+            repair_log.append(f'auto_icon_{mode}:{va.id}')
+            resolved_trigs.update(trigs & {'hollowed_or_tiny_icon', 'icon_parent_low_contrast', 'missing_visual_asset'})
+
+    # 3. High-MAE Shapes: Phantom Pad Drop, Childless Badge -> `solid_core_png` (`P03`), or `fg_ink_mask` Fill Resample
+    affected_graphics = graphics.keys() & set(oids)
+    if 'high_object_visual_error' in trigs and affected_graphics:
+
+        _, _, invalid = text_ownership(measured, pass1_state['ir'])
+        for gid in sorted(affected_graphics):
+            refs = set(graphics[gid].get('evidence_ids', ()))
+            missing = sorted(tid for tid in invalid if 'ev-' + tid in refs)
+            field_reviews.append(dict(region=reg.region_id, graphic=gid, invalid_fields=missing))
+        if not (set(oids) - affected_graphics):
+            resolved_trigs.add('high_object_visual_error')
+    return affected_graphics
+
+
+def _repair_region_appearance(
+    trigs, oids, sh_by_id, texts_in_shape, src_lab, fg_ink, dropped_ids, repair_log, resolved_trigs,
+    reg, bp, src_rgb, styles, w, h, icons_in_shape, _upsert_asset_patch, added_assets,
+    _upsert_shape_patch, measured, anchors, tn_by_id, _upsert_text_patch, light_ink, dark_ink,
+):
+    if 'high_object_visual_error' in trigs:
+        for oid in oids:
+            sh = sh_by_id.get(oid)
+            if sh is None:
+                continue
+            is_ell = sh.geometry == 'ellipse'
+            # (a) Drop VLM-fallback phantom icon pad (`boundary_de2000 < 4.5`)
+            if (
+                sh.bbox_source == 'vlm_fallback'
+                and sh.role in ('circle_badge', 'subcard')
+                and max(sh.bbox[2], sh.bbox[3]) <= 120.0
+                and not texts_in_shape.get(sh.id)
+            ):
+                bde = measure_boundary_de2000(src_lab, sh.bbox, fg_ink, is_ellipse=is_ell)
+                if bde < 4.5:
+                    if sh.id not in dropped_ids:
+                        dropped_ids.append(sh.id)
+                    repair_log.append(f'auto_drop_phantom_pad:{sh.id}')
+                    resolved_trigs.add('high_object_visual_error')
+                    continue
+
+            # (b) Childless small composite/3D badge (`<=160px`, zero text) -> `solid_core_png` (`P03` spheres)
+            if (
+                sh.role in ('circle_badge', 'subcard')
+                and max(sh.bbox[2], sh.bbox[3]) <= 165.0
+                and not texts_in_shape.get(sh.id)
+                and reg.mae >= 18.0
+            ):
+                sh_excl_b = build_shape_surface_excl_mask(sh, sh.bbox, fg_ink, bp)
+                med_rgb, med_lab, _ = sample_clean_surface_rgb_lab(src_rgb, src_lab, sh.bbox, sh_excl_b, is_ellipse=is_ell)
+                cur_hex = str((styles.get(sh.id) or {}).get('fill') or sh.fill_color)
+                cur_lab = rgb_to_lab(np.array(hex_to_rgb(cur_hex), dtype=np.float32))
+                fill_de = float(delta_e_cie2000(med_lab, cur_lab))
+                # Check interior colour variance: high variance on non-ink pixels indicates 3D glossy/radial badge
+                sx0, sy0 = max(0, int(sh.bbox[0])), max(0, int(sh.bbox[1]))
+                sx1, sy1 = min(w, int(math.ceil(sh.bbox[0] + sh.bbox[2]))), min(h, int(math.ceil(sh.bbox[1] + sh.bbox[3])))
+                sub_non_ink = src_lab[sy0:sy1, sx0:sx1][~sh_excl_b[sy0:sy1, sx0:sx1]]
+                iqr_de = float(np.percentile(delta_e_cie2000(sub_non_ink, med_lab), 90)) if len(sub_non_ink) >= 16 else 0.0
+
+                if iqr_de > 13.5:
+                    child_ics = icons_in_shape.get(sh.id) or []
+                    if child_ics:
+                        ic0 = child_ics[0]
+                        _upsert_asset_patch(
+                            ic0.id, bbox=list(sh.bbox), re_extract_mode='solid_core_png', pad_px=6.0,
+                        )
+                    else:
+                        new_aid = f'va_solid_{sh.id}'
+                        added_assets[new_aid] = VisualAssetSpec(
+                            id=new_aid, asset_kind='icon', bbox=list(sh.bbox), is_composite_widget=True,
+                        )
+                        _upsert_asset_patch(
+                            new_aid, bbox=list(sh.bbox), re_extract_mode='solid_core_png', pad_px=6.0,
+                        )
+                    if sh.id not in dropped_ids:
+                        dropped_ids.append(sh.id)
+                    repair_log.append(f'auto_badge_solid_core_png:{sh.id}')
+                    resolved_trigs.add('high_object_visual_error')
+                    continue
+
+                if fill_de >= 8.0 and not _source_prefers_gradient(src_rgb, sh, styles.get(sh.id, {}), sh_excl_b, med_rgb):
+                    true_hex = rgb_to_hex(med_rgb)
+                    _upsert_shape_patch(sh.id, fill_color=true_hex)
+                    repair_log.append(f'auto_resample_fill:{sh.id}->{true_hex}')
+                    resolved_trigs.add('high_object_visual_error')
+                    continue
+
+            # (c) General container / accent_bar / banner `fg_ink_mask` fill resample & CVAnchor bbox snap (`P02`, `P09`)
+            src_bb = (measured.get('source_bboxes') or {}).get(sh.id) or sh.bbox
+            anc_sh = next(
+                (a for a in anchors if a.id.startswith('c') and _iou(src_bb, a.source_bbox) >= 0.48 and a.boundary_de2000 >= 5.0),
+                None,
+            )
+            sample_bb = list(anc_sh.source_bbox) if anc_sh is not None else list(src_bb)
+            sh_excl = build_shape_surface_excl_mask(sh, sample_bb, fg_ink, bp)
+            med_rgb, med_lab, cnt = sample_clean_surface_rgb_lab(src_rgb, src_lab, sample_bb, sh_excl, is_ellipse=is_ell)
+            min_clean_px = 24 if (float(sample_bb[2]) * float(sample_bb[3])) >= 4000.0 else 8
+            cur_hex = str((styles.get(sh.id) or {}).get('fill') or sh.fill_color)
+            cur_lab = rgb_to_lab(np.array(hex_to_rgb(cur_hex), dtype=np.float32))
+            sp_fields: dict = {}
+            if anc_sh is not None and max(abs(a - b) for a, b in zip(sh.bbox, anc_sh.source_bbox)) >= 6.0:
+                sp_fields['anchor_id'] = anc_sh.id
+                sp_fields['bbox'] = list(anc_sh.source_bbox)
+            thin_foreground = (
+                sh.role in ('connector_arrow', 'accent_bar') or min(sh.bbox[2:]) <= 10
+                or (max(sh.bbox[2:]) <= 80 and sh.geometry in ('rightArrow', 'leftArrow', 'upArrow', 'downArrow', 'chevron', 'parallelogram', 'homePlate'))
+            )
+            if not thin_foreground and cnt >= min_clean_px and float(delta_e_cie2000(med_lab, cur_lab)) >= 8.5 and sh.fill_mode != 'none':
+                if not _source_prefers_gradient(src_rgb, sh, styles.get(sh.id, {}), sh_excl, med_rgb):
+                    sp_fields['fill_color'] = rgb_to_hex(med_rgb)
+            if sp_fields:
+                _upsert_shape_patch(sh.id, **sp_fields)
+                repair_log.append(f'auto_shape_patch:{sh.id}')
+                resolved_trigs.add('high_object_visual_error')
+
+    # 4. Contrast Polarity Inversion & Pictographs
+    if 'hallucinated_pictograph' in trigs:
+        for oid in oids:
+            tn = tn_by_id.get(oid)
+            if tn is None:
+                continue
+            cleaned = strip_hallucinated_pictographs(str(tn.get('text') or ''))
+            if not cleaned:
+                if oid not in dropped_ids:
+                    dropped_ids.append(oid)
+            else:
+                _upsert_text_patch(oid, text=cleaned)
+            repair_log.append(f'auto_strip_pictograph:{oid}')
+            resolved_trigs.add('hallucinated_pictograph')
+
+    if 'contrast_polarity_inversion' in trigs:
+        for oid in oids:
+            tn = tn_by_id.get(oid)
+            if tn is None:
+                continue
+            src_tbb = tn.get('source_text_bbox') or tn.get('orig_bbox') or tn['bbox']
+            sx0_t = max(0, int(round(float(src_tbb[0]))))
+            sy0_t = max(0, int(round(float(src_tbb[1]))))
+            sx1_t = min(w, int(round(float(src_tbb[0]) + float(src_tbb[2]))))
+            sy1_t = min(h, int(round(float(src_tbb[1]) + float(src_tbb[3]))))
+            if sx1_t - sx0_t >= 4 and sy1_t - sy0_t >= 4:
+                L_fg_s, L_bg_s, _ = _lab_otsu_fg_bg(src_lab[sy0_t:sy1_t, sx0_t:sx1_t])
+            else:
+                L_fg_s, L_bg_s = 0.0, 0.0
+            if abs(L_fg_s - L_bg_s) >= 10.0:
+                fix_hex = light_ink if L_fg_s > L_bg_s else dark_ink
+            else:
+                _, med_bg_lab, _ = sample_clean_surface_rgb_lab(src_rgb, src_lab, tn['bbox'], fg_ink)
+                fix_hex = dark_ink if float(med_bg_lab[0]) >= 62.0 else light_ink
+            _upsert_text_patch(oid, color=fix_hex)
+            repair_log.append(f'auto_polarity_ink:{oid}->{fix_hex}')
+            resolved_trigs.add('contrast_polarity_inversion')
+
+
+def _repair_region_overlaps(
+    trigs, measured, bundle, pass1_state, oids, sh_by_id, texts_in_shape, shape_patches, bp,
+    anchors, parent_of, w, h, _upsert_shape_patch, tn_by_id, _upsert_text_patch, icons_in_shape,
+    _upsert_asset_patch, repair_log, resolved_trigs, va_by_id,
+):
+    if trigs & {'sibling_shape_overlap', 'text_bar_overlap', 'text_photo_overlap'}:
+        ov_list = compute_sibling_overlaps(measured, bundle, ir=pass1_state.get('ir'))
+        for ov in ov_list:
+            if not (set(ov['ids']) & set(oids)):
+                continue
+            kind = ov['kind']
+            if kind == 'sibling_shape_overlap':
+                s_pair = [sh_by_id[i] for i in ov['ids'] if i in sh_by_id]
+                if len(s_pair) == 2:
+                    # Prioritize reflowing the OCR-less / text-less sibling first, then unanchored, then later sibling (`P05 sh_res_pill_7`)
+                    mover = min(
+                        enumerate(s_pair),
+                        key=lambda idx_s: (
+                            bool(texts_in_shape.get(idx_s[1].id)),
+                            idx_s[1].bbox_source == 'cv_anchor',
+                            -idx_s[0],
+                        ),
+                    )[1]
+                    stay = s_pair[0] if mover.id == s_pair[1].id else s_pair[1]
+                    def _eff_sbox(sh_item: NativeShapeSpec) -> list[float]:
+                        sp_prev = shape_patches.get(sh_item.id)
+                        return list(sp_prev.bbox) if (sp_prev is not None and sp_prev.bbox is not None) else list(sh_item.bbox)
+
+                    stay_bb = _eff_sbox(stay)
+                    claimed_ancs = {s.anchor_id for s in bp.shapes if s.anchor_id} | {
+                        sp_v.anchor_id for sp_v in shape_patches.values() if sp_v.anchor_id
+                    }
+                    free_anc = next(
+                        (
+                            a for a in anchors
+                            if a.category_hint in ('container', 'pill_or_banner', 'circle_or_pad')
+                            and a.id not in claimed_ancs
+                            and abs(a.source_bbox[1] - stay_bb[1]) <= 22.0
+                            and abs(a.source_bbox[3] - stay_bb[3]) <= 18.0
+                            and not any(_iou(a.source_bbox, _eff_sbox(s_ex)) >= 0.45 for s_ex in bp.shapes if s_ex.id != mover.id)
+                        ),
+                        None,
+                    )
+                    if free_anc is not None:
+                        new_sbb = list(free_anc.source_bbox)
+                        anc_id = free_anc.id
+                    else:
+                        pid = parent_of.get(stay.id)
+                        row_peers = sorted(
+                            [
+                                _eff_sbox(s) for s in bp.shapes
+                                if s.id != mover.id
+                                and s.role == stay.role
+                                and parent_of.get(s.id) == pid
+                                and abs(_eff_sbox(s)[1] - stay_bb[1]) <= 18.0
+                            ],
+                            key=lambda bb_p: bb_p[0],
+                        )
+                        gaps = [
+                            row_peers[k + 1][0] - (row_peers[k][0] + row_peers[k][2])
+                            for k in range(len(row_peers) - 1)
+                            if row_peers[k + 1][0] > row_peers[k][0] + row_peers[k][2]
+                        ]
+                        gap = float(median(gaps)) if gaps else 12.0
+                        nx0 = (row_peers[-1][0] + row_peers[-1][2] + gap) if row_peers else (stay_bb[0] + stay_bb[2] + 12.0)
+                        new_sbb = _clip_box([nx0, stay_bb[1], mover.bbox[2], stay_bb[3]], w, h)
+                        anc_id = None
+                    dx = new_sbb[0] - mover.bbox[0]
+                    dy = new_sbb[1] - mover.bbox[1]
+                    _upsert_shape_patch(mover.id, anchor_id=anc_id, bbox=new_sbb)
+                    for c_tid in texts_in_shape.get(mover.id, []):
+                        if c_tid in tn_by_id:
+                            ob = tn_by_id[c_tid]['bbox']
+                            _upsert_text_patch(c_tid, bbox=_clip_box([ob[0] + dx, ob[1] + dy, ob[2], ob[3]], w, h))
+                    for c_ic in icons_in_shape.get(mover.id, []):
+                        _upsert_asset_patch(
+                            c_ic.id,
+                            bbox=_clip_box([c_ic.bbox[0] + dx, c_ic.bbox[1] + dy, c_ic.bbox[2], c_ic.bbox[3]], w, h),
+                            re_extract_mode='auto',
+                        )
+                    repair_log.append(f'auto_reflow_sibling_shape:{mover.id}')
+                    resolved_trigs.add('sibling_shape_overlap')
+
+            elif kind == 'text_bar_overlap':
+                tid = next((i for i in ov['ids'] if i in tn_by_id), None)
+                bid = next((i for i in ov['ids'] if i in sh_by_id), None)
+                if tid and bid:
+                    tbb = tn_by_id[tid]['bbox']
+                    bbb = sh_by_id[bid].bbox
+                    is_vert_bar = bbb[3] >= max(12.0, bbb[2] * 1.4) and bbb[2] <= 26.0
+                    is_horz_bar = bbb[2] > bbb[3] * 1.4 and bbb[3] <= 18.0
+                    if is_vert_bar and bbb[0] <= tbb[0] + tbb[2] * 0.35:
+                        nx0 = round(bbb[0] + bbb[2] + 8.0, 2)
+                        nw = (tbb[0] + tbb[2]) - nx0
+                        if nw >= max(32.0, tbb[2] * 0.55):
+                            _upsert_text_patch(tid, bbox=_clip_box([nx0, tbb[1], nw, tbb[3]], w, h))
+                            repair_log.append(f'auto_clear_bar_overlap:{tid}')
+                            resolved_trigs.add('text_bar_overlap')
+                    elif is_horz_bar:
+                        t_cy = tbb[1] + tbb[3] * 0.5
+                        b_cy = bbb[1] + bbb[3] * 0.5
+                        if t_cy >= b_cy:
+                            ny0 = round(bbb[1] + bbb[3] + 4.0, 2)
+                            nh = max(14.0, (tbb[1] + tbb[3]) - ny0)
+                            _upsert_text_patch(tid, bbox=_clip_box([tbb[0], ny0, tbb[2], nh], w, h))
+                        else:
+                            nh = max(14.0, round(bbb[1] - 3.0 - tbb[1], 2))
+                            _upsert_text_patch(tid, bbox=_clip_box([tbb[0], tbb[1], tbb[2], nh], w, h))
+                        repair_log.append(f'auto_clear_bar_overlap:{tid}')
+                        resolved_trigs.add('text_bar_overlap')
+
+            elif kind == 'text_photo_overlap':
+                tid = next((i for i in ov['ids'] if i in tn_by_id), None)
+                ph_id = next((i for i in ov['ids'] if i in va_by_id), None)
+                if tid and ph_id:
+                    tbb = tn_by_id[tid]['bbox']
+                    pbb = va_by_id[ph_id].bbox
+                    if tbb[0] < pbb[0] - 24.0:
+                        nw = round(max(24.0, pbb[0] - 10.0 - tbb[0]), 2)
+                        _upsert_text_patch(tid, bbox=_clip_box([tbb[0], tbb[1], nw, tbb[3]], w, h))
+                        repair_log.append(f'auto_trim_photo_overflow:{tid}')
+                        resolved_trigs.add('text_photo_overlap')
+
+__all__ = [name for name in globals() if not name.startswith("__")]

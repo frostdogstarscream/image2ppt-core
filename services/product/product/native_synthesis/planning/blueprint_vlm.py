@@ -1,5 +1,7 @@
 """planning / blueprint_vlm implementation."""
 from __future__ import annotations
+from ...vlm_provider import vision_actor
+from ..perception.cv_discovery import build_cv_anchor_pack
 from ...materialize import digest, write
 from ...artifact_store import key
 from ...vlm_reservation import cached_vlm_request
@@ -7,7 +9,6 @@ from ...vlm_provider import format_vlm_error
 from ..contracts import BackgroundSpec, CVAnchorPack, NativeShapeSpec, NativeSlideBlueprint, TextBlockSpec, VisualAssetSpec, _unwrap_blueprint_dict
 from ..core.geometry import clip_box_preserve_size as _clip_box
 from ..core.geometry import inter_area as _inter_area
-from ..cv_anchors import build_cv_anchor_pack
 from ..planning.blueprint_sanitize import sanitize_blueprint
 from ..planning.guide_render import _compact_anchor_pack_context
 from ..planning.guide_render import _compact_ocr_context
@@ -187,8 +188,7 @@ def extract_blueprint(
 
     slide_has_content = bool(raw_ocr_lines) or any(a.category_hint != 'scenery' for a in anchor_pack.anchors)
     pack_ctx = _compact_anchor_pack_context(anchor_pack)
-    from .. import blueprint as facade
-    actor_factory = facade.vision_actor
+    actor_factory = vision_actor
     if 'role' in inspect.signature(actor_factory).parameters:
         actor = actor_factory(job, role='blueprint')
     else:

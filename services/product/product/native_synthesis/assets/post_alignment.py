@@ -47,119 +47,7 @@ def lock_post_asset_alignment(
         if a.get('asset_kind') == 'vector_icon' and a.get('shape') is not None:
             a['shape'].bbox = list(nb_c)
 
-    for s in bp.shapes:
-        if s.role not in ('banner', 'header_pill', 'section_tag') or s.bbox[2] < 180.0:
-            continue
-        scx = s.bbox[0] + s.bbox[2] * 0.5
-        scy = s.bbox[1] + s.bbox[3] * 0.5
-        icons = [
-            a for a in extracted_assets
-            if a['asset_kind'] in ('icon', 'vector_icon')
-            and (parent_of.get(a['id']) == s.id or (
-                s.bbox[0] <= a['bbox'][0] + a['bbox'][2] * 0.5 <= s.bbox[0] + s.bbox[2]
-                and s.bbox[1] <= a['bbox'][1] + a['bbox'][3] * 0.5 <= s.bbox[1] + s.bbox[3]
-            ))
-        ]
-        divs = [
-            d for d in bp.shapes
-            if d.role == 'divider_line' and (parent_of.get(d.id) == s.id or (
-                s.bbox[0] <= d.bbox[0] <= s.bbox[0] + s.bbox[2]
-                and s.bbox[1] <= d.bbox[1] + d.bbox[3] * 0.5 <= s.bbox[1] + s.bbox[3]
-            ))
-        ]
-        tns = sorted(
-            [tn for tn in text_nodes if parent_of.get(tn['id']) == s.id],
-            key=lambda n: (n.get('source_text_bbox') or n['bbox'])[1],
-        )
-        if not icons and not divs:
-            continue
-        if len(tns) >= 2:
-            max_ic_x1 = max((ic['bbox'][0] + ic['bbox'][2] for ic in icons), default=s.bbox[0] + 12.0)
-            bot_src_x0 = (tns[1].get('source_text_bbox') or tns[1]['bbox'])[0]
-            if bot_src_x0 < max_ic_x1 + 10.0:
-                top_cy = s.bbox[1] + s.bbox[3] * 0.32
-                for ic in icons:
-                    _set_asset_bbox(ic, [ic['bbox'][0], top_cy - ic['bbox'][3] * 0.5, ic['bbox'][2], ic['bbox'][3]])
-                for d in divs:
-                    dh = round(min(26.0, max(16.0, s.bbox[3] * 0.28)), 1)
-                    dx = max(d.bbox[0], (max(ic['bbox'][0] + ic['bbox'][2] for ic in icons) + 12.0) if icons else d.bbox[0])
-                    d.bbox = [round(dx, 1), round(top_cy - dh * 0.5, 1), d.bbox[2], dh]
-                guard_x = max(
-                    [ic['bbox'][0] + ic['bbox'][2] for ic in icons] + [d.bbox[0] + d.bbox[2] for d in divs],
-                    default=s.bbox[0] + 12.0,
-                ) + 14.0
-                top_tn = tns[0]
-                _, r_lim0 = _chord_span(s, s.bbox[1] + 6.0, s.bbox[1] + 6.0 + max(18.0, s.bbox[3] * 0.45))
-                tx0 = max(top_tn['bbox'][0], guard_x)
-                if top_tn['align'] == 'center' and guard_x < scx:
-                    tx0 = guard_x
-                    top_tn['align'] = 'left'
-                tw0 = max(48.0, min(top_tn['bbox'][2], r_lim0 - tx0))
-                top_tn['bbox'] = [round(tx0, 1), round(s.bbox[1] + 6.0, 1), round(tw0, 1), round(max(18.0, s.bbox[3] * 0.45), 1)]
-                top_tn['vertical_anchor'] = 'middle'
-                top_tn['wrap'] = False
-                for idx_b, b_tn in enumerate(tns[1:]):
-                    by_b = s.bbox[1] + s.bbox[3] * (0.53 + 0.22 * idx_b)
-                    bh_b = max(18.0, s.bbox[3] * (0.36 if len(tns) == 2 else 0.20))
-                    l_ch, r_ch = _chord_span(s, by_b, by_b + bh_b, inset=20.0)
-                    b_tn['bbox'] = [round(l_ch, 1), round(by_b, 1), round(max(60.0, r_ch - l_ch), 1), round(bh_b, 1)]
-                    b_tn['align'] = 'center'
-                    b_tn['vertical_anchor'] = 'middle'
-                    b_tn['wrap'] = False
-            else:
-                for ic in icons:
-                    _set_asset_bbox(ic, [ic['bbox'][0], scy - ic['bbox'][3] * 0.5, ic['bbox'][2], ic['bbox'][3]])
-                for d in divs:
-                    dh = round(min(44.0, max(18.0, s.bbox[3] * 0.48)), 1)
-                    dx = max(d.bbox[0], (max(ic['bbox'][0] + ic['bbox'][2] for ic in icons) + 12.0) if icons else d.bbox[0])
-                    d.bbox = [round(dx, 1), round(scy - dh * 0.5, 1), d.bbox[2], dh]
-                guard_x = max(
-                    [ic['bbox'][0] + ic['bbox'][2] for ic in icons] + [d.bbox[0] + d.bbox[2] for d in divs],
-                    default=s.bbox[0] + 12.0,
-                ) + 14.0
-                y0_t, h0_t = s.bbox[1] + 10.0, max(18.0, s.bbox[3] * 0.40)
-                y1_t, h1_t = s.bbox[1] + s.bbox[3] * 0.54, max(18.0, s.bbox[3] * 0.32)
-                _, r_ch0 = _chord_span(s, y0_t, y0_t + h0_t, inset=20.0)
-                _, r_ch1 = _chord_span(s, y1_t, y1_t + h1_t, inset=20.0)
-                avail_w0 = max(60.0, r_ch0 - guard_x)
-                avail_w1 = max(60.0, r_ch1 - guard_x)
-                sb0 = tns[0].get('source_text_bbox') or tns[0]['bbox']
-                sb1 = tns[1].get('source_text_bbox') or tns[1]['bbox']
-                use_center_stack = abs((sb0[0] + sb0[2] * 0.5) - (sb1[0] + sb1[2] * 0.5)) <= 42.0
-                line_align = 'center' if use_center_stack else 'left'
-                tns[0]['bbox'] = [round(guard_x, 1), round(y0_t, 1), round(avail_w0, 1), round(h0_t, 1)]
-                tns[0]['align'] = line_align
-                tns[0]['vertical_anchor'] = 'middle'
-                tns[0]['wrap'] = False
-                tns[1]['bbox'] = [round(guard_x, 1), round(y1_t, 1), round(avail_w1, 1), round(h1_t, 1)]
-                tns[1]['align'] = line_align
-                tns[1]['vertical_anchor'] = 'middle'
-                tns[1]['wrap'] = False
-        else:
-            for ic in icons:
-                _set_asset_bbox(ic, [ic['bbox'][0], scy - ic['bbox'][3] * 0.5, ic['bbox'][2], ic['bbox'][3]])
-            for d in divs:
-                dh = round(min(28.0, max(16.0, s.bbox[3] * 0.42)), 1)
-                dx = d.bbox[0]
-                if icons:
-                    dx = max(dx, max(ic['bbox'][0] + ic['bbox'][2] for ic in icons) + 12.0)
-                d.bbox = [round(dx, 1), round(scy - dh * 0.5, 1), d.bbox[2], dh]
-            guard_x = max(
-                [ic['bbox'][0] + ic['bbox'][2] for ic in icons] + [d.bbox[0] + d.bbox[2] for d in divs],
-                default=s.bbox[0] + 12.0,
-            ) + 14.0
-            for tn in tns:
-                if '\n' in tn['text']:
-                    continue
-                _, r_ch = _chord_span(s, s.bbox[1] + 2.0, s.bbox[1] + s.bbox[3] - 2.0, inset=12.0)
-                tx = max(tn['bbox'][0], guard_x)
-                if tn['align'] == 'center' and tx > guard_x - 2.0 and guard_x < scx:
-                    tx = guard_x
-                    tn['align'] = 'left'
-                tw = max(24.0, min(tn['bbox'][2], r_ch - tx))
-                tn['bbox'] = [round(tx, 1), round(s.bbox[1] + 2.0, 1), round(tw, 1), round(max(16.0, s.bbox[3] - 4.0), 1)]
-                tn['vertical_anchor'] = 'middle'
-                tn['wrap'] = False
+    _align_asset_host_shapes(bp, extracted_assets, parent_of, text_nodes, _set_asset_bbox, _chord_span)
 
     photos = [a for a in extracted_assets if a['asset_kind'] == 'photo']
     matched_photo_tns: list[dict] = []
@@ -370,3 +258,119 @@ def _build_decoupled_text_excl(
             text_excl[clear_y0:clear_y1, clear_x0:clear_x1] = False
 
     return text_excl
+
+
+def _align_asset_host_shapes(bp, extracted_assets, parent_of, text_nodes, _set_asset_bbox, _chord_span):
+    for s in bp.shapes:
+        if s.role not in ('banner', 'header_pill', 'section_tag') or s.bbox[2] < 180.0:
+            continue
+        scx = s.bbox[0] + s.bbox[2] * 0.5
+        scy = s.bbox[1] + s.bbox[3] * 0.5
+        icons = [
+            a for a in extracted_assets
+            if a['asset_kind'] in ('icon', 'vector_icon')
+            and (parent_of.get(a['id']) == s.id or (
+                s.bbox[0] <= a['bbox'][0] + a['bbox'][2] * 0.5 <= s.bbox[0] + s.bbox[2]
+                and s.bbox[1] <= a['bbox'][1] + a['bbox'][3] * 0.5 <= s.bbox[1] + s.bbox[3]
+            ))
+        ]
+        divs = [
+            d for d in bp.shapes
+            if d.role == 'divider_line' and (parent_of.get(d.id) == s.id or (
+                s.bbox[0] <= d.bbox[0] <= s.bbox[0] + s.bbox[2]
+                and s.bbox[1] <= d.bbox[1] + d.bbox[3] * 0.5 <= s.bbox[1] + s.bbox[3]
+            ))
+        ]
+        tns = sorted(
+            [tn for tn in text_nodes if parent_of.get(tn['id']) == s.id],
+            key=lambda n: (n.get('source_text_bbox') or n['bbox'])[1],
+        )
+        if not icons and not divs:
+            continue
+        if len(tns) >= 2:
+            max_ic_x1 = max((ic['bbox'][0] + ic['bbox'][2] for ic in icons), default=s.bbox[0] + 12.0)
+            bot_src_x0 = (tns[1].get('source_text_bbox') or tns[1]['bbox'])[0]
+            if bot_src_x0 < max_ic_x1 + 10.0:
+                top_cy = s.bbox[1] + s.bbox[3] * 0.32
+                for ic in icons:
+                    _set_asset_bbox(ic, [ic['bbox'][0], top_cy - ic['bbox'][3] * 0.5, ic['bbox'][2], ic['bbox'][3]])
+                for d in divs:
+                    dh = round(min(26.0, max(16.0, s.bbox[3] * 0.28)), 1)
+                    dx = max(d.bbox[0], (max(ic['bbox'][0] + ic['bbox'][2] for ic in icons) + 12.0) if icons else d.bbox[0])
+                    d.bbox = [round(dx, 1), round(top_cy - dh * 0.5, 1), d.bbox[2], dh]
+                guard_x = max(
+                    [ic['bbox'][0] + ic['bbox'][2] for ic in icons] + [d.bbox[0] + d.bbox[2] for d in divs],
+                    default=s.bbox[0] + 12.0,
+                ) + 14.0
+                top_tn = tns[0]
+                _, r_lim0 = _chord_span(s, s.bbox[1] + 6.0, s.bbox[1] + 6.0 + max(18.0, s.bbox[3] * 0.45))
+                tx0 = max(top_tn['bbox'][0], guard_x)
+                if top_tn['align'] == 'center' and guard_x < scx:
+                    tx0 = guard_x
+                    top_tn['align'] = 'left'
+                tw0 = max(48.0, min(top_tn['bbox'][2], r_lim0 - tx0))
+                top_tn['bbox'] = [round(tx0, 1), round(s.bbox[1] + 6.0, 1), round(tw0, 1), round(max(18.0, s.bbox[3] * 0.45), 1)]
+                top_tn['vertical_anchor'] = 'middle'
+                top_tn['wrap'] = False
+                for idx_b, b_tn in enumerate(tns[1:]):
+                    by_b = s.bbox[1] + s.bbox[3] * (0.53 + 0.22 * idx_b)
+                    bh_b = max(18.0, s.bbox[3] * (0.36 if len(tns) == 2 else 0.20))
+                    l_ch, r_ch = _chord_span(s, by_b, by_b + bh_b, inset=20.0)
+                    b_tn['bbox'] = [round(l_ch, 1), round(by_b, 1), round(max(60.0, r_ch - l_ch), 1), round(bh_b, 1)]
+                    b_tn['align'] = 'center'
+                    b_tn['vertical_anchor'] = 'middle'
+                    b_tn['wrap'] = False
+            else:
+                for ic in icons:
+                    _set_asset_bbox(ic, [ic['bbox'][0], scy - ic['bbox'][3] * 0.5, ic['bbox'][2], ic['bbox'][3]])
+                for d in divs:
+                    dh = round(min(44.0, max(18.0, s.bbox[3] * 0.48)), 1)
+                    dx = max(d.bbox[0], (max(ic['bbox'][0] + ic['bbox'][2] for ic in icons) + 12.0) if icons else d.bbox[0])
+                    d.bbox = [round(dx, 1), round(scy - dh * 0.5, 1), d.bbox[2], dh]
+                guard_x = max(
+                    [ic['bbox'][0] + ic['bbox'][2] for ic in icons] + [d.bbox[0] + d.bbox[2] for d in divs],
+                    default=s.bbox[0] + 12.0,
+                ) + 14.0
+                y0_t, h0_t = s.bbox[1] + 10.0, max(18.0, s.bbox[3] * 0.40)
+                y1_t, h1_t = s.bbox[1] + s.bbox[3] * 0.54, max(18.0, s.bbox[3] * 0.32)
+                _, r_ch0 = _chord_span(s, y0_t, y0_t + h0_t, inset=20.0)
+                _, r_ch1 = _chord_span(s, y1_t, y1_t + h1_t, inset=20.0)
+                avail_w0 = max(60.0, r_ch0 - guard_x)
+                avail_w1 = max(60.0, r_ch1 - guard_x)
+                sb0 = tns[0].get('source_text_bbox') or tns[0]['bbox']
+                sb1 = tns[1].get('source_text_bbox') or tns[1]['bbox']
+                use_center_stack = abs((sb0[0] + sb0[2] * 0.5) - (sb1[0] + sb1[2] * 0.5)) <= 42.0
+                line_align = 'center' if use_center_stack else 'left'
+                tns[0]['bbox'] = [round(guard_x, 1), round(y0_t, 1), round(avail_w0, 1), round(h0_t, 1)]
+                tns[0]['align'] = line_align
+                tns[0]['vertical_anchor'] = 'middle'
+                tns[0]['wrap'] = False
+                tns[1]['bbox'] = [round(guard_x, 1), round(y1_t, 1), round(avail_w1, 1), round(h1_t, 1)]
+                tns[1]['align'] = line_align
+                tns[1]['vertical_anchor'] = 'middle'
+                tns[1]['wrap'] = False
+        else:
+            for ic in icons:
+                _set_asset_bbox(ic, [ic['bbox'][0], scy - ic['bbox'][3] * 0.5, ic['bbox'][2], ic['bbox'][3]])
+            for d in divs:
+                dh = round(min(28.0, max(16.0, s.bbox[3] * 0.42)), 1)
+                dx = d.bbox[0]
+                if icons:
+                    dx = max(dx, max(ic['bbox'][0] + ic['bbox'][2] for ic in icons) + 12.0)
+                d.bbox = [round(dx, 1), round(scy - dh * 0.5, 1), d.bbox[2], dh]
+            guard_x = max(
+                [ic['bbox'][0] + ic['bbox'][2] for ic in icons] + [d.bbox[0] + d.bbox[2] for d in divs],
+                default=s.bbox[0] + 12.0,
+            ) + 14.0
+            for tn in tns:
+                if '\n' in tn['text']:
+                    continue
+                _, r_ch = _chord_span(s, s.bbox[1] + 2.0, s.bbox[1] + s.bbox[3] - 2.0, inset=12.0)
+                tx = max(tn['bbox'][0], guard_x)
+                if tn['align'] == 'center' and tx > guard_x - 2.0 and guard_x < scx:
+                    tx = guard_x
+                    tn['align'] = 'left'
+                tw = max(24.0, min(tn['bbox'][2], r_ch - tx))
+                tn['bbox'] = [round(tx, 1), round(s.bbox[1] + 2.0, 1), round(tw, 1), round(max(16.0, s.bbox[3] - 4.0), 1)]
+                tn['vertical_anchor'] = 'middle'
+                tn['wrap'] = False

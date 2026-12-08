@@ -1,5 +1,9 @@
 """Style layout: typography primitives."""
 from __future__ import annotations
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import rgb_to_hex
+from ..core.color_lab import rgb_to_lab
+from ..perception.canvas_field import measure_slant_adj_px
 
 from ..contracts import CVAnchorPack
 from ..contracts import NativeShapeSpec
@@ -8,10 +12,6 @@ from ..contracts import TextBlockSpec
 from ..contracts import VisualAssetSpec
 from ..core.geometry import clip_box_preserve_extent as _clip_box
 from ..core.geometry import inter_area as _inter
-from ..cv_anchors import delta_e_cie2000
-from ..cv_anchors import measure_slant_adj_px
-from ..cv_anchors import rgb_to_hex
-from ..cv_anchors import rgb_to_lab
 from collections.abc import Sequence
 from statistics import median
 import cv2

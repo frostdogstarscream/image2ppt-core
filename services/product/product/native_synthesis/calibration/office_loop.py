@@ -1,5 +1,21 @@
 """Office calibration proposals, render verification and state synchronization."""
 from __future__ import annotations
+from ..core.geometry import inter_area as _inter_area
+from ..core.geometry import ioa as _ioa
+from ..core.state import clone_measured_state
+from ..emit.compiler_bridge import compile_slide_irs
+from ..orchestration.render_evidence import _office_text_layouts
+from ..orchestration.render_evidence import _render_deck_with_provenance
+from ..review.gate_checks import _native_layout_conflicts
+from ..review.gate_checks import _office_card_overflows
+from ..review.gate_checks import _office_text_regressions
+from ..review.regional_evaluator import evaluate_regional_gate
+from ..style_layout.text_deoverlap import _sync_text_styles_dict
+from ..style_layout.text_grid import _font_peer_groups
+from .table_calibration import propose_table_calibration
+from .text_calibration import center_locked_text_ids, propose_text_calibration
+from .text_calibration import lock_office_peer_sizes
+from .text_spacing import propose_text_spacing
 import subprocess
 import copy
 import math
@@ -9,12 +25,6 @@ from PIL import Image
 from .overflow_recovery import collision_progress
 from ..core.state import SlideState
 from ...materialize import write
-from .. import pipeline as _pipeline_ns
-from .. import style_measure as _style_measure_mod
-from ..regional_gate import (
-    _office_text_regressions, _office_card_overflows, _native_layout_conflicts,
-    _inter_area, _ioa, clone_measured_state,
-)
 
 def _verify_calibrated_text(page, original, candidate, changes, before_lines, after_lines):
     """Keep only changes whose actual Office ink improves without newly wrapping or colliding."""
@@ -219,10 +229,6 @@ def _calibrate_office_text(
     max_rounds=None, eligible_pages=None, baseline_scores: dict[int, dict] | None = None,
     render_budget: int | None = None,
 ):
-    from ..text_calibration import center_locked_text_ids, propose_text_calibration
-    from ..text_calibration import lock_office_peer_sizes
-    from ..table_calibration import propose_table_calibration
-    from ..text_spacing import propose_text_spacing
     from ...scorecard import fidelity
     from ...tolerance_config import load_tolerance_config
 
@@ -235,7 +241,7 @@ def _calibrate_office_text(
     indexes = range(1, len(pages) + 1)
 
     def read_package(package, pictures, method):
-        layouts = _pipeline_ns._office_text_layouts(pictures, method, package['pptx'], pages, require_png=True)
+        layouts = _office_text_layouts(pictures, method, package['pptx'], pages, require_png=True)
         if len(pictures) != len(pages) or layouts.keys() != set(indexes):
             raise CalibrationVerificationError('Incomplete or mismatched whole-deck Office receipts')
         frames = {}
@@ -263,9 +269,9 @@ def _calibrate_office_text(
     def render(states, phase):
         label = f"office_{phase}_{ledger[phase+'_renders'] + 1}"
         paths = [s['path'] for s in states.values()]
-        package = _pipeline_ns.compile_slide_irs(paths, directory / (label + '_compile'))
+        package = compile_slide_irs(paths, directory / (label + '_compile'))
         ledger[phase + '_renders'] += 1
-        pictures, method = _pipeline_ns._render_deck_with_provenance(
+        pictures, method = _render_deck_with_provenance(
             package['pptx'], paths, directory / (label + '_render'), package['previews']
         )
         return (package, pictures, method), read_package(package, pictures, method)
@@ -288,7 +294,7 @@ def _calibrate_office_text(
             page = pages[idx - 1]
             if max_office_renders is not None and 'blueprint' in page.get('measured', {}):
                 image, lines, _ = state['frame']
-                gate = _pipeline_ns.evaluate_regional_gate(
+                gate = evaluate_regional_gate(
                     page['source_rgb'],
                     image,
                     page['measured'],
@@ -314,40 +320,10 @@ def _calibrate_office_text(
     ledger['office_calibration_rounds'] = []
     remember(initial, best)
     fallback, second_spacing, proposals, peer_groups = {}, {}, {}, {}
-    for i, page in zip(indexes, pages):
-        if eligible_pages is not None and i not in eligible_pages:
-            proposals[i] = {}
-            fallback[i], second_spacing[i], peer_groups[i] = {}, set(), []
-            continue
-        ir = best[i]['ir']
-        image, layout, _ = frames[i]
-        args = page['source_rgb'], image, ir, layout
-        font = propose_text_calibration(*args)
-        tables = propose_table_calibration(*args, fit_spacing=fit_spacing)
-        spacing = propose_text_spacing(*args) if fit_spacing else {}
-        original = {n['id']: n for n in ir['nodes']}
-        for key in center_locked_text_ids(page.get('measured', {})):
-            spacing.pop(key, None)
-            if key in font:
-                font[key]['bbox'] = list(original[key]['bbox'])
-                if font[key] == original[key]:
-                    del font[key]
-        severe = {
-            key for key, n in font.items() if max(abs(n['bbox'][j] - original[key]['bbox'][j]) for j in (0, 1)) > 8
-        }
-        measured = page.get('measured', {})
-        peers = measured.get('font_peer_groups')
-        if peers is None and measured.get('blueprint'):
-            peers = _style_measure_mod._font_peer_groups(measured['blueprint'], measured.get('parent_of', {}), ir['nodes'])
-        peers = peer_groups[i] = peers or []
-        lock_office_peer_sizes(font, ir, peers, measured.get('_locked_fields') or {})
-        for group in peers:
-            for key in group:
-                spacing.pop(key, None)
-        fallback[i] = font
-        second_spacing[i] = severe
-        proposals[i] = {k: (n, 'font') for k, n in {**font, **tables}.items()}
-        proposals[i].update({k: (n, 'spacing') for k, n in spacing.items() if k not in severe})
+    _propose_page_calibrations(
+        indexes, pages, eligible_pages, proposals, fallback, second_spacing, peer_groups, best, frames,
+        fit_spacing,
+    )
 
     last = None
     pending = {}
@@ -394,7 +370,7 @@ def _calibrate_office_text(
                     rejected_pages.add(i)
                 continue
             replacements = {k: v[0] for k, v in updates.items()}
-            rejected = _pipeline_ns._verify_calibrated_text(
+            rejected = _verify_calibrated_text(
                 {**page, 'ir': best[i]['ir']}, previous, image, replacements, previous_lines, lines
             )
             if not improves(score, previous_score) and not rejected:
@@ -503,10 +479,50 @@ def _sync_calibrated_ir_to_measured(page: dict) -> None:
             if field in node:
                 target[field] = copy.deepcopy(node[field])
         measured.setdefault('_locked_fields', {}).setdefault(node['id'], set()).update({'bbox', 'size_pt'})
-    measured['text_styles'] = _style_measure_mod._sync_text_styles_dict(measured.get('text_nodes', []))
+    measured['text_styles'] = _sync_text_styles_dict(measured.get('text_nodes', []))
     original_measured.update(measured)
     page['pass1_state']['ir'] = copy.deepcopy(page['ir'])
     page['pass1_state']['measured'] = clone_measured_state(measured)
     page['ir_path'] = page['work_dir'] / 'slideir.json'
     write(page['ir_path'], page['ir'])
     write(page['work_dir'] / 'pass1' / 'slideir.json', page['ir'])
+
+
+def _propose_page_calibrations(
+    indexes, pages, eligible_pages, proposals, fallback, second_spacing, peer_groups, best, frames,
+    fit_spacing,
+):
+    for i, page in zip(indexes, pages):
+        if eligible_pages is not None and i not in eligible_pages:
+            proposals[i] = {}
+            fallback[i], second_spacing[i], peer_groups[i] = {}, set(), []
+            continue
+        ir = best[i]['ir']
+        image, layout, _ = frames[i]
+        args = page['source_rgb'], image, ir, layout
+        font = propose_text_calibration(*args)
+        tables = propose_table_calibration(*args, fit_spacing=fit_spacing)
+        spacing = propose_text_spacing(*args) if fit_spacing else {}
+        original = {n['id']: n for n in ir['nodes']}
+        for key in center_locked_text_ids(page.get('measured', {})):
+            spacing.pop(key, None)
+            if key in font:
+                font[key]['bbox'] = list(original[key]['bbox'])
+                if font[key] == original[key]:
+                    del font[key]
+        severe = {
+            key for key, n in font.items() if max(abs(n['bbox'][j] - original[key]['bbox'][j]) for j in (0, 1)) > 8
+        }
+        measured = page.get('measured', {})
+        peers = measured.get('font_peer_groups')
+        if peers is None and measured.get('blueprint'):
+            peers = _font_peer_groups(measured['blueprint'], measured.get('parent_of', {}), ir['nodes'])
+        peers = peer_groups[i] = peers or []
+        lock_office_peer_sizes(font, ir, peers, measured.get('_locked_fields') or {})
+        for group in peers:
+            for key in group:
+                spacing.pop(key, None)
+        fallback[i] = font
+        second_spacing[i] = severe
+        proposals[i] = {k: (n, 'font') for k, n in {**font, **tables}.items()}
+        proposals[i].update({k: (n, 'spacing') for k, n in spacing.items() if k not in severe})

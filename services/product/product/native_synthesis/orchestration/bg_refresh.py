@@ -1,5 +1,19 @@
 """Native reconstruction: bg refresh."""
 from __future__ import annotations
+from ...materialize import digest
+from ..contracts import AssetBundle
+from ..contracts import CVAnchorPack
+from ..contracts import NativeSlideBlueprint
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import rgb_to_lab
+from ..core.state import clone_measured_state
+from ..core.state import normalize_asset_bundle
+from ..style_layout.decorations import measure_decoration
+from ..style_layout.scenery_and_runs import _preserved_scenery_shells
+from ..style_layout.typography_primitives import _build_fg_ink_mask
+from .stage_adapters import _extracted_source_boxes
+from .stage_adapters import _run_stage3_clean_canvas
+from .stage_adapters import _run_stage6_synthesize_ir
 
 import copy
 import math
@@ -11,22 +25,21 @@ import numpy as np
 from PIL import Image
 
 
-from .. import pipeline as _pipe_ns
 
 
 def _compute_foreground_footprint(
     src_rgb: np.ndarray,
     measured: dict,
-    asset_bundle: _pipe_ns.AssetBundle | None = None,
+    asset_bundle: AssetBundle | None = None,
 ) -> np.ndarray:
     """Compute boolean foreground erase footprint mask `(H, W)` for `delta_erase` calculation."""
     h, w = src_rgb.shape[:2]
     fp = np.zeros((h, w), dtype=bool)
-    bp: _pipe_ns.NativeSlideBlueprint = measured['blueprint']
-    bundle = _pipe_ns.normalize_asset_bundle(asset_bundle, measured)
+    bp: NativeSlideBlueprint = measured['blueprint']
+    bundle = normalize_asset_bundle(asset_bundle, measured)
     sup_s = set(bundle.suppressed_shape_ids) | set(bundle.preserved_shell_shape_ids)
     sup_t = set(bundle.suppressed_text_ids)
-    src_bbs = _pipe_ns._extracted_source_boxes(measured, bundle)
+    src_bbs = _extracted_source_boxes(measured, bundle)
 
     def _add(box: list[float], pad: int) -> None:
         x0 = max(0, int(math.floor(float(box[0]))) - pad)
@@ -78,10 +91,10 @@ def _compute_foreground_footprint(
 def refresh_clean_background_incremental(
     src_rgb: np.ndarray,
     pass1_measured: dict,
-    pass1_bundle: _pipe_ns.AssetBundle,
+    pass1_bundle: AssetBundle,
     pass1_bg_result: dict,
     cand_measured: dict,
-    cand_bundle: _pipe_ns.AssetBundle,
+    cand_bundle: AssetBundle,
     ocr_lines: list[dict],
     wdir: Path,
     *,
@@ -89,7 +102,7 @@ def refresh_clean_background_incremental(
     layer_dir: str | Path | None = None,
     layerd_prefixes=None,
     lama_client=None,
-    anchor_pack: _pipe_ns.CVAnchorPack | None = None,
+    anchor_pack: CVAnchorPack | None = None,
     masks: dict[str, np.ndarray] | None = None,
     rel_out_path: str = 'pass2_cand/bg-clean.png',
 ) -> tuple[dict, dict]:
@@ -106,8 +119,8 @@ def refresh_clean_background_incremental(
             'sha256': None,
         }, {'refreshed': False, 'delta_pixels': 0}
 
-    old_fp = _pipe_ns._compute_foreground_footprint(src_rgb, pass1_measured, pass1_bundle)
-    new_fp = _pipe_ns._compute_foreground_footprint(src_rgb, cand_measured, cand_bundle)
+    old_fp = _compute_foreground_footprint(src_rgb, pass1_measured, pass1_bundle)
+    new_fp = _compute_foreground_footprint(src_rgb, cand_measured, cand_bundle)
     newly_erased = new_fp & (~old_fp)
     uncovered = old_fp & (~new_fp)
     delta_mask = newly_erased | uncovered
@@ -141,14 +154,14 @@ def refresh_clean_background_incremental(
         return {
             **pass1_bg_result,
             'asset_path': rel_out_path,
-            'sha256': _pipe_ns.digest(dst),
+            'sha256': digest(dst),
         }, {'refreshed': False, 'delta_pixels': 0}
 
     # Build extra erase mask covering newly erased regions + any exposed source foreground CCs near shrunk/moved items
     extra_erase = newly_erased.copy()
     if uncovered.any() and p1_file is not None and p1_file.is_file():
         p1_bg_rgb = np.asarray(Image.open(p1_file).convert('RGB'))
-        de_rem = _pipe_ns.delta_e_cie2000(_pipe_ns.rgb_to_lab(src_rgb), _pipe_ns.rgb_to_lab(p1_bg_rgb))
+        de_rem = delta_e_cie2000(rgb_to_lab(src_rgb), rgb_to_lab(p1_bg_rgb))
         # Exposed source remnants around uncovered perimeter that still linger in pass1_bg_rgb
         dil_unc = cv2.dilate(uncovered.astype(np.uint8), np.ones((21, 21), np.uint8)) > 0
         static_m = (masks or {}).get('static_master_mask')
@@ -156,7 +169,7 @@ def refresh_clean_background_incremental(
         # Re-inpaint newly erased + uncovered neighborhood cleanly
         extra_erase |= (dil_unc & (de_rem < 3.0) & rem_guard & new_fp)
 
-    fresh_bg = _pipe_ns._run_stage3_clean_canvas(
+    fresh_bg = _run_stage3_clean_canvas(
         src_rgb,
         cand_measured,
         ocr_lines,
@@ -192,7 +205,7 @@ def refresh_clean_background_incremental(
                 if restore_m.any():
                     out_arr[restore_m] = master_plate[restore_m]
             Image.fromarray(out_arr).save(cand_file)
-            fresh_bg['sha256'] = _pipe_ns.digest(cand_file)
+            fresh_bg['sha256'] = digest(cand_file)
 
     return fresh_bg, {'refreshed': True, 'delta_pixels': delta_px}
 
@@ -224,7 +237,7 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
                 or original.get('bbox') != asset.get('bbox')):
             continue
         path = wdir / original['path']
-        if path.is_file() and path.with_suffix('.svg').is_file() and _pipe_ns.digest(path) == original.get('sha256'):
+        if path.is_file() and path.with_suffix('.svg').is_file() and digest(path) == original.get('sha256'):
             state['asset_bundle'].assets[index] = copy.deepcopy(original)
     state['extracted_assets'] = copy.deepcopy(state['asset_bundle'].assets)
     refresh = set(measured.pop('_refresh_decorations', ()))
@@ -233,9 +246,9 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
     settled = surface.settled_mask.astype(bool) if valid_surface and isinstance(surface.settled_mask, np.ndarray) and surface.settled_mask.shape == page['source_rgb'].shape[:2] else np.zeros(page['source_rgb'].shape[:2], dtype=bool)
     if refresh:
         source = page['source_rgb']
-        ink = _pipe_ns._style_measure_mod._build_fg_ink_mask(
+        ink = _build_fg_ink_mask(
             source,
-            _pipe_ns.rgb_to_lab(source),
+            rgb_to_lab(source),
             measured['blueprint'],
             page.get('anchor_pack'),
             page.get('masks'),
@@ -247,7 +260,7 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
             ink = ink.astype(bool) & ~settled
         for shape in measured['blueprint'].shapes:
             if shape.id in refresh:
-                measured['decorations'][shape.id] = _pipe_ns._style_measure_mod.measure_decoration(
+                measured['decorations'][shape.id] = measure_decoration(
                     source, shape, measured['blueprint'], ink, measured['shape_styles'][shape.id]
                 )
     # Individually accepted groups can combine two separately budgeted selections.
@@ -257,15 +270,15 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
         shell_ink = (measured.get('masks') or {}).get('fg_ink_mask')
         if shell_ink is not None:
             shell_ink = shell_ink.astype(bool) & ~settled
-        bundle.preserved_shell_shape_ids = _pipe_ns._style_measure_mod._preserved_scenery_shells(
-            source, _pipe_ns.rgb_to_lab(source), measured['blueprint'], measured['parent_of'],
+        bundle.preserved_shell_shape_ids = _preserved_scenery_shells(
+            source, rgb_to_lab(source), measured['blueprint'], measured['parent_of'],
             measured['shape_styles'], measured.get('decorations', {}),
             shell_ink,
             eligible_ids=set(bundle.preserved_shell_shape_ids),
             content_source=page['source_rgb'],
         )
         measured['preserved_shell_shape_ids'] = list(bundle.preserved_shell_shape_ids)
-    bg, _ = _pipe_ns.refresh_clean_background_incremental(
+    bg, _ = refresh_clean_background_incremental(
         page['source_rgb'], base['measured'], base['asset_bundle'], base['bg_result'],
         state['measured'], state['asset_bundle'], ocr_lines, wdir,
         donor_paths=page['donor_paths'], layer_dir=page['layer_dir'], lama_client=page['lama_client'],
@@ -273,7 +286,7 @@ def _stage_verified_subset(page: dict, state: dict, iteration: int) -> None:
         anchor_pack=page['anchor_pack'], masks=page['masks'],
         rel_out_path=f'pass2_hybrid/{iteration}/bg-clean.png',
     )
-    ir, ir_path = _pipe_ns._run_stage6_synthesize_ir(
+    ir, ir_path = _run_stage6_synthesize_ir(
         source_path=page['source_path'], source_sha256=page['source_sha256'], image_size=page['image_size'],
         measured=state['measured'], bg_result=bg, asset_bundle=state['asset_bundle'],
         ocr_lines=ocr_lines, out_dir=wdir, ir_filename='slideir.json', layout_data=page.get('layout_data'),
@@ -286,6 +299,6 @@ def _restore_first_pass(page: dict) -> None:
     base = page['pass1_state']
     path = page['work_dir'] / 'slideir.json'
     shutil.copy2(base['ir_path'], path)
-    page.update(measured=_pipe_ns.clone_measured_state(base['measured']), asset_bundle=_pipe_ns.normalize_asset_bundle(base['asset_bundle']),
+    page.update(measured=clone_measured_state(base['measured']), asset_bundle=normalize_asset_bundle(base['asset_bundle']),
                 extracted_assets=copy.deepcopy(base['extracted_assets']), bg_result=copy.deepcopy(base['bg_result']),
                 ir=copy.deepcopy(base['ir']), ir_path=path)

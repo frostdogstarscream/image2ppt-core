@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 from ..core.suppression import resolve_effective_suppressed_text_ids
-from . import gate_checks as _helpers_gate_checks
+import product.native_synthesis.review.gate_checks as _helpers_gate_checks
 
 from ..core.lineage import EntityLineage
 
@@ -18,7 +18,6 @@ from ..contracts import AssetBundle, CropRefinementPatch, NativeSlideBlueprint, 
 
 import json  # noqa: E402
 
-from .. import regional_gate as _legacy_ns
 
 def _unpack_state(state: dict) -> tuple[dict, AssetBundle, dict | None, dict | None, Path | None]:
     measured = state['measured'] if 'measured' in state and isinstance(state['measured'], dict) else state
@@ -231,4 +230,6 @@ def build_disjoint_patch_groups(
                            'bbox': [float(x0), float(y0), float(x1 - x0), float(y1 - y0)]})
     return out_groups
 
-__all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]
+
+
+__all__ = [name for name in globals() if not name.startswith("__")]

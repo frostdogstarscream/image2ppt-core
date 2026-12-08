@@ -3,6 +3,7 @@ from __future__ import annotations
 from ..contracts import CVAnchorPack, NativeSlideBlueprint
 from ..core.geometry import inter_area as _inter_area
 from .color_lab import delta_e_cie2000, rgb_to_lab
+from collections.abc import Sequence
 import cv2
 import math
 import numpy as np
@@ -164,3 +165,13 @@ def sample_clean_surface_rgb_lab(
     pts_rgb = sub_rgb[geom_m].astype(np.float32) if geom_m.any() else sub_rgb.reshape(-1, 3).astype(np.float32)
     med_rgb = np.median(pts_rgb, axis=0)
     return med_rgb, rgb_to_lab(med_rgb), int(len(pts_rgb))
+
+
+def _mask_bbox(mask: np.ndarray, box: Sequence[float], pad: int = 0) -> None:
+    h, w = mask.shape[:2]
+    x0 = max(0, int(math.floor(float(box[0]))) - pad)
+    y0 = max(0, int(math.floor(float(box[1]))) - pad)
+    x1 = min(w, int(math.ceil(float(box[0]) + float(box[2]))) + pad)
+    y1 = min(h, int(math.ceil(float(box[1]) + float(box[3]))) + pad)
+    if x1 > x0 and y1 > y0:
+        mask[y0:y1, x0:x1] = True

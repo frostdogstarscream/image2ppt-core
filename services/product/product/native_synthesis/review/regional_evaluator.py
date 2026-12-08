@@ -1,8 +1,14 @@
 """Phase 5A deterministic regional quality gate & Phase 5C atomic disjoint PatchGroup rollback."""
 
 from __future__ import annotations
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import hex_to_rgb
+from ..core.color_lab import rgb_to_lab
+from ..emit.data_graphics import normalized_label, text_ownership
+from .gate_checks import _native_layout_conflicts
+from .gate_checks import _office_card_overflows
 from ..core.suppression import resolve_effective_suppressed_text_ids
-from . import gate_checks as _helpers_gate_checks
+import product.native_synthesis.review.gate_checks as _helpers_gate_checks
 
 from ..core.geometry import inter_area as _inter_area
 
@@ -32,13 +38,10 @@ from ...office_metrics import _node_bleed_margin_px
 
 from ...scorecard import inspect_pptx
 
-from ..data_graphics import normalized_label, text_ownership
 
 from ..contracts import AssetBundle, CVAnchorPack, FailingRegion, NativeSlideBlueprint, contains_pictograph
 
-from ..cv_anchors import delta_e_cie2000, hex_to_rgb, rgb_to_lab
 
-from .. import regional_gate as _legacy_ns
 
 _AUDIT_COUNTS = ('nogrp_lock', 'duplicate_backing', 'ghost_png', 'washed_out_asset',
                  'text_punch_hole', 'occluded_text')
@@ -146,7 +149,7 @@ def evaluate_regional_gate(
     pictograph_failures = 0
     source_rows = _helpers_gate_checks._source_text_rows(bp, pack) if office_text_lines else {}
     office_wrap_ids = []
-    card_overflows = _legacy_ns._office_card_overflows(solved_measured, office_text_lines, pack)
+    card_overflows = _office_card_overflows(solved_measured, office_text_lines, pack)
     ir_nodes_by_id = {str(n.get('id', '')): n for n in ((ir or {}).get('nodes') or [])}
     ev_info = _helpers_gate_checks._inspect_ir_and_assets_exploded_view(ir, bp, bundle, wdir)
     ev_info.setdefault('occluded_text_count', 0)
@@ -170,6 +173,140 @@ def evaluate_regional_gate(
         if a.asset_kind == 'photo' and a.id in ir_nodes_by_id
     }
 
+    pictograph_failures, polarity_failures = _evaluate_text_regions(
+        solved_measured, sup_texts, w, h, invalid_text, _emit_region, active, src_lab, glyph_mask,
+        office_text_lines, card_overflows, source_rows, office_wrap_ids, pictograph_failures, rnd_lab,
+        polarity_failures, photo_nodes_z, bp, ir_nodes_by_id,
+    )
+
+    if fg_ink_union is not None and fg_ink_union.shape == (h, w) and pictograph_failures == 0 and polarity_failures == 0:
+        glyph_mask |= cv2.dilate(fg_ink_union.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+
+    # 2. Asset Cutout Quality, Clipped Edges (`raw_cut_edge_px > 0`), Hollowed Slots & Icon-vs-Parent Contrast
+    bundle_by_id = {str(a['id']): a for a in bundle.assets if isinstance(a, dict) and 'id' in a}
+    svec_nodes = {
+        str(n['id'])[5:]: n
+        for n in ((ir or {}).get('nodes') or [])
+        if str(n.get('id', '')).startswith('svec-')
+    }
+    cut_edge_count = 0
+    missing_asset_count = 0
+    invisible_icon_count = 0
+    hollowed_icon_count = 0
+
+    missing_asset_count, cut_edge_count, hollowed_icon_count, invisible_icon_count = _evaluate_asset_regions(
+        bp, bundle_by_id, svec_nodes, missing_asset_count, _emit_region, w, h, src_lab, fg_ink_union,
+        cut_edge_count, src_rgb, hollowed_icon_count, parent_of, shape_styles, rnd_lab,
+        invisible_icon_count,
+    )
+
+    # 3. Object Bleed Windows (`office_metrics._node_bleed_margin_px`)
+    high_obj_error_count = 0
+    photo_boxes = [
+        _clip_xywh(bundle_by_id[a.id]['bbox'] if a.id in bundle_by_id and bundle_by_id[a.id].get('bbox') else a.bbox, w, h)
+        for a in bp.visual_assets
+        if a.asset_kind in ('photo', 'embedded_ui')
+    ]
+    photo_mask = np.zeros((h, w), dtype=bool)
+    for pb in photo_boxes:
+        photo_mask[int(pb[1]):min(h, int(math.ceil(pb[1] + pb[3]))), int(pb[0]):min(w, int(math.ceil(pb[0] + pb[2])))] = True
+
+    eval_nodes = list((ir or {}).get('nodes') or [])
+    high_obj_error_count, tile_failures = _evaluate_object_and_window_errors(
+        eval_nodes, bp, sup_shapes, shape_styles, bundle, w, h, glyph_mask, photo_mask, mae_map, de_map,
+        high_obj_error_count, photo_nodes_z, host_of, _emit_region, max_ch_diff,
+    )
+
+    # 5. Sibling `IoA > 0.08` Overlaps
+    sibling_overlaps = _helpers_gate_checks.compute_sibling_overlaps(solved_measured, bundle, ir=ir)
+    for ov in sibling_overlaps:
+        _emit_region(ov['bbox'], [ov['kind']], ov['ids'])
+
+    # 6. Unmatched Non-Intrinsic OCR Lines
+    unmatched_ocr_ids: list[str] = sorted(invalid_text)
+    _evaluate_ocr_coverage(
+        pack, bp, active, sup_texts, invalid_text, solved_measured, owners, unmatched_ocr_ids,
+        _emit_region,
+    )
+
+    # 7. `exploded_view` & Sliver Checks (`inspect_pptx` + IR/PNG direct check)
+    layout = _native_layout_conflicts(solved_measured, ir, office_text_lines)
+    ev_info.update(layout)
+    for pair in layout['text_on_text_overlap_pairs']:
+        _emit_region((ir_nodes_by_id.get(pair[0]) or {}).get('bbox', [0, 0, 120, 48]), ['text_on_text_overlap'], pair)
+    for name in layout['severe_card_overflow_names']:
+        _emit_region((ir_nodes_by_id.get(name) or {}).get('bbox', [0, 0, 120, 48]), ['severe_card_overflow'], [name])
+
+    for defect in _AUDIT_COUNTS:
+        trigger = defect if defect == 'duplicate_backing' else 'exploded_view_' + defect
+        names = ev_info.get(defect + '_names', [])
+        for name in names:
+            node = ir_nodes_by_id.get(name) or bundle_by_id.get(name) or {}
+            _emit_region(node.get('bbox') or [0, 0, 64, 64], [trigger], [name])
+        if ev_info[defect + '_count'] and not names:
+            _emit_region([0, 0, w, h], [trigger], [])
+    for sid in ev_info['sliver_ids']:
+        n_s = ir_nodes_by_id.get(sid) or bundle_by_id.get(sid)
+        _emit_region((n_s or {}).get('bbox') or [0, 0, 32, 32], ['exploded_view_sliver'], [sid])
+
+    # Consolidate heavily overlapping `raw_regions` (`IoU >= 0.55` or identical object_ids)
+    merged_regions: list[FailingRegion] = []
+    for reg in raw_regions:
+        placed = False
+        for m in merged_regions:
+            same_single_obj = bool(reg.object_ids and reg.object_ids == m.object_ids and 'high_tile_visual_error' not in reg.triggers)
+            if same_single_obj or _iou(reg.bbox, m.bbox) >= 0.55:
+                ux0 = min(m.bbox[0], reg.bbox[0])
+                uy0 = min(m.bbox[1], reg.bbox[1])
+                ux1 = max(m.bbox[0] + m.bbox[2], reg.bbox[0] + reg.bbox[2])
+                uy1 = max(m.bbox[1] + m.bbox[3], reg.bbox[1] + reg.bbox[3])
+                m.bbox = _clip_xywh([ux0, uy0, ux1 - ux0, uy1 - uy0], w, h)
+                m.triggers = list(dict.fromkeys([*m.triggers, *reg.triggers]))
+                m.object_ids = list(dict.fromkeys([*m.object_ids, *reg.object_ids]))
+                m.mae = round(max(m.mae, reg.mae), 3)
+                m.de2000_p95 = round(max(m.de2000_p95, reg.de2000_p95), 3)
+                placed = True
+                break
+        if not placed:
+            merged_regions.append(reg.model_copy(deep=True))
+
+    merged_regions.sort(key=lambda r: (-r.mae, -r.de2000_p95, r.bbox[1], r.bbox[0]))
+    for idx_r, r in enumerate(merged_regions, 1):
+        r.region_id = f'reg-{idx_r:03d}'
+
+    checks = {
+        'inspect_pptx_error': ev_info.get('inspect_pptx_error'),
+        'global_mae': round(global_mae, 3),
+        'high_object_error_count': high_obj_error_count,
+        'high_tile_error_count': tile_failures,
+        'contrast_polarity_failures': polarity_failures,
+        'extra_rendered_line_ids': office_wrap_ids,
+        'text_outside_card_px': card_overflows,
+        'hallucinated_pictograph_count': pictograph_failures,
+        'raw_cut_edge_count': cut_edge_count,
+        'missing_asset_count': missing_asset_count,
+        'invisible_icon_count': invisible_icon_count,
+        'hollowed_icon_count': hollowed_icon_count,
+        'sibling_overlap_count': len(sibling_overlaps),
+        'unmatched_ocr_count': len(unmatched_ocr_ids),
+        'unmatched_ocr_ids': unmatched_ocr_ids,
+        'exploded_view': ev_info,
+    }
+    return {
+        'verdict': 'PASS' if not merged_regions else 'REVISE',
+        'failing_regions': merged_regions,
+        'global_mae': round(global_mae, 3),
+        'checks': checks,
+    }
+
+
+
+
+def _evaluate_text_regions(
+    solved_measured, sup_texts, w, h, invalid_text, _emit_region, active, src_lab, glyph_mask,
+    office_text_lines, card_overflows, source_rows, office_wrap_ids, pictograph_failures, rnd_lab,
+    polarity_failures, photo_nodes_z, bp, ir_nodes_by_id,
+):
     for tn in (solved_measured.get('text_nodes') or []):
         tid = str(tn['id'])
         if tid in sup_texts:
@@ -222,22 +359,14 @@ def evaluate_regional_gate(
             k5 = np.ones((5, 5), np.uint8)
             for region, strokes in glyph_regions:
                 glyph_mask[region] |= cv2.dilate(strokes.astype(np.uint8), k5) > 0
+    return pictograph_failures, polarity_failures
 
-    if fg_ink_union is not None and fg_ink_union.shape == (h, w) and pictograph_failures == 0 and polarity_failures == 0:
-        glyph_mask |= cv2.dilate(fg_ink_union.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
 
-    # 2. Asset Cutout Quality, Clipped Edges (`raw_cut_edge_px > 0`), Hollowed Slots & Icon-vs-Parent Contrast
-    bundle_by_id = {str(a['id']): a for a in bundle.assets if isinstance(a, dict) and 'id' in a}
-    svec_nodes = {
-        str(n['id'])[5:]: n
-        for n in ((ir or {}).get('nodes') or [])
-        if str(n.get('id', '')).startswith('svec-')
-    }
-    cut_edge_count = 0
-    missing_asset_count = 0
-    invisible_icon_count = 0
-    hollowed_icon_count = 0
-
+def _evaluate_asset_regions(
+    bp, bundle_by_id, svec_nodes, missing_asset_count, _emit_region, w, h, src_lab, fg_ink_union,
+    cut_edge_count, src_rgb, hollowed_icon_count, parent_of, shape_styles, rnd_lab,
+    invisible_icon_count,
+):
     for va in bp.visual_assets:
         a_rec = bundle_by_id.get(va.id)
         svec_node = svec_nodes.get(va.id)
@@ -309,19 +438,13 @@ def evaluate_regional_gate(
         if a_trigs:
             oid_list = [va.id] + ([f'svec-{va.id}'] if svec_node is not None else [])
             _emit_region(cur_bb, a_trigs, oid_list)
+    return missing_asset_count, cut_edge_count, hollowed_icon_count, invisible_icon_count
 
-    # 3. Object Bleed Windows (`office_metrics._node_bleed_margin_px`)
-    high_obj_error_count = 0
-    photo_boxes = [
-        _clip_xywh(bundle_by_id[a.id]['bbox'] if a.id in bundle_by_id and bundle_by_id[a.id].get('bbox') else a.bbox, w, h)
-        for a in bp.visual_assets
-        if a.asset_kind in ('photo', 'embedded_ui')
-    ]
-    photo_mask = np.zeros((h, w), dtype=bool)
-    for pb in photo_boxes:
-        photo_mask[int(pb[1]):min(h, int(math.ceil(pb[1] + pb[3]))), int(pb[0]):min(w, int(math.ceil(pb[0] + pb[2])))] = True
 
-    eval_nodes = list((ir or {}).get('nodes') or [])
+def _evaluate_object_and_window_errors(
+    eval_nodes, bp, sup_shapes, shape_styles, bundle, w, h, glyph_mask, photo_mask, mae_map, de_map,
+    high_obj_error_count, photo_nodes_z, host_of, _emit_region, max_ch_diff,
+):
     if not eval_nodes:
         for s in bp.shapes:
             if s.id not in sup_shapes:
@@ -395,14 +518,13 @@ def evaluate_regional_gate(
                 t_box = [float(tx), float(ty), float(tx1 - tx), float(ty1 - ty)]
                 ov_ids = [oid for oid, ob in all_obj_boxes if oid and _inter_area(t_box, ob) > 0.0]
                 _emit_region(t_box, ['high_tile_visual_error'], ov_ids, mae_val=t_mae, de_val=t_de95)
+    return high_obj_error_count, tile_failures
 
-    # 5. Sibling `IoA > 0.08` Overlaps
-    sibling_overlaps = _helpers_gate_checks.compute_sibling_overlaps(solved_measured, bundle, ir=ir)
-    for ov in sibling_overlaps:
-        _emit_region(ov['bbox'], [ov['kind']], ov['ids'])
 
-    # 6. Unmatched Non-Intrinsic OCR Lines
-    unmatched_ocr_ids: list[str] = sorted(invalid_text)
+def _evaluate_ocr_coverage(
+    pack, bp, active, sup_texts, invalid_text, solved_measured, owners, unmatched_ocr_ids,
+    _emit_region,
+):
     if pack is not None and pack.ocr_lines:
         ui_and_logo_boxes = [
             a.bbox for a in bp.visual_assets
@@ -453,74 +575,4 @@ def evaluate_regional_gate(
                 unmatched_ocr_ids.append(ln.id)
                 _emit_region(lbb, ['unmatched_ocr'], [ln.id])
 
-    # 7. `exploded_view` & Sliver Checks (`inspect_pptx` + IR/PNG direct check)
-    layout = _legacy_ns._native_layout_conflicts(solved_measured, ir, office_text_lines)
-    ev_info.update(layout)
-    for pair in layout['text_on_text_overlap_pairs']:
-        _emit_region((ir_nodes_by_id.get(pair[0]) or {}).get('bbox', [0, 0, 120, 48]), ['text_on_text_overlap'], pair)
-    for name in layout['severe_card_overflow_names']:
-        _emit_region((ir_nodes_by_id.get(name) or {}).get('bbox', [0, 0, 120, 48]), ['severe_card_overflow'], [name])
-
-    for defect in _AUDIT_COUNTS:
-        trigger = defect if defect == 'duplicate_backing' else 'exploded_view_' + defect
-        names = ev_info.get(defect + '_names', [])
-        for name in names:
-            node = ir_nodes_by_id.get(name) or bundle_by_id.get(name) or {}
-            _emit_region(node.get('bbox') or [0, 0, 64, 64], [trigger], [name])
-        if ev_info[defect + '_count'] and not names:
-            _emit_region([0, 0, w, h], [trigger], [])
-    for sid in ev_info['sliver_ids']:
-        n_s = ir_nodes_by_id.get(sid) or bundle_by_id.get(sid)
-        _emit_region((n_s or {}).get('bbox') or [0, 0, 32, 32], ['exploded_view_sliver'], [sid])
-
-    # Consolidate heavily overlapping `raw_regions` (`IoU >= 0.55` or identical object_ids)
-    merged_regions: list[FailingRegion] = []
-    for reg in raw_regions:
-        placed = False
-        for m in merged_regions:
-            same_single_obj = bool(reg.object_ids and reg.object_ids == m.object_ids and 'high_tile_visual_error' not in reg.triggers)
-            if same_single_obj or _iou(reg.bbox, m.bbox) >= 0.55:
-                ux0 = min(m.bbox[0], reg.bbox[0])
-                uy0 = min(m.bbox[1], reg.bbox[1])
-                ux1 = max(m.bbox[0] + m.bbox[2], reg.bbox[0] + reg.bbox[2])
-                uy1 = max(m.bbox[1] + m.bbox[3], reg.bbox[1] + reg.bbox[3])
-                m.bbox = _clip_xywh([ux0, uy0, ux1 - ux0, uy1 - uy0], w, h)
-                m.triggers = list(dict.fromkeys([*m.triggers, *reg.triggers]))
-                m.object_ids = list(dict.fromkeys([*m.object_ids, *reg.object_ids]))
-                m.mae = round(max(m.mae, reg.mae), 3)
-                m.de2000_p95 = round(max(m.de2000_p95, reg.de2000_p95), 3)
-                placed = True
-                break
-        if not placed:
-            merged_regions.append(reg.model_copy(deep=True))
-
-    merged_regions.sort(key=lambda r: (-r.mae, -r.de2000_p95, r.bbox[1], r.bbox[0]))
-    for idx_r, r in enumerate(merged_regions, 1):
-        r.region_id = f'reg-{idx_r:03d}'
-
-    checks = {
-        'inspect_pptx_error': ev_info.get('inspect_pptx_error'),
-        'global_mae': round(global_mae, 3),
-        'high_object_error_count': high_obj_error_count,
-        'high_tile_error_count': tile_failures,
-        'contrast_polarity_failures': polarity_failures,
-        'extra_rendered_line_ids': office_wrap_ids,
-        'text_outside_card_px': card_overflows,
-        'hallucinated_pictograph_count': pictograph_failures,
-        'raw_cut_edge_count': cut_edge_count,
-        'missing_asset_count': missing_asset_count,
-        'invisible_icon_count': invisible_icon_count,
-        'hollowed_icon_count': hollowed_icon_count,
-        'sibling_overlap_count': len(sibling_overlaps),
-        'unmatched_ocr_count': len(unmatched_ocr_ids),
-        'unmatched_ocr_ids': unmatched_ocr_ids,
-        'exploded_view': ev_info,
-    }
-    return {
-        'verdict': 'PASS' if not merged_regions else 'REVISE',
-        'failing_regions': merged_regions,
-        'global_mae': round(global_mae, 3),
-        'checks': checks,
-    }
-
-__all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]
+__all__ = [name for name in globals() if not name.startswith("__")]

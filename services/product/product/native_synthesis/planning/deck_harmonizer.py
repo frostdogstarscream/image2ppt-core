@@ -1,4 +1,8 @@
 """Bounded remote planning and conservative, copy-only deck chrome consensus."""
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import hex_to_rgb
+from ..core.color_lab import rgb_to_lab
+from ..perception.canvas_field import matching_logo_bounds
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from ...config import current_config
@@ -9,7 +13,6 @@ from typing import Sequence
 import numpy as np
 
 from ..contracts import CVAnchorPack, NativeSlideBlueprint
-from ..cv_anchors import delta_e_cie2000, hex_to_rgb, matching_logo_bounds, rgb_to_lab
 
 
 def _vlm_concurrency():

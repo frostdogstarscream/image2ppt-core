@@ -2,6 +2,8 @@
 stroke-halo scenic text erase, and full source CC + radial drop-shadow footprint erase."""
 
 from __future__ import annotations
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import rgb_to_lab
 
 from collections.abc import Sequence
 
@@ -18,18 +20,9 @@ from PIL import Image
 
 from ..contracts import CVAnchorPack
 
-from ..cv_anchors import delta_e_cie2000, rgb_to_lab
 
-from .. import clean_canvas as _cc_ns
 
-def _mask_bbox(mask: np.ndarray, box: Sequence[float], pad: int = 0) -> None:
-    h, w = mask.shape[:2]
-    x0 = max(0, int(math.floor(float(box[0]))) - pad)
-    y0 = max(0, int(math.floor(float(box[1]))) - pad)
-    x1 = min(w, int(math.ceil(float(box[0]) + float(box[2]))) + pad)
-    y1 = min(h, int(math.ceil(float(box[1]) + float(box[3]))) + pad)
-    if x1 > x0 and y1 > y0:
-        mask[y0:y1, x0:x1] = True
+from ..core.ink_masks import _mask_bbox
 
 def _lookup_mask(
     key: str | None,
@@ -417,4 +410,6 @@ def _compute_scenic_text_halo_mask(
     out[local] = (fringe | halo) & allowed & np.isin(fringes, np.unique(fringes[strokes]))
     return out
 
-__all__ = [name for name in globals() if not name.startswith("__") and name != "_cc_ns"]
+
+
+__all__ = [name for name in globals() if not name.startswith("__")]

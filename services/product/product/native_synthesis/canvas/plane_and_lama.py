@@ -2,6 +2,8 @@
 stroke-halo scenic text erase, and full source CC + radial drop-shadow footprint erase."""
 
 from __future__ import annotations
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import rgb_to_lab
 
 from ..core.planar_fit import fit_planar_rgb, render_planar_rgb
 import math
@@ -10,9 +12,7 @@ import cv2
 
 import numpy as np
 
-from ..cv_anchors import delta_e_cie2000, rgb_to_lab
 
-from .. import clean_canvas as _cc_ns
 
 def _smooth_fill_components(
     work_rgb: np.ndarray,
@@ -336,4 +336,6 @@ def _fill_highlight_text_bands(work, remaining, forbidden, boxes):
             work[row, xs] = np.rint(lhs + t * (rhs - lhs)).astype(np.uint8)
             remaining[row, xs] = False
 
-__all__ = [name for name in globals() if not name.startswith("__") and name != "_cc_ns"]
+
+
+__all__ = [name for name in globals() if not name.startswith("__")]

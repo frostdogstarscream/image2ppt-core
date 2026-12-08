@@ -1,9 +1,14 @@
 """Phase 5A deterministic regional quality gate & Phase 5C atomic disjoint PatchGroup rollback."""
 
 from __future__ import annotations
+from ..assets.widget_solid_core import duplicate_badge_icons
+from ..core.color_lab import rgb_to_lab
+from ..emit.data_graphics import normalized_label, text_ownership
+from .gate_checks import _native_layout_conflicts
+from .gate_checks import _office_card_overflows
 from ..core.suppression import resolve_effective_suppressed_text_ids
-from . import gate_checks as _helpers_gate_checks
-from . import patch_groups as _helpers_patch_groups
+import product.native_synthesis.review.gate_checks as _helpers_gate_checks
+import product.native_synthesis.review.patch_groups as _helpers_patch_groups
 from ..core.lineage import EntityLineage
 
 from ..core.geometry import inter_area as _inter_area
@@ -28,13 +33,10 @@ from PIL import Image
 
 from ...scorecard import inspect_pptx
 
-from ..data_graphics import normalized_label, text_ownership
 
 from ..contracts import AssetBundle, CropRefinementPatch, NativeSlideBlueprint, RefinementPatch, contains_pictograph
 
-from ..cv_anchors import rgb_to_lab
 
-from .. import regional_gate as _legacy_ns
 
 def _merge_accepted_groups_into_state(
     pass1_state: dict,
@@ -56,62 +58,9 @@ def _merge_accepted_groups_into_state(
     s2_by_id = {s.id: s for s in bp2.shapes}
     new_shapes = []
     seen_sids: set[str] = set()
-    for s1 in bp1.shapes:
-        if s1.id in accepted_ids:
-            if s1.id in s2_by_id:
-                new_shapes.append(s2_by_id[s1.id].model_copy(deep=True))
-                seen_sids.add(s1.id)
-                if s1.id in (m2_orig.get('shape_styles') or {}):
-                    m_merged.setdefault('shape_styles', {})[s1.id] = copy.deepcopy(m2_orig['shape_styles'][s1.id])
-            else:
-                # Dropped in accepted group
-                m_merged.get('shape_styles', {}).pop(s1.id, None)
-                m_merged.get('parent_of', {}).pop(s1.id, None)
-                if 'host_of' in m_merged:
-                    m_merged['host_of'].pop(s1.id, None)
-        else:
-            new_shapes.append(s1.model_copy(deep=True))
-            seen_sids.add(s1.id)
-
-    for s2 in bp2.shapes:
-        if s2.id in accepted_ids and s2.id not in seen_sids:
-            new_shapes.append(s2.model_copy(deep=True))
-            seen_sids.add(s2.id)
-            if s2.id in (m2_orig.get('shape_styles') or {}):
-                m_merged.setdefault('shape_styles', {})[s2.id] = copy.deepcopy(m2_orig['shape_styles'][s2.id])
-    records = m_merged.setdefault('decorations', {})
-    for sid in accepted_ids:
-        records.pop(sid, None)
-        if sid in m2_orig.get('decorations', {}):
-            records[sid] = copy.deepcopy(m2_orig['decorations'][sid])
-    m_merged['_refresh_decorations'] = [
-        shape.id
-        for shape in new_shapes
-        if shape.role in ('card', 'subcard')
-        and any(
-            _inter_area(
-                [shape.bbox[0] - 52, shape.bbox[1] - 52, shape.bbox[2] + 104, shape.bbox[3] + 104],
-                [x, y, r - x, b - y],
-            )
-            for x, y, r, b in accepted_windows
-        )
-    ]
-    bp1.shapes = new_shapes
-
-    # 2. Merge text_blocks & text_nodes
-    tb2_by_id = {t.id: t for t in bp2.text_blocks}
-    new_tbs = []
-    seen_tids: set[str] = set()
-    for t1 in bp1.text_blocks:
-        if t1.id in accepted_ids:
-            if t1.id in tb2_by_id:
-                new_tbs.append(tb2_by_id[t1.id].model_copy(deep=True))
-                seen_tids.add(t1.id)
-            else:
-                m_merged.get('parent_of', {}).pop(t1.id, None)
-        else:
-            new_tbs.append(t1.model_copy(deep=True))
-            seen_tids.add(t1.id)
+    new_tbs, seen_tids = _merge_shape_and_text_specs(
+        bp1, accepted_ids, s2_by_id, new_shapes, seen_sids, m2_orig, m_merged, bp2, accepted_windows,
+    )
     for t2 in bp2.text_blocks:
         if t2.id in accepted_ids and t2.id not in seen_tids:
             new_tbs.append(t2.model_copy(deep=True))
@@ -173,7 +122,6 @@ def _merge_accepted_groups_into_state(
             merged_assets.append(_clone_asset_record(a2))
             seen_aids.add(aid)
 
-    from ..asset_cutout import duplicate_badge_icons
 
     duplicates = duplicate_badge_icons(merged_assets, bp1, preferred=accepted_ids)
     merged_assets = [a for a in merged_assets if a['id'] not in duplicates]
@@ -346,34 +294,9 @@ def verify_and_merge_patch_groups(
     pev1 = None
     pev2 = {}
     ev1 = _helpers_gate_checks._inspect_ir_and_assets_exploded_view(ir1, m1['blueprint'], b1, wdir1)
-    if (pass1_pptx_path is not None and pass2_pptx_path is not None
-            and Path(pass1_pptx_path).is_file() and Path(pass2_pptx_path).is_file()):
-        try:
-            pev1 = inspect_pptx(pass1_pptx_path, (w, h), slide=slide, source=src_rgb).get('exploded_view', {})
-        except Exception as exc:
-            ev1['inspect_pptx_error'] = str(exc)
-            pev1 = None
-    if pass2_pptx_path is not None and Path(pass2_pptx_path).is_file():
-        try:
-            sc2 = inspect_pptx(pass2_pptx_path, (w, h), slide=slide, source=src_rgb)
-            pev2 = sc2.get('exploded_view') or {}
-            ev2['duplicate_backing_names'] = pev2.get('duplicate_backing_names', [])
-            ev2['duplicate_backing_count'] = len(ev2['duplicate_backing_names'])
-            ev2['nogrp_lock_count'] = max(ev2['nogrp_lock_count'], int(pev2.get('nogrp_lock_count', 0)))
-            ev2['ghost_png_count'] = max(ev2['ghost_png_count'], int(pev2.get('ghost_png_count', 0)))
-            ev2['text_punch_hole_count'] = max(ev2['text_punch_hole_count'], int(pev2.get('text_punch_hole_count', 0)))
-            ev2['occluded_text_count'] = max(ev2['occluded_text_count'], int(pev2.get('occluded_text_count', 0)))
-            for gnm in pev2.get('ghost_png_names') or []:
-                if gnm not in ev2['ghost_png_names']:
-                    ev2['ghost_png_names'].append(gnm)
-            for pnm in pev2.get('text_punch_hole_names') or []:
-                if pnm not in ev2['text_punch_hole_names']:
-                    ev2['text_punch_hole_names'].append(pnm)
-            for onm in pev2.get('occluded_text_names') or []:
-                if onm not in ev2['occluded_text_names']:
-                    ev2['occluded_text_names'].append(onm)
-        except Exception as exc:
-            ev2['inspect_pptx_error'] = str(exc)
+    pev1, sc2, pev2 = _inspect_candidate_office_objects(
+        pass1_pptx_path, pass2_pptx_path, pev1, w, h, slide, src_rgb, ev1, sc2, pev2, ev2,
+    )
 
     src_lab = rgb_to_lab(src_rgb)
     r1_lab = rgb_to_lab(r1)
@@ -401,15 +324,15 @@ def verify_and_merge_patch_groups(
     source_rows = _helpers_gate_checks._source_text_rows(m1['blueprint'], m1.get('anchor_pack')) if layout1 and layout2 else {}
     layout_regressions = _helpers_gate_checks._office_text_regressions(active1, active2, layout1, layout2, source_rows)
     layout_regressions.update({tid: f'unmatched_ocr:{tid}' for tid in missing2})
-    before_layout = _legacy_ns._native_layout_conflicts(m1, ir1, layout1)
-    after_layout = _legacy_ns._native_layout_conflicts(m2, ir2, layout2)
+    before_layout = _native_layout_conflicts(m1, ir1, layout1)
+    after_layout = _native_layout_conflicts(m2, ir2, layout2)
     for pair in after_layout['text_on_text_overlap_pairs']:
         if pair not in before_layout['text_on_text_overlap_pairs']:
             for tid in pair:
                 layout_regressions[tid] = 'text_on_text_overlap'
-    before_frame_overflow = set(_legacy_ns._native_layout_conflicts(m1, ir1, None)['severe_card_overflow_names'])
+    before_frame_overflow = set(_native_layout_conflicts(m1, ir1, None)['severe_card_overflow_names'])
     frame_overflow_delta = (
-        set(_legacy_ns._native_layout_conflicts(m2, ir2, None)['severe_card_overflow_names'])
+        set(_native_layout_conflicts(m2, ir2, None)['severe_card_overflow_names'])
         - before_frame_overflow
     )
     frame_overflow_delta |= set(pev2.get('severe_card_overflow_names', ())) - (
@@ -417,8 +340,8 @@ def verify_and_merge_patch_groups(
     )
     for tid in (set(after_layout['severe_card_overflow_names']) - set(before_layout['severe_card_overflow_names'])) | frame_overflow_delta:
         layout_regressions[tid] = 'severe_card_overflow'
-    previous_spill = _legacy_ns._office_card_overflows(m1, layout1, m1.get('anchor_pack'))
-    for tid, spill in _legacy_ns._office_card_overflows(m2, layout2, m2.get('anchor_pack')).items():
+    previous_spill = _office_card_overflows(m1, layout1, m1.get('anchor_pack'))
+    for tid, spill in _office_card_overflows(m2, layout2, m2.get('anchor_pack')).items():
         if spill > previous_spill.get(tid, 0) + 1.0:
             layout_regressions[tid] = f'text_outside_card:{tid}({spill}px)'
     # A PNG and its native vector representation have the same source identity.
@@ -482,6 +405,148 @@ def verify_and_merge_patch_groups(
         (pev1 if pev1 is not None else ev1).get('duplicate_backing_names', ())
     )
 
+    _evaluate_patch_groups(
+        groups, w, h, layout1, layout2, before_errors, after_errors, m1, b1, ir1, m2, b2, ir2, ev2,
+        inventory2, inventory1, ir2_by_id, new_dup_backing, all_group_oids, tn2_by_id, lost_assets,
+        damaged_references, polarity_regressions, layout_regressions, tn1_by_id, missing2, owners1,
+        owners2, ev1, evaluated, accepted_groups, accepted_obj_ids, accepted_wins, rejected_groups,
+    )
+
+    if len(accepted_groups) == len(evaluated):
+        merged_state = {
+            'measured': clone_measured_state(m2),
+            'asset_bundle': b2,
+            'extracted_assets': [_clone_asset_record(a) for a in b2.assets],
+            'bg_result': copy.deepcopy(bg2),
+            'work_dir': wdir2 or wdir1,
+        }
+    elif not accepted_groups:
+        merged_state = {
+            'measured': clone_measured_state(m1),
+            'asset_bundle': b1,
+            'extracted_assets': [_clone_asset_record(a) for a in b1.assets],
+            'bg_result': copy.deepcopy(bg1),
+            'work_dir': wdir1,
+        }
+    else:
+        merged_state = _merge_accepted_groups_into_state(pass1_state, pass2_state, accepted_obj_ids, accepted_wins)
+
+    return {
+        'accepted_groups': accepted_groups,
+        'rejected_groups': rejected_groups,
+        'all_accepted': len(accepted_groups) == len(evaluated),
+        'any_accepted': len(accepted_groups) > 0,
+        'any_rejected': len(rejected_groups) > 0,
+        'merged_state': merged_state,
+        'patch_groups': evaluated,
+        'checks': {'inspect_pptx_error': [ev.get('inspect_pptx_error') for ev in (ev1, ev2) if ev.get('inspect_pptx_error')]},
+    }
+
+
+
+
+def _merge_shape_and_text_specs(
+    bp1, accepted_ids, s2_by_id, new_shapes, seen_sids, m2_orig, m_merged, bp2, accepted_windows,
+):
+    for s1 in bp1.shapes:
+        if s1.id in accepted_ids:
+            if s1.id in s2_by_id:
+                new_shapes.append(s2_by_id[s1.id].model_copy(deep=True))
+                seen_sids.add(s1.id)
+                if s1.id in (m2_orig.get('shape_styles') or {}):
+                    m_merged.setdefault('shape_styles', {})[s1.id] = copy.deepcopy(m2_orig['shape_styles'][s1.id])
+            else:
+                # Dropped in accepted group
+                m_merged.get('shape_styles', {}).pop(s1.id, None)
+                m_merged.get('parent_of', {}).pop(s1.id, None)
+                if 'host_of' in m_merged:
+                    m_merged['host_of'].pop(s1.id, None)
+        else:
+            new_shapes.append(s1.model_copy(deep=True))
+            seen_sids.add(s1.id)
+
+    for s2 in bp2.shapes:
+        if s2.id in accepted_ids and s2.id not in seen_sids:
+            new_shapes.append(s2.model_copy(deep=True))
+            seen_sids.add(s2.id)
+            if s2.id in (m2_orig.get('shape_styles') or {}):
+                m_merged.setdefault('shape_styles', {})[s2.id] = copy.deepcopy(m2_orig['shape_styles'][s2.id])
+    records = m_merged.setdefault('decorations', {})
+    for sid in accepted_ids:
+        records.pop(sid, None)
+        if sid in m2_orig.get('decorations', {}):
+            records[sid] = copy.deepcopy(m2_orig['decorations'][sid])
+    m_merged['_refresh_decorations'] = [
+        shape.id
+        for shape in new_shapes
+        if shape.role in ('card', 'subcard')
+        and any(
+            _inter_area(
+                [shape.bbox[0] - 52, shape.bbox[1] - 52, shape.bbox[2] + 104, shape.bbox[3] + 104],
+                [x, y, r - x, b - y],
+            )
+            for x, y, r, b in accepted_windows
+        )
+    ]
+    bp1.shapes = new_shapes
+
+    # 2. Merge text_blocks & text_nodes
+    tb2_by_id = {t.id: t for t in bp2.text_blocks}
+    new_tbs = []
+    seen_tids: set[str] = set()
+    for t1 in bp1.text_blocks:
+        if t1.id in accepted_ids:
+            if t1.id in tb2_by_id:
+                new_tbs.append(tb2_by_id[t1.id].model_copy(deep=True))
+                seen_tids.add(t1.id)
+            else:
+                m_merged.get('parent_of', {}).pop(t1.id, None)
+        else:
+            new_tbs.append(t1.model_copy(deep=True))
+            seen_tids.add(t1.id)
+    return new_tbs, seen_tids
+
+
+def _inspect_candidate_office_objects(
+    pass1_pptx_path, pass2_pptx_path, pev1, w, h, slide, src_rgb, ev1, sc2, pev2, ev2,
+):
+    if (pass1_pptx_path is not None and pass2_pptx_path is not None
+            and Path(pass1_pptx_path).is_file() and Path(pass2_pptx_path).is_file()):
+        try:
+            pev1 = inspect_pptx(pass1_pptx_path, (w, h), slide=slide, source=src_rgb).get('exploded_view', {})
+        except Exception as exc:
+            ev1['inspect_pptx_error'] = str(exc)
+            pev1 = None
+    if pass2_pptx_path is not None and Path(pass2_pptx_path).is_file():
+        try:
+            sc2 = inspect_pptx(pass2_pptx_path, (w, h), slide=slide, source=src_rgb)
+            pev2 = sc2.get('exploded_view') or {}
+            ev2['duplicate_backing_names'] = pev2.get('duplicate_backing_names', [])
+            ev2['duplicate_backing_count'] = len(ev2['duplicate_backing_names'])
+            ev2['nogrp_lock_count'] = max(ev2['nogrp_lock_count'], int(pev2.get('nogrp_lock_count', 0)))
+            ev2['ghost_png_count'] = max(ev2['ghost_png_count'], int(pev2.get('ghost_png_count', 0)))
+            ev2['text_punch_hole_count'] = max(ev2['text_punch_hole_count'], int(pev2.get('text_punch_hole_count', 0)))
+            ev2['occluded_text_count'] = max(ev2['occluded_text_count'], int(pev2.get('occluded_text_count', 0)))
+            for gnm in pev2.get('ghost_png_names') or []:
+                if gnm not in ev2['ghost_png_names']:
+                    ev2['ghost_png_names'].append(gnm)
+            for pnm in pev2.get('text_punch_hole_names') or []:
+                if pnm not in ev2['text_punch_hole_names']:
+                    ev2['text_punch_hole_names'].append(pnm)
+            for onm in pev2.get('occluded_text_names') or []:
+                if onm not in ev2['occluded_text_names']:
+                    ev2['occluded_text_names'].append(onm)
+        except Exception as exc:
+            ev2['inspect_pptx_error'] = str(exc)
+    return pev1, sc2, pev2
+
+
+def _evaluate_patch_groups(
+    groups, w, h, layout1, layout2, before_errors, after_errors, m1, b1, ir1, m2, b2, ir2, ev2,
+    inventory2, inventory1, ir2_by_id, new_dup_backing, all_group_oids, tn2_by_id, lost_assets,
+    damaged_references, polarity_regressions, layout_regressions, tn1_by_id, missing2, owners1,
+    owners2, ev1, evaluated, accepted_groups, accepted_obj_ids, accepted_wins, rejected_groups,
+):
     for g in groups:
         if 'window' in g and len(g['window']) == 4:
             wx0, wy0, wx1, wy1 = [int(v) for v in g['window']]
@@ -644,34 +709,4 @@ def verify_and_merge_patch_groups(
         else:
             rejected_groups.append(rec)
 
-    if len(accepted_groups) == len(evaluated):
-        merged_state = {
-            'measured': clone_measured_state(m2),
-            'asset_bundle': b2,
-            'extracted_assets': [_clone_asset_record(a) for a in b2.assets],
-            'bg_result': copy.deepcopy(bg2),
-            'work_dir': wdir2 or wdir1,
-        }
-    elif not accepted_groups:
-        merged_state = {
-            'measured': clone_measured_state(m1),
-            'asset_bundle': b1,
-            'extracted_assets': [_clone_asset_record(a) for a in b1.assets],
-            'bg_result': copy.deepcopy(bg1),
-            'work_dir': wdir1,
-        }
-    else:
-        merged_state = _merge_accepted_groups_into_state(pass1_state, pass2_state, accepted_obj_ids, accepted_wins)
-
-    return {
-        'accepted_groups': accepted_groups,
-        'rejected_groups': rejected_groups,
-        'all_accepted': len(accepted_groups) == len(evaluated),
-        'any_accepted': len(accepted_groups) > 0,
-        'any_rejected': len(rejected_groups) > 0,
-        'merged_state': merged_state,
-        'patch_groups': evaluated,
-        'checks': {'inspect_pptx_error': [ev.get('inspect_pptx_error') for ev in (ev1, ev2) if ev.get('inspect_pptx_error')]},
-    }
-
-__all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]
+__all__ = [name for name in globals() if not name.startswith("__")]

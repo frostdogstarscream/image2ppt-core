@@ -1,6 +1,7 @@
 """Stage 6 SlideIR 0.1 DAG-topological emitter synchronized with `scripts/ir.mjs` & `scripts/pptx_xml.py`."""
 
 from __future__ import annotations
+from ..core.suppression import _is_text_in_asset_cavity
 
 from ..core.geometry import clamp_canvas_bbox as _clamp_canvas_bbox
 
@@ -32,7 +33,6 @@ from ...materialize import digest, write
 
 from ..contracts import AssetBundle, NativeShapeSpec, NativeSlideBlueprint
 
-from ..asset_cutout import _is_text_in_asset_cavity
 
 _ADJ_GEOMETRIES = frozenset({
     'homePlate',
@@ -63,7 +63,6 @@ _VALID_PARAGRAPH_KEYS = frozenset({
 })
 
 
-from .. import synthesizer as _legacy_ns
 
 def _order_visible_text(nodes, groups, assets):
     """Sort nested groups as atomic blocks, keeping each group's leaves contiguous."""
@@ -322,4 +321,6 @@ def _stage_source(source: Path, expected_sha: str, directory: Path) -> Path:
         staged.unlink(missing_ok=True)
 
 
-__all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]
+
+
+__all__ = [name for name in globals() if not name.startswith("__")]

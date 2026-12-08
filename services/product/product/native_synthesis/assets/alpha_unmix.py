@@ -1,5 +1,7 @@
 """Foreground alpha recovery, padding, and cut-edge quality measurements."""
 from __future__ import annotations
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import rgb_to_lab
 from ..core.geometry import iou
 from PIL import Image
 from PIL import ImageDraw
@@ -7,10 +9,8 @@ from collections.abc import Sequence
 from ..core.geometry import inter_area as _inter_area_box
 from ..core.planar_fit import fit_planar_rgb, render_planar_rgb
 import cv2
-from ..cv_anchors import delta_e_cie2000
 import math
 import numpy as np
-from ..cv_anchors import rgb_to_lab
 
 
 def _is_multi_cjk_word(s: str) -> bool:

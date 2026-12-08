@@ -1,5 +1,12 @@
 """Style layout: typography fit."""
 from __future__ import annotations
+from .text_placement import (
+    _place_calibrated_text_box,
+)
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import delta_e_rgb
+from ..core.color_lab import rgb_to_lab
+from ..core.geometry import union_boxes as _union_boxes
 from .typography_primitives import _group_ocr_lines_into_rows, _is_numbered_list_item
 
 from ..contracts import NativeShapeSpec
@@ -13,9 +20,6 @@ from ..core.color_lab import rel_lum as _rel_lum
 from ..core.geometry import clip_box_preserve_extent as _clip_box
 from ..core.geometry import container_usable_chord_x as _container_usable_chord_x
 from ..core.geometry import inter_area as _inter
-from ..cv_anchors import delta_e_cie2000
-from ..cv_anchors import delta_e_rgb
-from ..cv_anchors import rgb_to_lab
 from collections.abc import Sequence
 from statistics import median
 import math
@@ -226,6 +230,100 @@ def _calibrate_text_block(
     raw_lines_txt: list[str] = []
     line_boxes: list[list[float]] = []
 
+    raw_lines_txt, line_boxes, orig_source_text, override_reasons, vert_accent_boxes, horz_accent_boxes, expanded_text, expanded_boxes = _resolve_text_lines(
+        text_locked, tb, raw_lines_txt, line_boxes, lines, ocr_by_id, accent_bar_shapes,
+    )
+    if len(expanded_text) > len(raw_lines_txt):
+        raw_lines_txt, line_boxes = expanded_text, expanded_boxes
+    bullet_lines = [_strip_bullet_prefix(t) for t in raw_lines_txt]
+    has_bullets = tb.is_bullet_list or tb.role == 'bullet_list' or sum(1 for _, b in bullet_lines if b) >= 2
+    graphical_list = has_bullets and gutter_icons and not any(b for _, b in bullet_lines)
+    if graphical_list or (not any(b for _, b in bullet_lines) and any(_is_numbered_list_item(t) for t, _ in bullet_lines)):
+        has_bullets = False
+
+    ink_box = _union_boxes([ln['bbox'] for ln in lines], w_img, h_img) if lines and not bbox_locked else tb.bbox
+    if preserved_shell:
+        enclosing_shape = None
+    is_single_line = len(raw_lines_txt) == 1 and not has_bullets
+
+    locked_sz = getattr(tb, 'size_pt', None) if size_locked else None
+    size_pt = round(float(locked_sz), 1) if locked_sz else _fit_size_pt(raw_lines_txt, line_boxes, is_single_line, tb.role,
+        enclosing_shape.bbox[3] if enclosing_shape else None)
+    bold = bool(tb.bold)
+    if 'bold' not in tb.model_fields_set and not bold_locked:
+        bold = tb.role in ('main_title', 'section_tag', 'card_title', 'pill_label', 'badge_symbol')
+    t_align = tb.align
+
+    # True composited ancestor surface & polarity-preserving ink measurement (ZERO #0F3A80 navy!)
+    bg_rgb = _composite_ancestor_bg_rgb(
+        source_rgb, fg_ink_mask, tb.bbox, tb.id, host_of, shape_by_id, shape_styles, photo_ids, theme.canvas_primary_hex
+    )
+    bg_rgb, fg_hex, bold, t_align = _sample_text_ink_color(
+        preserved_shell, enclosing_shape, ink_box, w_img, h_img, source_rgb, fg_ink_mask, bg_rgb,
+        color_locked, tb, src_lab, size_pt, bold, theme, bold_locked, align_locked, t_align,
+    )
+
+    fit_display_title = tb.role == 'main_title' and size_pt >= 72.0 and len(lines) == 1
+    fit_compact_label = len(line_boxes) >= 2 and tb.role in ('section_tag', 'pill_label', 'card_title')
+    size_pt, bx, by, bw, bh, tb_cx, max_em = _fit_display_text_size(
+        lines, size_locked, text_locked, fit_display_title, fit_compact_label, font_faces, ea_font,
+        bold, raw_lines_txt, line_boxes, w_img, h_img, source_rgb, fg_hex, size_pt, tb, preserved_shell,
+    )
+    est_text_w = PX_PER_PT * size_pt * max_em
+    want_w = max(bw, est_text_w + max(8.0, bw * 0.08)) if is_single_line else max(bw, est_text_w + 8.0)
+    if text_locked and not bbox_locked and is_single_line:
+        # When text was edited (e.g. stripped leading misread char), fit natural text width cleanly
+        want_w = max(24.0, est_text_w + 12.0)
+    pad_w = max(8.0, want_w - bw)
+
+    v_anchor = 'middle' if is_single_line else 'top'
+    new_x, new_y, new_w, new_h, bw, t_align, v_anchor, size_pt = _place_calibrated_text_box(
+        bbox_locked, bx, by, bw, bh, horz_accent_boxes, enclosing_shape, text_count_in_parent,
+        same_parent_peers, t_align, has_bullets, raw_lines_txt, align_locked, tb, v_anchor,
+        vert_accent_boxes, want_w, is_single_line, pad_w, w_img, sole_text_in_card, shape_by_id, tb_cx,
+        preserved_shell, ink_box, size_locked, est_text_w, size_pt, max_em,
+    )
+    gutter_icons = [b for b in gutter_icons if b[0] + b[2] <= bx + min(1.8 * b[2] + 24 * min(w_img, h_img) / 1080, .35 * bw)]
+    if graphical_list and gutter_icons and not bbox_locked:
+        start = max(new_x, max(b[0] + b[2] for b in gutter_icons) + 8)
+        new_w = max(12, new_w - (start - new_x))
+        new_x = start
+    if lines and not bbox_locked and new_w < .65 * ink_box[2]:
+        new_x, new_w = bx, bw
+    if re.search(r'__c[0-9]+$', tb.id) and not bbox_locked:
+        new_x, new_w = bx, bw
+    single_wrap = (
+        len(raw_lines_txt) > 1
+        or has_bullets
+        or (tb.role in ('body', 'subtitle') and (enclosing_shape is None or enclosing_shape.role not in ('dropdown_box', 'header_pill', 'banner', 'section_tag')))
+    )
+    if is_single_line and len(raw_lines_txt[0]) <= 24 and tb.role not in ('bullet_list',):
+        single_wrap = False
+    out: dict = {
+        'id': tb.id,
+        'bbox': _clip_box([new_x, new_y, new_w, new_h], w_img, h_img),
+        'source_text_bbox': _clip_box(ink_box, w_img, h_img),
+        '_surface_bg_rgb': list(bg_rgb),
+        'orig_bbox': _clip_box(tb.bbox, w_img, h_img),
+        'source_text': orig_source_text,
+        'explicit_text': str(tb.explicit_text or '').strip(),
+        'ocr_ids': list(tb.ocr_ids),
+        'font': {'latin': latin_font, 'ea': ea_font, 'size_pt': size_pt},
+        'bold': bold,
+        'color': fg_hex,
+        'align': t_align,
+        'wrap': single_wrap,
+        'insets': [0.0, 0.0, 0.0, 0.0],
+        'vertical_anchor': v_anchor,
+    }
+    source_pitch_pt = None
+    return _apply_paragraph_layout(
+        lines, line_boxes, text_locked, source_pitch_pt, has_bullets, bullet_lines, size_pt, theme,
+        fg_hex, bg_rgb, out, orig_source_text, override_reasons, latin_font, ea_font, tb, raw_lines_txt,
+    )
+
+
+def _resolve_text_lines(text_locked, tb, raw_lines_txt, line_boxes, lines, ocr_by_id, accent_bar_shapes):
     if text_locked and tb.explicit_text:
         for part in str(tb.explicit_text).splitlines():
             if part.strip():
@@ -292,32 +390,13 @@ def _calibrate_text_block(
         for index, row in enumerate(rows):
             expanded_text.append(row)
             expanded_boxes.append([x, y + index * 1.22 * ink_h, w, ink_h])
-    if len(expanded_text) > len(raw_lines_txt):
-        raw_lines_txt, line_boxes = expanded_text, expanded_boxes
-    bullet_lines = [_strip_bullet_prefix(t) for t in raw_lines_txt]
-    has_bullets = tb.is_bullet_list or tb.role == 'bullet_list' or sum(1 for _, b in bullet_lines if b) >= 2
-    graphical_list = has_bullets and gutter_icons and not any(b for _, b in bullet_lines)
-    if graphical_list or (not any(b for _, b in bullet_lines) and any(_is_numbered_list_item(t) for t, _ in bullet_lines)):
-        has_bullets = False
-    from ..blueprint import _union_boxes
+    return raw_lines_txt, line_boxes, orig_source_text, override_reasons, vert_accent_boxes, horz_accent_boxes, expanded_text, expanded_boxes
 
-    ink_box = _union_boxes([ln['bbox'] for ln in lines], w_img, h_img) if lines and not bbox_locked else tb.bbox
-    if preserved_shell:
-        enclosing_shape = None
-    is_single_line = len(raw_lines_txt) == 1 and not has_bullets
 
-    locked_sz = getattr(tb, 'size_pt', None) if size_locked else None
-    size_pt = round(float(locked_sz), 1) if locked_sz else _fit_size_pt(raw_lines_txt, line_boxes, is_single_line, tb.role,
-        enclosing_shape.bbox[3] if enclosing_shape else None)
-    bold = bool(tb.bold)
-    if 'bold' not in tb.model_fields_set and not bold_locked:
-        bold = tb.role in ('main_title', 'section_tag', 'card_title', 'pill_label', 'badge_symbol')
-    t_align = tb.align
-
-    # True composited ancestor surface & polarity-preserving ink measurement (ZERO #0F3A80 navy!)
-    bg_rgb = _composite_ancestor_bg_rgb(
-        source_rgb, fg_ink_mask, tb.bbox, tb.id, host_of, shape_by_id, shape_styles, photo_ids, theme.canvas_primary_hex
-    )
+def _sample_text_ink_color(
+    preserved_shell, enclosing_shape, ink_box, w_img, h_img, source_rgb, fg_ink_mask, bg_rgb,
+    color_locked, tb, src_lab, size_pt, bold, theme, bold_locked, align_locked, t_align,
+):
     if preserved_shell or enclosing_shape is None:
         x, y, ww, hh = map(round, _clip_box(ink_box, w_img, h_img))
         pixels = source_rgb[y : y + hh, x : x + ww]
@@ -387,9 +466,13 @@ def _calibrate_text_block(
             if not align_locked:
                 t_align = 'center'
         fg_hex = _hex(fg_rgb)
+    return bg_rgb, fg_hex, bold, t_align
 
-    fit_display_title = tb.role == 'main_title' and size_pt >= 72.0 and len(lines) == 1
-    fit_compact_label = len(line_boxes) >= 2 and tb.role in ('section_tag', 'pill_label', 'card_title')
+
+def _fit_display_text_size(
+    lines, size_locked, text_locked, fit_display_title, fit_compact_label, font_faces, ea_font,
+    bold, raw_lines_txt, line_boxes, w_img, h_img, source_rgb, fg_hex, size_pt, tb, preserved_shell,
+):
     if lines and not size_locked and not text_locked and (fit_display_title or fit_compact_label):
         # OCR boxes include padding. Measure the colored glyphs and compare
         # them with the same editable face, before sharing sizes across labels.
@@ -434,251 +517,13 @@ def _calibrate_text_block(
         ]
         if advances:
             size_pt = min(size_pt, round(float(np.median(advances)), 1))
-    est_text_w = PX_PER_PT * size_pt * max_em
-    want_w = max(bw, est_text_w + max(8.0, bw * 0.08)) if is_single_line else max(bw, est_text_w + 8.0)
-    if text_locked and not bbox_locked and is_single_line:
-        # When text was edited (e.g. stripped leading misread char), fit natural text width cleanly
-        want_w = max(24.0, est_text_w + 12.0)
-    pad_w = max(8.0, want_w - bw)
+    return size_pt, bx, by, bw, bh, tb_cx, max_em
 
-    v_anchor = 'middle' if is_single_line else 'top'
-    if bbox_locked:
-        new_x, new_y, new_w, new_h = bx, by, bw, bh
-    else:
-        new_x, new_y, new_w, new_h = bx, max(0.0, by - 2.0), bw, bh + 4.0
 
-        # Clear any overlapping horizontal underline accent bar
-        for hb in horz_accent_boxes:
-            if (min(bx + bw, hb[0] + hb[2]) - max(bx, hb[0])) >= 12.0 and _inter([bx, new_y, bw, new_h], hb) > 0.0:
-                hb_cy = hb[1] + hb[3] * 0.5
-                if (by + bh * 0.5) <= hb_cy:
-                    new_h = max(12.0, min(new_h, hb[1] - 3.0 - new_y))
-                else:
-                    ny_cand = hb[1] + hb[3] + 4.0
-                    new_h = max(12.0, (new_y + new_h) - ny_cand)
-                    new_y = ny_cand
-
-        if enclosing_shape is not None:
-            sx, sy, sw, sh = enclosing_shape.bbox
-            # Clamp ellipse vertical band away from extreme top/bottom curvature (`P05`)
-            if enclosing_shape.geometry == 'ellipse' and text_count_in_parent >= 2:
-                min_ey = sy + max(4.0, 0.10 * sh)
-                max_ey1 = sy + sh - max(4.0, 0.10 * sh)
-                if new_y + new_h > max_ey1:
-                    new_y = max(min_ey, max_ey1 - new_h)
-                    new_h = max(14.0, min(new_h, max_ey1 - new_y))
-                elif new_y < min_ey:
-                    new_y = min_ey
-
-            chord_x0, chord_x1 = _container_usable_chord_x(enclosing_shape, new_y, new_y + new_h, pad_x=8.0)
-
-            has_horz_peer = any(
-                (min(by + bh, pb[1] + pb[3]) - max(by, pb[1])) > 4.0
-                and (
-                    pb[0] + pb[2] < bx + 8.0
-                    or pb[0] > bx + bw - 8.0
-                    or (
-                        pb[2] <= 90.0
-                        and (
-                            (pb[0] <= bx + 36.0 and pb[0] + pb[2] < bx + bw - 36.0)
-                            or (pb[0] > bx + 36.0 and pb[0] + pb[2] >= bx + bw - 36.0)
-                        )
-                    )
-                )
-                for pb in same_parent_peers
-            )
-            pure_center_roles = ('circle_badge', 'header_pill', 'section_tag')
-            compact_center = enclosing_shape.role in ('card', 'subcard') and sh <= 200 and t_align == 'center'
-            short_label = not has_bullets and len(raw_lines_txt) <= 3
-            if (
-                text_count_in_parent == 1
-                and not same_parent_peers and short_label
-                and (enclosing_shape.role in pure_center_roles or compact_center)
-            ):
-                if not align_locked and not compact_center:
-                    t_align = _header_label_alignment(tb, enclosing_shape)
-                v_anchor = 'middle'
-                cx_in0, cx_in1 = _container_usable_chord_x(enclosing_shape, sy + 1.0, sy + sh - 1.0, pad_x=2.0)
-                new_x = max(cx_in0, bx) if t_align == 'left' else cx_in0
-                new_y = sy + 1.0
-                right_edge = min(cx_in1, bx + bw) if t_align == 'right' else cx_in1
-                new_w = max(12.0, right_edge - new_x)
-                new_h = max(12.0, sh - 2.0)
-            elif has_horz_peer or t_align != 'center':
-                vert_ov_peers = [pb for pb in same_parent_peers if (min(by + bh, pb[1] + pb[3]) - max(by, pb[1])) >= 4.0]
-                left_peers = [
-                    pb for pb in vert_ov_peers
-                    if not (pb[2] > 76.0 and pb[0] + pb[2] > bx + 0.42 * bw)
-                    and not (pb[2] <= 8.0 and bx + 20.0 < pb[0] < bx + bw - 20.0)
-                    and (
-                        (pb[0] + pb[2]) <= bx + min(36.0, 0.42 * bw)
-                        or (pb[2] <= 76.0 and pb[0] <= bx + 20.0 and (pb[0] + pb[2]) < bx + bw - 28.0)
-                    )
-                ]
-                right_peers = [
-                    pb for pb in vert_ov_peers
-                    if pb[0] >= bx + max(bw - 36.0, 0.58 * bw)
-                ]
-                min_x0 = chord_x0
-                if left_peers:
-                    min_x0 = max(min_x0, max(pb[0] + pb[2] for pb in left_peers) + 10.0)
-                for ab in vert_accent_boxes:
-                    if ab[0] <= bx + 20.0 and ab[0] + ab[2] >= bx - 32.0 and (min(by + bh, ab[1] + ab[3]) - max(by, ab[1])) >= 5.0:
-                        min_x0 = max(min_x0, ab[0] + ab[2] + 10.0)
-                max_x1 = chord_x1
-                if right_peers:
-                    max_x1 = min(max_x1, min(pb[0] for pb in right_peers) - 8.0)
-                new_x = max(bx, min_x0)
-                if new_x > max_x1 - 16.0:
-                    new_x = max(chord_x0, min_x0)
-                avail_w = max(16.0, max_x1 - new_x)
-                new_w = min(avail_w, max(min(bw, avail_w), min(want_w, avail_w)))
-                if (t_align == 'left' and enclosing_shape.role in ('card', 'subcard')
-                        and 56 <= sh <= 165 and text_count_in_parent == 1 and not same_parent_peers
-                        and not has_bullets and len(raw_lines_txt) <= 4):
-                    new_y, new_h, v_anchor = sy + 6.0, sh - 12.0, 'middle'
-                elif text_count_in_parent == 1 and is_single_line and enclosing_shape.role in ('banner', 'header_pill', 'dropdown_box', 'subcard', 'section_tag'):
-                    new_y = sy + 1.0
-                    new_h = max(14.0, sh - 2.0)
-                    v_anchor = 'middle'
-                    if not align_locked and enclosing_shape.role in ('banner', 'header_pill') and left_peers:
-                        t_align = 'left'
-                elif text_count_in_parent >= 2:
-                    pad_v = max(6.0, 0.10 * sh) if enclosing_shape.geometry == 'ellipse' else 2.0
-                    new_y = max(sy + pad_v, by - 2.0)
-                    new_h = min(sy + sh - new_y - pad_v, bh + 4.0)
-                    if new_h < 14.0:
-                        new_h = min(bh + 4.0, max(14.0, sh - 2.0 * pad_v))
-            else:
-                cx_in0, cx_in1 = _container_usable_chord_x(enclosing_shape, new_y, new_y + new_h, pad_x=4.0)
-                if bw <= (cx_in1 - cx_in0):
-                    new_x = cx_in0
-                    new_w = max(12.0, cx_in1 - cx_in0)
-                else:
-                    new_x = max(0.0, bx - pad_w * 0.5)
-                    new_w = min(float(w_img) - new_x, bw + pad_w)
-                if (
-                    text_count_in_parent == 1
-                    and is_single_line
-                    and (
-                        enclosing_shape.role in ('banner', 'header_pill', 'dropdown_box', 'section_tag', 'circle_badge')
-                        or (not same_parent_peers and enclosing_shape.role == 'subcard')
-                        or sole_text_in_card
-                    )
-                ):
-                    new_y = sy + 1.0
-                    new_h = max(14.0, sh - 2.0)
-                    v_anchor = 'middle'
-                elif sole_text_in_card:
-                    new_y = sy + 6.0
-                    new_h = max(20.0, sh - 12.0)
-                    v_anchor = 'middle'
-                elif text_count_in_parent >= 2:
-                    pad_v = max(6.0, 0.10 * sh) if enclosing_shape.geometry == 'ellipse' else 2.0
-                    new_y = max(sy + pad_v, by - 2.0)
-                    new_h = min(sy + sh - new_y - pad_v, bh + 4.0)
-                    if new_h < 14.0:
-                        new_h = min(bh + 4.0, max(14.0, sh - 2.0 * pad_v))
-        else:
-            # Unparented canvas text: enforce >= 10-14px clearance past any left vertical accent bar (NEVER reverted!)
-            min_x0 = 0.0
-            for ab in vert_accent_boxes:
-                ov_y = min(by + bh, ab[1] + ab[3]) - max(by, ab[1])
-                if ov_y >= 6.0 and ab[0] <= bx + 24.0 and (ab[0] + ab[2]) >= bx - 36.0:
-                    gap_b = 12.0 if tb.role == 'main_title' else 10.0
-                    min_x0 = max(min_x0, ab[0] + ab[2] + gap_b)
-            for pb in same_parent_peers:
-                ov_y = min(by + bh, pb[1] + pb[3]) - max(by, pb[1])
-                if ov_y >= 6.0 and (pb[0] + pb[2]) <= bx + 24.0 and (pb[0] + pb[2]) >= bx - 24.0 and pb[2] <= 72.0:
-                    min_x0 = max(min_x0, pb[0] + pb[2] + 8.0)
-
-            if t_align == 'center':
-                if min_x0 <= 0.0:
-                    new_x = max(0.0, bx - pad_w * 0.5)
-                    new_w = min(float(w_img) - new_x, bw + pad_w)
-                else:
-                    new_x = max(bx, min_x0)
-                    new_w = min(float(w_img) - new_x - 8.0, want_w)
-                if is_single_line and tb.role in ('main_title', 'subtitle', 'footer'):
-                    ornaments = [s.bbox for s in shape_by_id.values()
-                                 if s.role in ('accent_bar', 'divider_line') and s.parent_id is None
-                                 and s.bbox[1] < by + bh and s.bbox[1] + s.bbox[3] > by]
-                    left = max((p[0] + p[2] for p in ornaments if p[0] + p[2] <= bx), default=None)
-                    right = min((p[0] for p in ornaments if p[0] >= bx + bw), default=None)
-                    peers = [p for p in same_parent_peers if p[1] < by + bh and p[1] + p[3] > by]
-                    if left is not None and right is not None:
-                        slot_center = (left + right) / 2
-                        available = right - left - 16
-                        occupied = any(p[0] < right and p[0] + p[2] > left for p in peers)
-                        if not occupied and abs(slot_center - tb_cx) <= 20 and available > 0:
-                            new_w = available if available <= 1.6 * bw else min(new_w, available)
-                            new_x = slot_center - new_w / 2
-                            v_anchor = 'middle'
-                    elif not ornaments and not peers and min_x0 <= 0 and abs(tb_cx - w_img / 2) <= 22:
-                        new_x = (w_img - new_w) / 2
-            else:
-                max_x1 = float(w_img - 8)
-                for pb in same_parent_peers:
-                    if pb[0] > bx + bw * 0.55 and pb[1] < by + bh and (pb[1] + pb[3]) > by:
-                        max_x1 = min(max_x1, pb[0] - 8.0)
-                new_x = max(bx, min_x0)
-                avail_u = max(24.0, max_x1 - new_x)
-                new_w = min(avail_u, max(min(bw, avail_u), want_w))
-
-        if sole_text_in_card and enclosing_shape is not None and has_bullets:
-            new_y = enclosing_shape.bbox[1] + 6.0
-            new_h = max(20.0, enclosing_shape.bbox[3] - 12.0)
-            v_anchor = 'middle'
-    if preserved_shell and not bbox_locked:
-        new_x, new_y, bw, bh = ink_box
-        available = min(
-            [float(w_img) - new_x]
-            + [
-                p[0] - new_x - 4
-                for p in same_parent_peers
-                if p[0] >= new_x + bw and p[1] < new_y + bh and p[1] + p[3] > new_y
-            ]
-        )
-        if not size_locked and est_text_w + 14 > available:
-            size_pt *= max(0.94, min(1, (available - 14) / max(1, est_text_w)))
-        new_w = min(available, max(bw, PX_PER_PT * size_pt * max_em + 14))
-        if t_align == 'center':
-            new_x = max(0, new_x + (bw - new_w) / 2)
-        new_h, v_anchor = bh, 'top'
-    gutter_icons = [b for b in gutter_icons if b[0] + b[2] <= bx + min(1.8 * b[2] + 24 * min(w_img, h_img) / 1080, .35 * bw)]
-    if graphical_list and gutter_icons and not bbox_locked:
-        start = max(new_x, max(b[0] + b[2] for b in gutter_icons) + 8)
-        new_w = max(12, new_w - (start - new_x))
-        new_x = start
-    if lines and not bbox_locked and new_w < .65 * ink_box[2]:
-        new_x, new_w = bx, bw
-    if re.search(r'__c[0-9]+$', tb.id) and not bbox_locked:
-        new_x, new_w = bx, bw
-    single_wrap = (
-        len(raw_lines_txt) > 1
-        or has_bullets
-        or (tb.role in ('body', 'subtitle') and (enclosing_shape is None or enclosing_shape.role not in ('dropdown_box', 'header_pill', 'banner', 'section_tag')))
-    )
-    if is_single_line and len(raw_lines_txt[0]) <= 24 and tb.role not in ('bullet_list',):
-        single_wrap = False
-    out: dict = {
-        'id': tb.id,
-        'bbox': _clip_box([new_x, new_y, new_w, new_h], w_img, h_img),
-        'source_text_bbox': _clip_box(ink_box, w_img, h_img),
-        '_surface_bg_rgb': list(bg_rgb),
-        'orig_bbox': _clip_box(tb.bbox, w_img, h_img),
-        'source_text': orig_source_text,
-        'explicit_text': str(tb.explicit_text or '').strip(),
-        'ocr_ids': list(tb.ocr_ids),
-        'font': {'latin': latin_font, 'ea': ea_font, 'size_pt': size_pt},
-        'bold': bold,
-        'color': fg_hex,
-        'align': t_align,
-        'wrap': single_wrap,
-        'insets': [0.0, 0.0, 0.0, 0.0],
-        'vertical_anchor': v_anchor,
-    }
-    source_pitch_pt = None
+def _apply_paragraph_layout(
+    lines, line_boxes, text_locked, source_pitch_pt, has_bullets, bullet_lines, size_pt, theme,
+    fg_hex, bg_rgb, out, orig_source_text, override_reasons, latin_font, ea_font, tb, raw_lines_txt,
+):
     if len(lines) >= 2 and len(line_boxes) >= 2 and not text_locked:
         centers = [b[1] + b[3] / 2 for b in line_boxes]
         gaps = np.diff(centers)

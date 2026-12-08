@@ -10,7 +10,7 @@ def strip_surface_prefixes(lines, src_rgb, icon_boxes=()):
 
     Raw circle/pad anchors and native badge backings do not establish ownership.
     """
-    from .ocr_hygiene import _estimate_char_em
+    from ..core.units import _estimate_char_em
     if src_rgb is None:
         return
     lab = rgb_to_lab(src_rgb)

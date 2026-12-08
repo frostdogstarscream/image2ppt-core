@@ -21,19 +21,7 @@ _BAR_LEAD_CHARS = set('1Il|丨｜')
 _PIPE_CHARS = set('|丨｜')
 _BULLET_DOTS = set('•·●▪◆▶➤')
 
-def _estimate_char_em(text: str) -> float:
-    total = 0.0
-    for ch in text:
-        oc = ord(ch)
-        if 0x4E00 <= oc <= 0x9FFF or 0x3000 <= oc <= 0x303F or 0xFF00 <= oc <= 0xFFEF:
-            total += 1.0
-        elif ch in ' \t\u00a0':
-            total += 0.30
-        elif ch.isascii():
-            total += 0.55
-        else:
-            total += 0.85
-    return max(0.5, total)
+from ..core.units import _estimate_char_em
 
 def _line_local_bg_lab(src_lab: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
     """Sample local background Lab from the 2px rows immediately above/below `[x0:x1, y0:y1]`."""
@@ -248,69 +236,7 @@ def clean_ocr_lines(
 
     # Pass A: Split inline vertical `|` / `丨` / `｜` multi-pill lines
     after_pipe_rows: list[dict] = []
-    for row in work_rows:
-        raw_text = row['text']
-        cb = row['clean_bbox']
-        if (
-            row['score'] >= 0.80
-            and '\n' not in raw_text
-            and any(ch in raw_text for ch in _PIPE_CHARS)
-        ):
-            segments = re.split(r'[|丨｜]', raw_text)
-            if len(segments) >= 2 and all(len(s.replace(' ', '')) >= 2 for s in segments):
-                x0, y0 = max(0, int(round(cb[0]))), max(0, int(round(cb[1])))
-                x1, y1 = min(w, int(round(cb[0] + cb[2]))), min(h, int(round(cb[1] + cb[3])))
-                cw, ch = x1 - x0, y1 - y0
-                if cw >= 24 and ch >= 10:
-                    bg_lab = _line_local_bg_lab(src_lab, x0, y0, x1, y1)
-                    de_crop = delta_e_cie2000(src_lab[y0:y1, x0:x1], bg_lab)
-                    runs = _col_runs_from_mask((de_crop >= 8.0).any(axis=0), merge_gap=0)
-                    min_gap = max(4, int(round(0.18 * ch)))
-                    max_div_w = max(5, int(round(0.16 * ch)))
-                    seps: list[tuple[int, int]] = []
-                    for ir in range(1, len(runs) - 1):
-                        c_l, c_r = runs[ir]
-                        if (c_r - c_l) > max_div_w:
-                            continue
-                        lg = c_l - runs[ir - 1][1]
-                        rg = runs[ir + 1][0] - c_r
-                        vcov = float((de_crop[:, c_l:c_r] >= 8.0).any(axis=1).mean())
-                        if lg >= min_gap and rg >= min_gap and vcov >= 0.42:
-                            seps.append((c_l, c_r))
-                    if len(seps) == len(segments) - 1:
-                        bounds = [(0, seps[0][0])]
-                        for isep in range(len(seps) - 1):
-                            bounds.append((seps[isep][1], seps[isep + 1][0]))
-                        bounds.append((seps[-1][1], cw))
-                        sub_rows: list[dict] = []
-                        for idx_s, (seg_t, (rx0, rx1)) in enumerate(zip(segments, bounds), 1):
-                            nz = np.nonzero((de_crop[:, rx0:rx1] >= 8.5).any(axis=0))[0]
-                            if not seg_t.strip() or len(nz) < 3:
-                                sub_rows = []
-                                break
-                            sx0 = x0 + max(0, rx0 + int(nz[0]) - 1)
-                            sx1 = min(w, x0 + rx0 + int(nz[-1]) + 2)
-                            sub_rows.append({
-                                'id': f"{row['id']}__s{idx_s}",
-                                'text': seg_t.strip(),
-                                'raw_bbox': list(row['raw_bbox']),
-                                'clean_bbox': _clip_box([sx0, y0, max(4, sx1 - sx0), ch], w, h),
-                                'score': row['score'],
-                            })
-                        if sub_rows:
-                            for s0, s1 in seps:
-                                dy_nz = np.nonzero((de_crop[:, s0:s1] >= 8.0).any(axis=1))[0]
-                                sy0 = y0 + (int(dy_nz[0]) if len(dy_nz) else 0)
-                                sh_d = int(dy_nz[-1] - dy_nz[0] + 1) if len(dy_nz) else ch
-                                _emit_split_anchor(
-                                    'ocr_split_bar',
-                                    'divider_line',
-                                    [x0 + s0, sy0, max(2, s1 - s0), max(8, sh_d)],
-                                    'line',
-                                )
-                            after_pipe_rows.extend(sub_rows)
-                            continue
-        after_pipe_rows.append(row)
+    _split_pipe_prefixes(work_rows, w, h, src_lab, _emit_split_anchor, after_pipe_rows)
 
     # Pass B: Column-run projection for glued left accent bars, icon+pipe, and leading icons
     for row in after_pipe_rows:
@@ -323,202 +249,10 @@ def clean_ocr_lines(
         stripped_prefix_flag = False
         sub_right: int | None = None
 
-        if cw >= 10 and ch >= 6:
-            bg_lab = _line_local_bg_lab(src_lab, x0, y0, x1, y1)
-            crop_lab = src_lab[y0:y1, x0:x1]
-            de_map = delta_e_cie2000(crop_lab, bg_lab)
-            ink_bin = de_map >= 8.0
-            runs = _col_runs_from_mask(ink_bin.any(axis=0), merge_gap=1)
-
-            unmatched_close = sum(new_text.count(c) for c in _CLOSE_BRACKETS) > sum(new_text.count(c) for c in _OPEN_BRACKETS)
-            stripped_bullet = False
-            while new_text and (new_text[0] in _BULLET_DOTS or (unmatched_close and new_text[0] in _CLOSE_BRACKETS)):
-                new_text = new_text[1:].lstrip()
-                stripped_bullet = True
-                stripped_prefix_flag = True
-            had_trailing_pipe = bool(row['text'].rstrip()[-1:] in _PIPE_CHARS)
-            while new_text and new_text[-1] in _PIPE_CHARS:
-                new_text = new_text[:-1].rstrip()
-
-            # Trailing glued vertical divider bar misread as `'1'/'I'/'l'` or trailing pipe (e.g. `'02 |' -> '021'`)
-            if (had_trailing_pipe and new_text) or (len(new_text) >= 2 and not (new_text.endswith('1') and re.fullmatch(r'(?:\d{1,2}|(?:19|20)\d1)', new_text))):
-                is_top_num_bar = bool(y0 < int(0.16 * h) and re.fullmatch(r'(?:0[1-9]|[12]\d)[1Il|丨｜]', new_text))
-                runs_chk = runs
-                if is_top_num_bar and (len(runs_chk) < 2 or (runs_chk[-1][0] - runs_chk[-2][1]) < 3):
-                    runs_chk = _col_runs_from_mask(ink_bin.any(axis=0), merge_gap=0)
-                if len(runs_chk) >= 2:
-                    rw_last = runs_chk[-1][1] - runs_chk[-1][0]
-                    gap_last = runs_chk[-1][0] - runs_chk[-2][1]
-                    bar_last = ink_bin[:, runs_chk[-1][0]:runs_chk[-1][1]]
-                    vcov_last = float(bar_last.any(axis=1).mean())
-                    min_gap_last = 1 if is_top_num_bar else 3
-                    min_vcov_last = 0.52 if is_top_num_bar else 0.55
-                    if (
-                        1 <= rw_last <= max(6, round(0.24 * ch))
-                        and gap_last >= min_gap_last
-                        and vcov_last >= min_vcov_last
-                        and (new_text[-1] in _BAR_LEAD_CHARS or row['text'].rstrip()[-1:] in _PIPE_CHARS)
-                    ):
-                        rest_w_no_last = runs_chk[-2][1] - runs_chk[0][0]
-                        is_true_bar_char = row['text'].rstrip()[-1:] in _PIPE_CHARS or is_top_num_bar or (
-                            rest_w_no_last <= _estimate_char_em(new_text[:-1]) * (1.20 * ch) + 6.0
-                        )
-                        if had_trailing_pipe or (is_true_bar_char and new_text[-1] in _BAR_LEAD_CHARS):
-                            _emit_split_anchor('ocr_split_bar', 'divider_line', [x0 + runs_chk[-1][0], y0, max(2, rw_last), ch], 'line')
-                            if not had_trailing_pipe:
-                                new_text = new_text[:-1].rstrip()
-                            sub_right = runs_chk[-2][1]
-                            stripped_prefix_flag = True
-
-            sub_left = 0
-            if stripped_bullet and len(runs) >= 2 and (runs[0][1] - runs[0][0]) <= max(12, round(0.75 * ch)) and (runs[1][0] - runs[0][1]) >= 2:
-                sub_left = runs[1][0]
-                if stripped_bullets_out is not None:
-                    stripped_bullets_out.append(_clip_box([x0 + runs[0][0], y0, runs[0][1] - runs[0][0], ch], w, h))
-            elif len(runs) >= 3 and len(new_text) >= 4 and new_text[1] in _PIPE_CHARS:
-                # Pattern `<icon_char>|<CJK...>` (icon + inline vertical pipe + text)
-                rw0 = runs[0][1] - runs[0][0]
-                gap01 = runs[1][0] - runs[0][1]
-                rw1 = runs[1][1] - runs[1][0]
-                gap12 = runs[2][0] - runs[1][1]
-                vcov1 = float(ink_bin[:, runs[1][0]:runs[1][1]].any(axis=1).mean())
-                if 4 <= rw0 <= max(16, round(1.35 * ch)) and gap01 >= 2 and 1 <= rw1 <= max(6, round(0.22 * ch)) and vcov1 >= 0.55 and gap12 >= 2:
-                    ic_ys = np.nonzero(ink_bin[:, runs[0][0]:runs[0][1]].any(axis=1))[0]
-                    iy0 = y0 + (int(ic_ys[0]) if len(ic_ys) else 0)
-                    ih0 = int(ic_ys[-1] - ic_ys[0] + 1) if len(ic_ys) else ch
-                    _emit_split_anchor('ocr_split_icon', 'icon', [x0 + runs[0][0], iy0, rw0, max(6, ih0)], 'rect')
-                    _emit_split_anchor('ocr_split_bar', 'divider_line', [x0 + runs[1][0], y0, max(2, rw1), ch], 'line')
-                    new_text = new_text[2:].lstrip()
-                    sub_left = runs[2][0]
-                    stripped_prefix_flag = True
-            elif len(runs) >= 2:
-                rw0 = runs[0][1] - runs[0][0]
-                gap01 = runs[1][0] - runs[0][1]
-                bar_sub = ink_bin[:, runs[0][0]:runs[0][1]]
-                rest_sub = ink_bin[:, runs[1][0]:]
-                vcov0 = float(bar_sub.any(axis=1).mean())
-                fill0 = float(bar_sub.mean())
-
-                # Case 1: Glued left vertical accent bar (with or without leading '1'/'I'/'|' misread)
-                is_bar = False
-                if (
-                    2 <= rw0 <= max(16, round(0.32 * ch))
-                    and gap01 >= 3
-                    and vcov0 >= 0.65
-                    and fill0 >= 0.68
-                    and int(bar_sub.sum()) >= 8
-                    and int(rest_sub.sum()) >= 8
-                ):
-                    bar_lab_med = np.median(crop_lab[:, runs[0][0]:runs[0][1]][bar_sub], axis=0)
-                    rest_de = de_map[:, runs[1][0]:]
-                    rest_hi = rest_de >= max(10.0, float(np.percentile(rest_de[rest_sub], 70)))
-                    rest_pts = crop_lab[:, runs[1][0]:][rest_hi if int(rest_hi.sum()) >= 6 else rest_sub]
-                    rest_lab_med = np.median(rest_pts, axis=0)
-                    color_de = float(delta_e_cie2000(bar_lab_med, rest_lab_med))
-                    row_widths = bar_sub.sum(axis=1)
-                    active_w = row_widths[row_widths > 0]
-                    w_std = float(np.std(active_w)) if len(active_w) >= 4 else 99.0
-                    if color_de >= 12.0 or (len(new_text) >= 2 and new_text[0] in _BAR_LEAD_CHARS and color_de >= 8.0) or (gap01 >= max(8, round(0.22 * ch)) and w_std <= 1.2):
-                        is_bar = True
-                        bys = np.nonzero(bar_sub.any(axis=1))[0]
-                        by0_b = y0 + (int(bys[0]) if len(bys) else 0)
-                        bh_b = int(bys[-1] - bys[0] + 1) if len(bys) else ch
-                        _emit_split_anchor('ocr_split_bar', 'accent_bar', [x0 + runs[0][0], by0_b, rw0, max(8, bh_b)], 'roundRect')
-                        sub_left = runs[1][0]
-                        rem_w_bar = cw - runs[1][0]
-                        allow_digit_lead_strip = (
-                            re.fullmatch(r'10[1-9]', new_text) is not None
-                            and color_de >= 14.0 and gap01 >= max(5, round(0.35 * ch))
-                        )
-                        if len(new_text) >= 2 and new_text[0] in _BAR_LEAD_CHARS and (new_text[0] != '1' or allow_digit_lead_strip) and (
-                            (not new_text[1].isdigit()) or allow_digit_lead_strip
-                        ):
-                            # Protect real '1. 标题' / 'IP形象' unless bar color contrast is genuinely distinct (color_de >= 12) or leading 10x index
-                            if color_de >= 12.0 or (len(new_text) >= 3 and new_text[0] == '1' and new_text[1] == '0' and new_text[2].isdigit()):
-                                new_text = new_text[1:].lstrip()
-                                stripped_prefix_flag = True
-
-                # Case 2: Glued leading icon before text (either silent bbox bloat OR 1-char icon misread)
-                if not is_bar:
-                    # Find widest gap in the left 48% of the crop separating an icon-sized cluster from text
-                    best_k = -1
-                    best_gap_w = 0
-                    for k_r in range(min(3, len(runs) - 1)):
-                        ic_r = runs[k_r][1] - runs[0][0]
-                        g_w = runs[k_r + 1][0] - runs[k_r][1]
-                        if 8 <= ic_r <= max(18, round(1.45 * ch)) and g_w >= max(6, round(0.22 * ch)) and runs[k_r][1] <= int(0.55 * cw):
-                            if g_w > best_gap_w:
-                                best_gap_w = g_w
-                                best_k = k_r
-                    if best_k >= 0:
-                        ic_x0_rel, ic_x1_rel = runs[0][0], runs[best_k][1]
-                        txt_x0_rel = runs[best_k + 1][0]
-                        ic_m = ink_bin[:, ic_x0_rel:ic_x1_rel]
-                        tx_m = ink_bin[:, txt_x0_rel:]
-                        if int(ic_m.sum()) >= 10 and int(tx_m.sum()) >= 10:
-                            ic_ys = np.nonzero(ic_m.any(axis=1))[0]
-                            ic_h = int(ic_ys[-1] - ic_ys[0] + 1)
-                            ic_w = ic_x1_rel - ic_x0_rel
-                            ic_aspect = ic_w / max(1.0, float(ic_h))
-                            ic_lab_med = np.median(crop_lab[:, ic_x0_rel:ic_x1_rel][ic_m], axis=0)
-                            tx_lab_med = np.median(crop_lab[:, txt_x0_rel:][tx_m], axis=0)
-                            ic_tx_de = float(delta_e_cie2000(ic_lab_med, tx_lab_med))
-
-                            rem_w = cw - txt_x0_rel
-                            exp_full_w = _estimate_char_em(new_text) * (0.76 * ch)
-                            # Subcase 2a: Detector boxed `[icon + gap + text]` while recognizer only read `text`
-                            silent_icon_bloat = (
-                                0.45 <= ic_aspect <= 1.85
-                                and cw >= exp_full_w * 1.42
-                                and rem_w >= exp_full_w * 0.72
-                                and not (' ' in new_text[:4])
-                                and not (len(new_text) >= 2 and _is_ascii_alnum(new_text[0]))
-                            )
-                            # Subcase 2b: Recognizer misread icon as 1 non-alnum char + space (exclude valid '图 1', '注 ：')
-                            has_space_prefix = (
-                                len(new_text) >= 3
-                                and new_text[1] == ' '
-                                and new_text[0] in _ICON_MISREAD_PREFIX_CHARS
-                                and new_text[2] not in ':：'
-                                and not new_text[2].isdigit()
-                                and 0.45 <= ic_aspect <= 1.85
-                            )
-                            ic_box_abs = [float(x0 + ic_x0_rel), float(y0 + int(ic_ys[0])), float(ic_w), float(max(8, ic_h))]
-                            has_colored_icon_prefix = (
-                                len(new_text) >= 4
-                                and new_text[0] in _ICON_MISREAD_PREFIX_CHARS
-                                and 0.45 <= ic_aspect <= 1.85
-                                and ic_tx_de >= 15.0
-                                and best_gap_w >= max(6, round(0.24 * ch))
-                                and rem_w <= _estimate_char_em(new_text[1:]) * (0.76 * ch)
-                                and (
-                                    new_text[0] in _ICON_MISREAD_PREFIX_CHARS
-                                    or _is_enclosed_by_graphic_contour(src_lab, ic_box_abs)
-                                )
-                            )
-                            if silent_icon_bloat or has_space_prefix or has_colored_icon_prefix:
-                                _emit_split_anchor(
-                                    'ocr_split_icon',
-                                    'icon',
-                                    [x0 + ic_x0_rel, y0 + int(ic_ys[0]), ic_w, max(8, ic_h)],
-                                    'rect',
-                                )
-                                sub_left = txt_x0_rel
-                                if has_space_prefix or has_colored_icon_prefix:
-                                    step_idx = 2 if has_space_prefix else 1
-                                    new_text = new_text[step_idx:].lstrip()
-                                    stripped_prefix_flag = True
-
-            eff_right = sub_right if (sub_right is not None and sub_right > sub_left + 6) else cw
-            if (sub_left > 0 or sub_right is not None) and (eff_right - sub_left) >= 6:
-                sub_ink = ink_bin[:, sub_left:eff_right]
-                xs_rem = np.nonzero(sub_ink.any(axis=0))[0]
-                if len(xs_rem) >= 2:
-                    nx0 = x0 + sub_left + max(0, int(xs_rem[0]) - 1)
-                    nx1 = min(w, x0 + sub_left + int(xs_rem[-1]) + 2)
-                    cb = _clip_box([nx0, y0, max(4, nx1 - nx0), ch], w, h)
-                else:
-                    cb = _clip_box([x0 + sub_left, y0, eff_right - sub_left, ch], w, h)
+        new_text, stripped_prefix_flag, cb = _measure_row_ink(
+            cw, ch, src_lab, x0, y0, x1, y1, new_text, stripped_prefix_flag, row, h, _emit_split_anchor,
+            sub_right, stripped_bullets_out, w, cb,
+        )
 
         if not new_text.strip():
             continue
@@ -653,3 +387,272 @@ def is_text_stroke_ghost_anchor(src_lab: np.ndarray, cbox: list[float],
 
 
 from .badge_prefix import strip_surface_prefixes
+
+
+def _split_pipe_prefixes(work_rows, w, h, src_lab, _emit_split_anchor, after_pipe_rows):
+    for row in work_rows:
+        raw_text = row['text']
+        cb = row['clean_bbox']
+        if (
+            row['score'] >= 0.80
+            and '\n' not in raw_text
+            and any(ch in raw_text for ch in _PIPE_CHARS)
+        ):
+            segments = re.split(r'[|丨｜]', raw_text)
+            if len(segments) >= 2 and all(len(s.replace(' ', '')) >= 2 for s in segments):
+                x0, y0 = max(0, int(round(cb[0]))), max(0, int(round(cb[1])))
+                x1, y1 = min(w, int(round(cb[0] + cb[2]))), min(h, int(round(cb[1] + cb[3])))
+                cw, ch = x1 - x0, y1 - y0
+                if cw >= 24 and ch >= 10:
+                    bg_lab = _line_local_bg_lab(src_lab, x0, y0, x1, y1)
+                    de_crop = delta_e_cie2000(src_lab[y0:y1, x0:x1], bg_lab)
+                    runs = _col_runs_from_mask((de_crop >= 8.0).any(axis=0), merge_gap=0)
+                    min_gap = max(4, int(round(0.18 * ch)))
+                    max_div_w = max(5, int(round(0.16 * ch)))
+                    seps: list[tuple[int, int]] = []
+                    for ir in range(1, len(runs) - 1):
+                        c_l, c_r = runs[ir]
+                        if (c_r - c_l) > max_div_w:
+                            continue
+                        lg = c_l - runs[ir - 1][1]
+                        rg = runs[ir + 1][0] - c_r
+                        vcov = float((de_crop[:, c_l:c_r] >= 8.0).any(axis=1).mean())
+                        if lg >= min_gap and rg >= min_gap and vcov >= 0.42:
+                            seps.append((c_l, c_r))
+                    if len(seps) == len(segments) - 1:
+                        bounds = [(0, seps[0][0])]
+                        for isep in range(len(seps) - 1):
+                            bounds.append((seps[isep][1], seps[isep + 1][0]))
+                        bounds.append((seps[-1][1], cw))
+                        sub_rows: list[dict] = []
+                        for idx_s, (seg_t, (rx0, rx1)) in enumerate(zip(segments, bounds), 1):
+                            nz = np.nonzero((de_crop[:, rx0:rx1] >= 8.5).any(axis=0))[0]
+                            if not seg_t.strip() or len(nz) < 3:
+                                sub_rows = []
+                                break
+                            sx0 = x0 + max(0, rx0 + int(nz[0]) - 1)
+                            sx1 = min(w, x0 + rx0 + int(nz[-1]) + 2)
+                            sub_rows.append({
+                                'id': f"{row['id']}__s{idx_s}",
+                                'text': seg_t.strip(),
+                                'raw_bbox': list(row['raw_bbox']),
+                                'clean_bbox': _clip_box([sx0, y0, max(4, sx1 - sx0), ch], w, h),
+                                'score': row['score'],
+                            })
+                        if sub_rows:
+                            for s0, s1 in seps:
+                                dy_nz = np.nonzero((de_crop[:, s0:s1] >= 8.0).any(axis=1))[0]
+                                sy0 = y0 + (int(dy_nz[0]) if len(dy_nz) else 0)
+                                sh_d = int(dy_nz[-1] - dy_nz[0] + 1) if len(dy_nz) else ch
+                                _emit_split_anchor(
+                                    'ocr_split_bar',
+                                    'divider_line',
+                                    [x0 + s0, sy0, max(2, s1 - s0), max(8, sh_d)],
+                                    'line',
+                                )
+                            after_pipe_rows.extend(sub_rows)
+                            continue
+        after_pipe_rows.append(row)
+
+
+def _measure_row_ink(
+    cw, ch, src_lab, x0, y0, x1, y1, new_text, stripped_prefix_flag, row, h, _emit_split_anchor,
+    sub_right, stripped_bullets_out, w, cb,
+):
+    if cw >= 10 and ch >= 6:
+        bg_lab = _line_local_bg_lab(src_lab, x0, y0, x1, y1)
+        crop_lab = src_lab[y0:y1, x0:x1]
+        de_map = delta_e_cie2000(crop_lab, bg_lab)
+        ink_bin = de_map >= 8.0
+        runs = _col_runs_from_mask(ink_bin.any(axis=0), merge_gap=1)
+
+        unmatched_close = sum(new_text.count(c) for c in _CLOSE_BRACKETS) > sum(new_text.count(c) for c in _OPEN_BRACKETS)
+        stripped_bullet = False
+        while new_text and (new_text[0] in _BULLET_DOTS or (unmatched_close and new_text[0] in _CLOSE_BRACKETS)):
+            new_text = new_text[1:].lstrip()
+            stripped_bullet = True
+            stripped_prefix_flag = True
+        had_trailing_pipe = bool(row['text'].rstrip()[-1:] in _PIPE_CHARS)
+        while new_text and new_text[-1] in _PIPE_CHARS:
+            new_text = new_text[:-1].rstrip()
+
+        # Trailing glued vertical divider bar misread as `'1'/'I'/'l'` or trailing pipe (e.g. `'02 |' -> '021'`)
+        if (had_trailing_pipe and new_text) or (len(new_text) >= 2 and not (new_text.endswith('1') and re.fullmatch(r'(?:\d{1,2}|(?:19|20)\d1)', new_text))):
+            is_top_num_bar = bool(y0 < int(0.16 * h) and re.fullmatch(r'(?:0[1-9]|[12]\d)[1Il|丨｜]', new_text))
+            runs_chk = runs
+            if is_top_num_bar and (len(runs_chk) < 2 or (runs_chk[-1][0] - runs_chk[-2][1]) < 3):
+                runs_chk = _col_runs_from_mask(ink_bin.any(axis=0), merge_gap=0)
+            if len(runs_chk) >= 2:
+                rw_last = runs_chk[-1][1] - runs_chk[-1][0]
+                gap_last = runs_chk[-1][0] - runs_chk[-2][1]
+                bar_last = ink_bin[:, runs_chk[-1][0]:runs_chk[-1][1]]
+                vcov_last = float(bar_last.any(axis=1).mean())
+                min_gap_last = 1 if is_top_num_bar else 3
+                min_vcov_last = 0.52 if is_top_num_bar else 0.55
+                if (
+                    1 <= rw_last <= max(6, round(0.24 * ch))
+                    and gap_last >= min_gap_last
+                    and vcov_last >= min_vcov_last
+                    and (new_text[-1] in _BAR_LEAD_CHARS or row['text'].rstrip()[-1:] in _PIPE_CHARS)
+                ):
+                    rest_w_no_last = runs_chk[-2][1] - runs_chk[0][0]
+                    is_true_bar_char = row['text'].rstrip()[-1:] in _PIPE_CHARS or is_top_num_bar or (
+                        rest_w_no_last <= _estimate_char_em(new_text[:-1]) * (1.20 * ch) + 6.0
+                    )
+                    if had_trailing_pipe or (is_true_bar_char and new_text[-1] in _BAR_LEAD_CHARS):
+                        _emit_split_anchor('ocr_split_bar', 'divider_line', [x0 + runs_chk[-1][0], y0, max(2, rw_last), ch], 'line')
+                        if not had_trailing_pipe:
+                            new_text = new_text[:-1].rstrip()
+                        sub_right = runs_chk[-2][1]
+                        stripped_prefix_flag = True
+
+        sub_left = 0
+        if stripped_bullet and len(runs) >= 2 and (runs[0][1] - runs[0][0]) <= max(12, round(0.75 * ch)) and (runs[1][0] - runs[0][1]) >= 2:
+            sub_left = runs[1][0]
+            if stripped_bullets_out is not None:
+                stripped_bullets_out.append(_clip_box([x0 + runs[0][0], y0, runs[0][1] - runs[0][0], ch], w, h))
+        elif len(runs) >= 3 and len(new_text) >= 4 and new_text[1] in _PIPE_CHARS:
+            # Pattern `<icon_char>|<CJK...>` (icon + inline vertical pipe + text)
+            rw0 = runs[0][1] - runs[0][0]
+            gap01 = runs[1][0] - runs[0][1]
+            rw1 = runs[1][1] - runs[1][0]
+            gap12 = runs[2][0] - runs[1][1]
+            vcov1 = float(ink_bin[:, runs[1][0]:runs[1][1]].any(axis=1).mean())
+            if 4 <= rw0 <= max(16, round(1.35 * ch)) and gap01 >= 2 and 1 <= rw1 <= max(6, round(0.22 * ch)) and vcov1 >= 0.55 and gap12 >= 2:
+                ic_ys = np.nonzero(ink_bin[:, runs[0][0]:runs[0][1]].any(axis=1))[0]
+                iy0 = y0 + (int(ic_ys[0]) if len(ic_ys) else 0)
+                ih0 = int(ic_ys[-1] - ic_ys[0] + 1) if len(ic_ys) else ch
+                _emit_split_anchor('ocr_split_icon', 'icon', [x0 + runs[0][0], iy0, rw0, max(6, ih0)], 'rect')
+                _emit_split_anchor('ocr_split_bar', 'divider_line', [x0 + runs[1][0], y0, max(2, rw1), ch], 'line')
+                new_text = new_text[2:].lstrip()
+                sub_left = runs[2][0]
+                stripped_prefix_flag = True
+        elif len(runs) >= 2:
+            rw0 = runs[0][1] - runs[0][0]
+            gap01 = runs[1][0] - runs[0][1]
+            bar_sub = ink_bin[:, runs[0][0]:runs[0][1]]
+            rest_sub = ink_bin[:, runs[1][0]:]
+            vcov0 = float(bar_sub.any(axis=1).mean())
+            fill0 = float(bar_sub.mean())
+
+            # Case 1: Glued left vertical accent bar (with or without leading '1'/'I'/'|' misread)
+            is_bar = False
+            if (
+                2 <= rw0 <= max(16, round(0.32 * ch))
+                and gap01 >= 3
+                and vcov0 >= 0.65
+                and fill0 >= 0.68
+                and int(bar_sub.sum()) >= 8
+                and int(rest_sub.sum()) >= 8
+            ):
+                bar_lab_med = np.median(crop_lab[:, runs[0][0]:runs[0][1]][bar_sub], axis=0)
+                rest_de = de_map[:, runs[1][0]:]
+                rest_hi = rest_de >= max(10.0, float(np.percentile(rest_de[rest_sub], 70)))
+                rest_pts = crop_lab[:, runs[1][0]:][rest_hi if int(rest_hi.sum()) >= 6 else rest_sub]
+                rest_lab_med = np.median(rest_pts, axis=0)
+                color_de = float(delta_e_cie2000(bar_lab_med, rest_lab_med))
+                row_widths = bar_sub.sum(axis=1)
+                active_w = row_widths[row_widths > 0]
+                w_std = float(np.std(active_w)) if len(active_w) >= 4 else 99.0
+                if color_de >= 12.0 or (len(new_text) >= 2 and new_text[0] in _BAR_LEAD_CHARS and color_de >= 8.0) or (gap01 >= max(8, round(0.22 * ch)) and w_std <= 1.2):
+                    is_bar = True
+                    bys = np.nonzero(bar_sub.any(axis=1))[0]
+                    by0_b = y0 + (int(bys[0]) if len(bys) else 0)
+                    bh_b = int(bys[-1] - bys[0] + 1) if len(bys) else ch
+                    _emit_split_anchor('ocr_split_bar', 'accent_bar', [x0 + runs[0][0], by0_b, rw0, max(8, bh_b)], 'roundRect')
+                    sub_left = runs[1][0]
+                    rem_w_bar = cw - runs[1][0]
+                    allow_digit_lead_strip = (
+                        re.fullmatch(r'10[1-9]', new_text) is not None
+                        and color_de >= 14.0 and gap01 >= max(5, round(0.35 * ch))
+                    )
+                    if len(new_text) >= 2 and new_text[0] in _BAR_LEAD_CHARS and (new_text[0] != '1' or allow_digit_lead_strip) and (
+                        (not new_text[1].isdigit()) or allow_digit_lead_strip
+                    ):
+                        # Protect real '1. 标题' / 'IP形象' unless bar color contrast is genuinely distinct (color_de >= 12) or leading 10x index
+                        if color_de >= 12.0 or (len(new_text) >= 3 and new_text[0] == '1' and new_text[1] == '0' and new_text[2].isdigit()):
+                            new_text = new_text[1:].lstrip()
+                            stripped_prefix_flag = True
+
+            # Case 2: Glued leading icon before text (either silent bbox bloat OR 1-char icon misread)
+            if not is_bar:
+                # Find widest gap in the left 48% of the crop separating an icon-sized cluster from text
+                best_k = -1
+                best_gap_w = 0
+                for k_r in range(min(3, len(runs) - 1)):
+                    ic_r = runs[k_r][1] - runs[0][0]
+                    g_w = runs[k_r + 1][0] - runs[k_r][1]
+                    if 8 <= ic_r <= max(18, round(1.45 * ch)) and g_w >= max(6, round(0.22 * ch)) and runs[k_r][1] <= int(0.55 * cw):
+                        if g_w > best_gap_w:
+                            best_gap_w = g_w
+                            best_k = k_r
+                if best_k >= 0:
+                    ic_x0_rel, ic_x1_rel = runs[0][0], runs[best_k][1]
+                    txt_x0_rel = runs[best_k + 1][0]
+                    ic_m = ink_bin[:, ic_x0_rel:ic_x1_rel]
+                    tx_m = ink_bin[:, txt_x0_rel:]
+                    if int(ic_m.sum()) >= 10 and int(tx_m.sum()) >= 10:
+                        ic_ys = np.nonzero(ic_m.any(axis=1))[0]
+                        ic_h = int(ic_ys[-1] - ic_ys[0] + 1)
+                        ic_w = ic_x1_rel - ic_x0_rel
+                        ic_aspect = ic_w / max(1.0, float(ic_h))
+                        ic_lab_med = np.median(crop_lab[:, ic_x0_rel:ic_x1_rel][ic_m], axis=0)
+                        tx_lab_med = np.median(crop_lab[:, txt_x0_rel:][tx_m], axis=0)
+                        ic_tx_de = float(delta_e_cie2000(ic_lab_med, tx_lab_med))
+
+                        rem_w = cw - txt_x0_rel
+                        exp_full_w = _estimate_char_em(new_text) * (0.76 * ch)
+                        # Subcase 2a: Detector boxed `[icon + gap + text]` while recognizer only read `text`
+                        silent_icon_bloat = (
+                            0.45 <= ic_aspect <= 1.85
+                            and cw >= exp_full_w * 1.42
+                            and rem_w >= exp_full_w * 0.72
+                            and not (' ' in new_text[:4])
+                            and not (len(new_text) >= 2 and _is_ascii_alnum(new_text[0]))
+                        )
+                        # Subcase 2b: Recognizer misread icon as 1 non-alnum char + space (exclude valid '图 1', '注 ：')
+                        has_space_prefix = (
+                            len(new_text) >= 3
+                            and new_text[1] == ' '
+                            and new_text[0] in _ICON_MISREAD_PREFIX_CHARS
+                            and new_text[2] not in ':：'
+                            and not new_text[2].isdigit()
+                            and 0.45 <= ic_aspect <= 1.85
+                        )
+                        ic_box_abs = [float(x0 + ic_x0_rel), float(y0 + int(ic_ys[0])), float(ic_w), float(max(8, ic_h))]
+                        has_colored_icon_prefix = (
+                            len(new_text) >= 4
+                            and new_text[0] in _ICON_MISREAD_PREFIX_CHARS
+                            and 0.45 <= ic_aspect <= 1.85
+                            and ic_tx_de >= 15.0
+                            and best_gap_w >= max(6, round(0.24 * ch))
+                            and rem_w <= _estimate_char_em(new_text[1:]) * (0.76 * ch)
+                            and (
+                                new_text[0] in _ICON_MISREAD_PREFIX_CHARS
+                                or _is_enclosed_by_graphic_contour(src_lab, ic_box_abs)
+                            )
+                        )
+                        if silent_icon_bloat or has_space_prefix or has_colored_icon_prefix:
+                            _emit_split_anchor(
+                                'ocr_split_icon',
+                                'icon',
+                                [x0 + ic_x0_rel, y0 + int(ic_ys[0]), ic_w, max(8, ic_h)],
+                                'rect',
+                            )
+                            sub_left = txt_x0_rel
+                            if has_space_prefix or has_colored_icon_prefix:
+                                step_idx = 2 if has_space_prefix else 1
+                                new_text = new_text[step_idx:].lstrip()
+                                stripped_prefix_flag = True
+
+        eff_right = sub_right if (sub_right is not None and sub_right > sub_left + 6) else cw
+        if (sub_left > 0 or sub_right is not None) and (eff_right - sub_left) >= 6:
+            sub_ink = ink_bin[:, sub_left:eff_right]
+            xs_rem = np.nonzero(sub_ink.any(axis=0))[0]
+            if len(xs_rem) >= 2:
+                nx0 = x0 + sub_left + max(0, int(xs_rem[0]) - 1)
+                nx1 = min(w, x0 + sub_left + int(xs_rem[-1]) + 2)
+                cb = _clip_box([nx0, y0, max(4, nx1 - nx0), ch], w, h)
+            else:
+                cb = _clip_box([x0 + sub_left, y0, eff_right - sub_left, ch], w, h)
+    return new_text, stripped_prefix_flag, cb

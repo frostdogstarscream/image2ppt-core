@@ -1,4 +1,5 @@
 """Verified LayerD surfaces and deck-scoped vector reuse; never mutate inputs."""
+from .canvas_field import expand_logo_bbox_cc
 from dataclasses import dataclass
 from pathlib import Path
 import json
@@ -11,8 +12,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from ..clean_canvas import _mask_bbox, _union_box
-from ..cv_anchors import expand_logo_bbox_cc
+from ..core.ink_masks import _mask_bbox
+from ..core.geometry import union_box as _union_box
 
 
 @dataclass
@@ -232,4 +233,4 @@ def extract_verified_layerd_rgba(src_rgb, target_bbox, *, stack=None, layer_dir=
     return rgba, list(map(float, (x0, y0, w, h))), {'mode': 'layerd_rgba', 'recomp_mae': round(mae, 3)}
 
 
-from ..assets.icon_vector_pool import DeckIconVectorPool
+from .icon_vector_pool import DeckIconVectorPool

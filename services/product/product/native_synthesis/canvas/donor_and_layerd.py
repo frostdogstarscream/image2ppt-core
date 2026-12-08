@@ -2,7 +2,9 @@
 stroke-halo scenic text erase, and full source CC + radial drop-shadow footprint erase."""
 
 from __future__ import annotations
-from . import footprint as _helpers_footprint
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import rgb_to_lab
+import product.native_synthesis.canvas.footprint as _helpers_footprint
 
 import json
 
@@ -14,9 +16,7 @@ import numpy as np
 
 from PIL import Image
 
-from ..cv_anchors import delta_e_cie2000, rgb_to_lab
 
-from .. import clean_canvas as _cc_ns
 
 def _blend_donor_component(
     out: np.ndarray,
@@ -279,7 +279,7 @@ def _load_layerd_prefix_composites(layer_dir, src_rgb):
         return []
 
 def _try_layerd_base_fill(work, mask, layer_dir, *, prefixes=None, excluded=None, prefix_rgb=None, background_cache=None):
-    prefixes = _cc_ns._load_layerd_prefix_composites(layer_dir, work) if prefixes is None else prefixes
+    prefixes = _load_layerd_prefix_composites(layer_dir, work) if prefixes is None else prefixes
     out, rem = work.copy(), mask.copy()
     if not prefixes or not mask.any():
         return out, rem
@@ -420,7 +420,7 @@ def _pre_scrub_text_and_logos_with_layerd(src_rgb, prefixes, candidates, protect
                 if (after <= np.maximum(6.0, before * .35)).mean() < .96:
                     continue
             accepted.append((below_z, rgba))
-        filled, remaining = _cc_ns._try_layerd_base_fill(work, candidate, None, prefixes=accepted, excluded=seeds, prefix_rgb=prefix_rgb, background_cache=background_cache)
+        filled, remaining = _try_layerd_base_fill(work, candidate, None, prefixes=accepted, excluded=seeds, prefix_rgb=prefix_rgb, background_cache=background_cache)
         if not remaining.any():
             work = filled
             settled |= candidate
@@ -458,4 +458,6 @@ def _asset_alpha_support(asset, box, out_root, canvas_shape):
         support[by:ey,bx:ex] = alpha[by-ay:ey-ay,bx-ax:ex-ax]
     return cv2.dilate(support.astype(np.uint8), np.ones((3,3), np.uint8)) > 0
 
-__all__ = [name for name in globals() if not name.startswith("__") and name != "_cc_ns"]
+
+
+__all__ = [name for name in globals() if not name.startswith("__")]

@@ -1,15 +1,15 @@
 """Sphere, disc, and container-aware icon masks."""
 from __future__ import annotations
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import hex_to_rgb
+from ..core.color_lab import rgb_to_lab
 from PIL import Image
 from PIL import ImageDraw
 from ..contracts import NativeShapeSpec
 from collections.abc import Sequence
 import cv2
-from ..cv_anchors import delta_e_cie2000
-from ..cv_anchors import hex_to_rgb
 import math
 import numpy as np
-from ..cv_anchors import rgb_to_lab
 from .alpha_unmix import _count_raw_cut_edge_px
 from .alpha_unmix import _pad_transparent
 from .photo_clean import _select_seed_components

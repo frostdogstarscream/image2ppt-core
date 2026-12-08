@@ -165,8 +165,8 @@ class Image2PPTConfig(BaseModel):
 
     @classmethod
     def from_worker_spec(cls, spec: dict, base: Image2PPTConfig | None = None):
-        from .loader import load_config
-        data = (base if base is not None else load_config(worker_defaults=True)).model_dump()
+        from .layers import ROOT, read_config_layers
+        data = base.model_dump() if base is not None else read_config_layers(cls().model_dump(), ROOT, worker_defaults=True)
         model = spec.get('modelConfig') or {}
         if model.get('allowHttpCustomBaseUrl') is not None:
             data['services']['allow_http_custom_base_url'] = model['allowHttpCustomBaseUrl']

@@ -1,6 +1,21 @@
 """1-shot whole-slide visual self-review & deterministic locked-field patch application."""
 from __future__ import annotations
-from . import patch_request as _helpers_patch_request
+from .patch_geometry import (
+    _box_edge_strength, _matches_cv_anchor, _apply_shape_corrections, _apply_text_corrections,
+)
+from ..core.color_lab import delta_e_cie2000
+from ..core.color_lab import hex_to_rgb
+from ..core.color_lab import rgb_to_lab
+from ..core.state import clone_measured_state
+from ..perception.canvas_field import measure_boundary_de2000
+from ..style_layout.decorations import measure_decoration
+from ..style_layout.solver import refine_and_measure
+from ..style_layout.solver import solve_style_and_layout
+from ..style_layout.text_deoverlap import _sync_text_styles_dict
+from ..style_layout.typography_primitives import _strip_bullet_prefix
+from .gate_checks import _lab_otsu_fg_bg
+from .gate_checks import compute_sibling_overlaps
+import product.native_synthesis.review.patch_request as _helpers_patch_request
 from ..core.geometry import inter_area as _inter_area
 from ..core.geometry import iou as _iou
 from ..core.color_lab import contrast_ratio_rgb as _contrast_ratio_rgb
@@ -11,27 +26,7 @@ import inspect
 import copy
 import math
 import numpy as np
-from .. import style_measure as _style_measure
 from ..contracts import AssetPatch, CVAnchor, CVAnchorPack, CropRefinementPatch, NativeSlideBlueprint, RefinementPatch, contains_pictograph, strip_hallucinated_pictographs
-from ..cv_anchors import delta_e_cie2000, hex_to_rgb, measure_boundary_de2000, rgb_to_lab
-from ..regional_gate import _lab_otsu_fg_bg, clone_measured_state, compute_sibling_overlaps
-from .. import one_shot_review as _osr_ns
-def _box_edge_strength(gray: np.ndarray, bbox: list[float]) -> float:
-    """Mean 4-edge gradient magnitude around `bbox` perimeter (+/-2 px band)."""
-    h, w = gray.shape[:2]
-    x0 = max(1, min(w - 2, int(round(bbox[0]))))
-    y0 = max(1, min(h - 2, int(round(bbox[1]))))
-    x1 = max(x0 + 2, min(w - 1, int(round(bbox[0] + bbox[2]))))
-    y1 = max(y0 + 2, min(h - 1, int(round(bbox[1] + bbox[3]))))
-    gx = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
-    gy = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
-    grad = np.hypot(gx, gy)
-    top = grad[max(0, y0 - 2):min(h, y0 + 3), x0:x1]
-    bot = grad[max(0, y1 - 2):min(h, y1 + 3), x0:x1]
-    lft = grad[y0:y1, max(0, x0 - 2):min(w, x0 + 3)]
-    rgt = grad[y0:y1, max(0, x1 - 2):min(w, x1 + 3)]
-    vals = [float(a.mean()) for a in (top, bot, lft, rgt) if a.size > 0]
-    return float(sum(vals) / max(1, len(vals)))
 def _call_stage2_solver(
     source_rgb: np.ndarray,
     bp: NativeSlideBlueprint,
@@ -45,7 +40,7 @@ def _call_stage2_solver(
     previous_decorations: dict | None = None,
     locked_fields: dict[str, set[str]],
 ) -> dict:
-    solve_fn = getattr(_style_measure, 'solve_style_and_layout', None)
+    solve_fn = solve_style_and_layout
     if callable(solve_fn) and anchor_pack is not None:
         sig = inspect.signature(solve_fn)
         kw = {}
@@ -53,30 +48,13 @@ def _call_stage2_solver(
             if k in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
                 kw[k] = v
         return solve_fn(source_rgb, anchor_pack, bp, ocr_lines, fonts_manifest, **kw)
-    ref_fn = _style_measure.refine_and_measure
+    ref_fn = refine_and_measure
     sig = inspect.signature(ref_fn)
     kw = {}
     for k, v in (('surface_rgb', surface_rgb), ('surface_settled_mask', surface_settled_mask), ('anchor_pack', anchor_pack), ('masks', masks), ('ink_masks', masks), ('previous_decorations', previous_decorations), ('locked_fields', locked_fields)):
         if k in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
             kw[k] = v
     return ref_fn(source_rgb, bp, ocr_lines, fonts_manifest, **kw)
-def _matches_cv_anchor(
-    bbox: list[float],
-    anchor_id: str | None,
-    anchor_by_id: dict[str, CVAnchor],
-    anchors: list[CVAnchor],
-    src_lab: np.ndarray,
-    fg_ink_mask: np.ndarray,
-    *,
-    is_ellipse: bool = False,
-) -> CVAnchor | bool:
-    if anchor_id and anchor_id in anchor_by_id:
-        return anchor_by_id[anchor_id]
-    for anc in anchors:
-        if _iou(bbox, anc.source_bbox) >= 0.48 and anc.boundary_de2000 >= 4.5:
-            return anc
-    bde = measure_boundary_de2000(src_lab, bbox, fg_ink_mask, is_ellipse=is_ellipse)
-    return bde >= 7.5
 def apply_refinement_patch(
     source_rgb: np.ndarray,
     measured: dict,
@@ -128,6 +106,123 @@ def apply_refinement_patch(
         s = locked_fields.setdefault(oid, set())
         s.update(fnames)
     dropped = set(patch.dropped_ids or [])
+    any_effective_change, accepted_asset_patches, non_intrinsic_text_centers, icon_centers, enforced_shapes = _apply_inventory_changes(
+        dropped, bp, any_effective_change, base_state, patch, anchor_by_id, _lock, rejected_patch_items,
+    )
+    sp_by_id = {s.id: s for s in bp.shapes}
+    valid_geoms = {
+        'rect', 'roundRect', 'ellipse', 'parallelogram', 'homePlate', 'chevron',
+        'upArrow', 'downArrow', 'rightArrow', 'leftArrow', 'line', 'snip1Rect',
+        'round2SameRect', 'round2DiagRect',
+    }
+    any_effective_change = _apply_shape_corrections(
+        patch, sp_by_id, bp, src_lab, rejected_patch_items, enforced_shapes, anchor_by_id,
+        non_intrinsic_text_centers, icon_centers, overlapping_ids, anchor_list, fg_ink_mask, gray_src,
+        _lock, any_effective_change, valid_geoms,
+    )
+    tb_by_id = {t.id: t for t in bp.text_blocks}
+    enforced_texts: dict[str, dict] = {}
+    any_effective_change = _apply_text_corrections(
+        patch, tb_by_id, orig_tn_by_id, enforced_texts, anchor_by_id, pack, overlapping_ids,
+        anchor_list, enforced_shapes, rejected_patch_items, _lock, any_effective_change,
+    )
+    touched_shapes: set[str] = {sp.id for sp in (patch.shape_patches or [])} | {ash.id for ash in (patch.added_shapes or [])}
+    bbox_patched_shapes: set[str] = {
+        sp.id for sp in (patch.shape_patches or [])
+        if sp.bbox is not None or sp.anchor_id is not None
+    } | {ash.id for ash in (patch.added_shapes or [])}
+    touched_texts: set[str] = {tp.id for tp in (patch.text_patches or [])} | {at.id for at in (patch.added_texts or [])}
+    orig_parent_of = base_state.get('parent_of') or {}
+    for s_un in bp.shapes:
+        if s_un.id not in touched_shapes and s_un.id in (base_state.get('shape_styles') or {}):
+            _lock(s_un.id, 'bbox', 'fill_color', 'stroke_color', 'geometry', 'corner_radius_px', 'adj_px')
+    touched_shape_boxes = [
+        list(s_un.bbox) for s_un in bp.shapes
+        if s_un.id in bbox_patched_shapes or s_un.id in touched_shapes
+    ]
+    frozen_text_ids: set[str] = set()
+    for t_un in bp.text_blocks:
+        if t_un.id in touched_texts:
+            continue
+        p_tid = orig_parent_of.get(t_un.id) or t_un.parent_id
+        if p_tid in bbox_patched_shapes:
+            continue
+        if any(_inter_area(t_un.bbox, sb_t) >= 0.40 * max(1.0, float(t_un.bbox[2]) * float(t_un.bbox[3])) for sb_t in touched_shape_boxes):
+            continue
+        _lock(t_un.id, 'bbox', 'size_pt', 'color', 'align', 'bold')
+        if t_un.id in orig_tn_by_id:
+            frozen_text_ids.add(t_un.id)
+    updated = _call_stage2_solver(
+        source_rgb,
+        bp,
+        ocr_lines,
+        fonts_manifest,
+        anchor_pack=pack,
+        surface_rgb=surface_rgb,
+        surface_settled_mask=surface_settled_mask,
+        masks=eff_masks,
+        previous_decorations=base_state.get('decorations'),
+        locked_fields=locked_fields,
+    )
+    for sid, style in (base_state.get('shape_styles') or {}).items():
+        if sid not in touched_shapes and style.get('fill_gradient') and sid in updated['shape_styles']:
+            for field in ('fill', 'fill_opacity', 'fill_gradient'):
+                if field in style:
+                    updated['shape_styles'][sid][field] = style[field]
+    updated['text_nodes'] = [
+        orig_tn_by_id[tn['id']] if tn['id'] in frozen_text_ids else tn
+        for tn in updated['text_nodes']
+    ]
+    fg_ink_up = build_pixel_fg_ink_mask(
+        source_rgb, updated['blueprint'], ocr_lines, anchor_pack=pack, masks=eff_masks, src_lab=src_lab,
+    )
+    sp_by_id_up = {s.id: s for s in updated['blueprint'].shapes}
+    surf_rgb = surface_rgb if isinstance(surface_rgb, np.ndarray) and surface_rgb.shape == source_rgb.shape else source_rgb
+    surf_lab = rgb_to_lab(surf_rgb)
+    settled = surface_settled_mask.astype(bool) if isinstance(surface_settled_mask, np.ndarray) and surface_settled_mask.shape == fg_ink_up.shape else np.zeros_like(fg_ink_up, dtype=bool)
+    surf_ink_mask = fg_ink_up.astype(bool) & ~settled
+    parent_of_up = updated.get('parent_of') or {}
+    tn_by_id = {str(t['id']): t for t in updated['text_nodes']}
+    _smallest_opaque_enclosing_shape, _apply_verified_fill = _prepare_verified_fills(
+        enforced_shapes, sp_by_id_up, updated, surf_ink_mask, surf_rgb, surf_lab,
+        rejected_patch_items, parent_of_up, dark_ink_hex, source_rgb, src_lab, fg_ink_up, w_img, h_img,
+        light_ink_hex,
+    )
+    for sid, ef in enforced_shapes.items():
+        if ef.get('fill_color'):
+            _apply_verified_fill(sid, str(ef['fill_color']), ef.get('fill_color_end'))
+    any_effective_change = _apply_verified_text_styles(
+        enforced_texts, tn_by_id, sp_by_id_up, parent_of_up, _smallest_opaque_enclosing_shape, updated,
+        source_rgb, src_lab, fg_ink_up, w_img, h_img, rejected_patch_items, _lock, any_effective_change,
+    )
+    updated['_locked_fields'] = updated['locked_fields'] = locked_fields
+    if base_state.get('_calibrated_tables'):
+        updated['_calibrated_tables'] = copy.deepcopy(base_state['_calibrated_tables'])
+    if 'source_panel_ids' in base_state:
+        updated['source_panel_ids'] = copy.deepcopy(base_state['source_panel_ids'])
+    updated['rejected_patch_items'] = rejected_patch_items
+    if accepted_asset_patches:
+        updated['asset_patches'] = accepted_asset_patches
+    if not any_effective_change:
+        noop_state = clone_measured_state(measured)
+        noop_state['rejected_patch_items'] = rejected_patch_items
+        return noop_state, False
+    for shape in updated['blueprint'].shapes:
+        record = updated.get('decorations', {}).get(shape.id)
+        style = updated['shape_styles'].get(shape.id)
+        if record and style and (record.get('fill') != style.get('fill')
+                                 or record.get('measurement_bbox') != shape.bbox
+                                 or record.get('fill_gradient') != style.get('fill_gradient')):
+            updated['decorations'][shape.id] = measure_decoration(
+                surf_rgb, shape, updated['blueprint'], surf_ink_mask, style, locks=locked_fields)
+    updated['text_styles'] = _sync_text_styles_dict(updated['text_nodes'])
+    return updated, True
+
+
+
+def _apply_inventory_changes(
+    dropped, bp, any_effective_change, base_state, patch, anchor_by_id, _lock, rejected_patch_items,
+):
     if dropped:
         n_before = len(bp.shapes) + len(bp.text_blocks) + len(bp.visual_assets)
         bp.shapes = [s for s in bp.shapes if s.id not in dropped]
@@ -249,241 +344,14 @@ def apply_refinement_patch(
             'adj_px': ash_copy.adj_px,
         }
         any_effective_change = True
-    sp_by_id = {s.id: s for s in bp.shapes}
-    valid_geoms = {
-        'rect', 'roundRect', 'ellipse', 'parallelogram', 'homePlate', 'chevron',
-        'upArrow', 'downArrow', 'rightArrow', 'leftArrow', 'line', 'snip1Rect',
-        'round2SameRect', 'round2DiagRect',
-    }
-    for sp in (patch.shape_patches or []):
-        target = sp_by_id.get(sp.id)
-        if target is None:
-            continue
-        from ..planning.container_envelope import is_empty_container
-        candidate = target.model_copy(deep=True)
-        for key in ("bbox", "fill_color", "stroke_width_pt", "stroke_color", "geometry"):
-            if getattr(sp, key, None) is not None:
-                setattr(candidate, key, getattr(sp, key))
-        if is_empty_container(candidate, bp, src_lab):
-            rejected_patch_items.append(f"shape_patch:{sp.id}:empty_inner_container")
-            continue
-        ef = enforced_shapes.setdefault(sp.id, {})
-        cand_bbox = list(sp.bbox) if sp.bbox is not None else None
-        matched_anc = None
-        if sp.anchor_id and sp.anchor_id in anchor_by_id:
-            matched_anc = anchor_by_id[sp.anchor_id]
-            cand_bbox = list(matched_anc.source_bbox)
-        if target.role == 'divider_line' and target.geometry == 'line' and target.fill_mode == 'none':
-            x, y, w, h = cand_bbox or target.bbox
-            if (sp.geometry in ('rect', 'roundRect') or (sp.fill_color is not None and str(sp.fill_color).lower() != 'none')) and not any(
-                x <= cx <= x + w and y <= cy <= y + h
-                for cx, cy in non_intrinsic_text_centers + icon_centers
-            ):
-                rejected_patch_items.append(f'shape_patch:{sp.id}:empty_divider_fill')
-                continue
-        if cand_bbox is not None:
-            max_delta = max(abs(float(a) - float(b)) for a, b in zip(cand_bbox, target.bbox))
-            resolves_overlap = sp.id in overlapping_ids
-            anc_match = matched_anc or _matches_cv_anchor(
-                cand_bbox, sp.anchor_id, anchor_by_id, anchor_list, src_lab, fg_ink_mask,
-                is_ellipse=(target.geometry == 'ellipse'),
-            )
-            old_edge = _box_edge_strength(gray_src, target.bbox)
-            new_edge = _box_edge_strength(gray_src, cand_bbox)
-            if (
-                not resolves_overlap
-                and not anc_match
-                and max_delta > 12.0
-                and new_edge < 0.85 * old_edge
-            ):
-                rejected_patch_items.append(
-                    f'shape_patch_bbox:{sp.id}:weaker_edge({new_edge:.1f}<{0.85 * old_edge:.1f})'
-                )
-            else:
-                target.bbox = [round(float(v), 2) for v in cand_bbox]
-                if isinstance(anc_match, CVAnchor):
-                    target.anchor_id = anc_match.id
-                    target.bbox_source = 'cv_anchor'
-                ef['bbox'] = list(target.bbox)
-                _lock(sp.id, 'bbox')
-                any_effective_change = True
-        if sp.geometry is not None and sp.geometry in valid_geoms:
-            target.geometry = sp.geometry  # type: ignore[assignment]
-            ef['geometry'] = sp.geometry
-            _lock(sp.id, 'geometry')
-            any_effective_change = True
-        if sp.fill_color is not None:
-            target.fill_color = sp.fill_color.upper()
-            ef['fill_color'] = sp.fill_color.upper()
-            _lock(sp.id, 'fill_color')
-            if sp.fill_color_end is not None:
-                target.fill_color_end = sp.fill_color_end.upper()
-                ef['fill_color_end'] = sp.fill_color_end.upper()
-                _lock(sp.id, 'fill_color_end')
-            any_effective_change = True
-        if sp.fill_opacity is not None:
-            target.fill_opacity = float(sp.fill_opacity)
-            ef['fill_opacity'] = float(sp.fill_opacity)
-            _lock(sp.id, 'fill_opacity')
-            any_effective_change = True
-        if sp.stroke_color is not None:
-            target.stroke_color = sp.stroke_color.upper()
-            ef['stroke_color'] = sp.stroke_color.upper()
-            _lock(sp.id, 'stroke_color')
-            any_effective_change = True
-        if sp.stroke_width_pt is not None:
-            target.stroke_width_pt = float(sp.stroke_width_pt)
-            ef['stroke_width_pt'] = float(sp.stroke_width_pt)
-            _lock(sp.id, 'stroke_color')
-            any_effective_change = True
-        if sp.corner_radius_px is not None:
-            target.corner_radius_px = float(sp.corner_radius_px)
-            ef['corner_radius_px'] = float(sp.corner_radius_px)
-            _lock(sp.id, 'corner_radius_px')
-            any_effective_change = True
-        if sp.adj_px is not None:
-            target.adj_px = float(sp.adj_px)
-            ef['adj_px'] = float(sp.adj_px)
-            _lock(sp.id, 'adj_px')
-            any_effective_change = True
-    tb_by_id = {t.id: t for t in bp.text_blocks}
-    enforced_texts: dict[str, dict] = {}
-    for tp in (patch.text_patches or []):
-        tb_t = tb_by_id.get(tp.id)
-        orig_tn = orig_tn_by_id.get(tp.id)
-        if tb_t is None and orig_tn is None:
-            continue
-        ef_t = enforced_texts.setdefault(tp.id, {})
-        cand_t_bbox = list(tp.bbox) if tp.bbox is not None else None
-        if tp.anchor_id and tp.anchor_id in anchor_by_id:
-            cand_t_bbox = list(anchor_by_id[tp.anchor_id].source_bbox)
-        elif tp.anchor_id and pack is not None:
-            cln_m = next((c for c in pack.ocr_lines if c.id == tp.anchor_id), None)
-            if cln_m is not None:
-                cand_t_bbox = list(cln_m.clean_bbox)
-        if cand_t_bbox is not None:
-            ref_bb = (
-                (orig_tn.get('orig_bbox') or orig_tn['bbox'])
-                if orig_tn is not None
-                else tb_t.bbox  # type: ignore[union-attr]
-            )
-            cx_old, cy_old = ref_bb[0] + ref_bb[2] * 0.5, ref_bb[1] + ref_bb[3] * 0.5
-            cx_new, cy_new = float(cand_t_bbox[0]) + float(cand_t_bbox[2]) * 0.5, float(cand_t_bbox[1]) + float(cand_t_bbox[3]) * 0.5
-            resolves_overlap = tp.id in overlapping_ids or (tb_t is not None and (tb_t.parent_id or '') in overlapping_ids)
-            has_anchor = bool(tp.anchor_id) or any(_iou(cand_t_bbox, a.source_bbox) >= 0.45 for a in anchor_list)
-            in_new_pill = any(
-                ef_s.get('bbox') is not None
-                and ef_s['bbox'][0] - 4.0 <= cx_new <= ef_s['bbox'][0] + ef_s['bbox'][2] + 4.0
-                and ef_s['bbox'][1] - 4.0 <= cy_new <= ef_s['bbox'][1] + ef_s['bbox'][3] + 4.0
-                for ef_s in enforced_shapes.values()
-            )
-            shifted_far = (
-                abs(float(cand_t_bbox[0]) - ref_bb[0]) > 12.0
-                or abs(float(cand_t_bbox[1]) - ref_bb[1]) > 12.0
-                or math.hypot(cx_new - cx_old, cy_new - cy_old) > 12.0
-            )
-            if shifted_far and not resolves_overlap and not has_anchor and not in_new_pill:
-                rejected_patch_items.append(f'text_patch_bbox:{tp.id}:shift>12px')
-            else:
-                clean_tbb = [round(float(v), 2) for v in cand_t_bbox]
-                if tb_t is not None:
-                    tb_t.bbox = list(clean_tbb)
-                ef_t['bbox'] = list(clean_tbb)
-                _lock(tp.id, 'bbox')
-                any_effective_change = True
-        if tp.size_pt is not None:
-            ef_t['size_pt'] = round(float(tp.size_pt), 1)
-            _lock(tp.id, 'size_pt')
-            any_effective_change = True
-        if tp.color is not None:
-            ef_t['req_color'] = tp.color.upper()
-        if tp.align is not None:
-            if tb_t is not None:
-                tb_t.align = tp.align
-            ef_t['align'] = tp.align
-            _lock(tp.id, 'align')
-            any_effective_change = True
-        if tp.bold is not None:
-            if tb_t is not None:
-                tb_t.bold = bool(tp.bold)
-            ef_t['bold'] = bool(tp.bold)
-            _lock(tp.id, 'bold')
-            any_effective_change = True
-        if tp.text is not None:
-            cleaned_txt = strip_hallucinated_pictographs(tp.text)
-            new_txt = (cleaned_txt or '').strip()
-            if new_txt and not contains_pictograph(new_txt):
-                tb_exp = str(tb_t.explicit_text or '') if tb_t is not None else ''
-                old_raw = str((orig_tn or {}).get('source_text') or (orig_tn or {}).get('text') or tb_exp or '')
-                cur_txt = str((orig_tn or {}).get('text') or old_raw)
-                if any(_helpers_patch_request._is_pure_formatting_edit(c_old, new_txt) for c_old in (old_raw, cur_txt, tb_exp) if c_old):
-                    rejected_patch_items.append(f'text_patch_text:{tp.id}:pure_formatting')
-                else:
-                    if tb_t is not None:
-                        tb_t.explicit_text = new_txt
-                        if tb_t.ocr_ids:
-                            tb_t.ocr_correction = new_txt
-                    ef_t['text'] = new_txt
-                    ef_t['source_text'] = old_raw or new_txt
-                    _lock(tp.id, 'text')
-                    any_effective_change = True
-    touched_shapes: set[str] = {sp.id for sp in (patch.shape_patches or [])} | {ash.id for ash in (patch.added_shapes or [])}
-    bbox_patched_shapes: set[str] = {
-        sp.id for sp in (patch.shape_patches or [])
-        if sp.bbox is not None or sp.anchor_id is not None
-    } | {ash.id for ash in (patch.added_shapes or [])}
-    touched_texts: set[str] = {tp.id for tp in (patch.text_patches or [])} | {at.id for at in (patch.added_texts or [])}
-    orig_parent_of = base_state.get('parent_of') or {}
-    for s_un in bp.shapes:
-        if s_un.id not in touched_shapes and s_un.id in (base_state.get('shape_styles') or {}):
-            _lock(s_un.id, 'bbox', 'fill_color', 'stroke_color', 'geometry', 'corner_radius_px', 'adj_px')
-    touched_shape_boxes = [
-        list(s_un.bbox) for s_un in bp.shapes
-        if s_un.id in bbox_patched_shapes or s_un.id in touched_shapes
-    ]
-    frozen_text_ids: set[str] = set()
-    for t_un in bp.text_blocks:
-        if t_un.id in touched_texts:
-            continue
-        p_tid = orig_parent_of.get(t_un.id) or t_un.parent_id
-        if p_tid in bbox_patched_shapes:
-            continue
-        if any(_inter_area(t_un.bbox, sb_t) >= 0.40 * max(1.0, float(t_un.bbox[2]) * float(t_un.bbox[3])) for sb_t in touched_shape_boxes):
-            continue
-        _lock(t_un.id, 'bbox', 'size_pt', 'color', 'align', 'bold')
-        if t_un.id in orig_tn_by_id:
-            frozen_text_ids.add(t_un.id)
-    updated = _osr_ns._call_stage2_solver(
-        source_rgb,
-        bp,
-        ocr_lines,
-        fonts_manifest,
-        anchor_pack=pack,
-        surface_rgb=surface_rgb,
-        surface_settled_mask=surface_settled_mask,
-        masks=eff_masks,
-        previous_decorations=base_state.get('decorations'),
-        locked_fields=locked_fields,
-    )
-    for sid, style in (base_state.get('shape_styles') or {}).items():
-        if sid not in touched_shapes and style.get('fill_gradient') and sid in updated['shape_styles']:
-            for field in ('fill', 'fill_opacity', 'fill_gradient'):
-                if field in style:
-                    updated['shape_styles'][sid][field] = style[field]
-    updated['text_nodes'] = [
-        orig_tn_by_id[tn['id']] if tn['id'] in frozen_text_ids else tn
-        for tn in updated['text_nodes']
-    ]
-    fg_ink_up = build_pixel_fg_ink_mask(
-        source_rgb, updated['blueprint'], ocr_lines, anchor_pack=pack, masks=eff_masks, src_lab=src_lab,
-    )
-    sp_by_id_up = {s.id: s for s in updated['blueprint'].shapes}
-    surf_rgb = surface_rgb if isinstance(surface_rgb, np.ndarray) and surface_rgb.shape == source_rgb.shape else source_rgb
-    surf_lab = rgb_to_lab(surf_rgb)
-    settled = surface_settled_mask.astype(bool) if isinstance(surface_settled_mask, np.ndarray) and surface_settled_mask.shape == fg_ink_up.shape else np.zeros_like(fg_ink_up, dtype=bool)
-    surf_ink_mask = fg_ink_up.astype(bool) & ~settled
-    parent_of_up = updated.get('parent_of') or {}
-    tn_by_id = {str(t['id']): t for t in updated['text_nodes']}
+    return any_effective_change, accepted_asset_patches, non_intrinsic_text_centers, icon_centers, enforced_shapes
+
+
+def _prepare_verified_fills(
+    enforced_shapes, sp_by_id_up, updated, surf_ink_mask, surf_rgb, surf_lab,
+    rejected_patch_items, parent_of_up, dark_ink_hex, source_rgb, src_lab, fg_ink_up, w_img, h_img,
+    light_ink_hex,
+):
     for sid, ef in enforced_shapes.items():
         sh_obj = sp_by_id_up.get(sid)
         st = updated['shape_styles'].setdefault(sid, {'fill': 'FFFFFF'})
@@ -599,9 +467,13 @@ def apply_refinement_patch(
                 for p in tn_c.get('paragraphs', []):
                     p['color'] = best_hex
         return True
-    for sid, ef in enforced_shapes.items():
-        if ef.get('fill_color'):
-            _apply_verified_fill(sid, str(ef['fill_color']), ef.get('fill_color_end'))
+    return _smallest_opaque_enclosing_shape, _apply_verified_fill
+
+
+def _apply_verified_text_styles(
+    enforced_texts, tn_by_id, sp_by_id_up, parent_of_up, _smallest_opaque_enclosing_shape, updated,
+    source_rgb, src_lab, fg_ink_up, w_img, h_img, rejected_patch_items, _lock, any_effective_change,
+):
     for tid, ef_t in enforced_texts.items():
         tn = tn_by_id.get(tid)
         if not tn:
@@ -683,7 +555,7 @@ def apply_refinement_patch(
             tn['text_override_reason'] = 'vlm_review_ocr_correction'
             old_paras = tn.get('paragraphs')
             if old_paras:
-                strip_bul_fn = getattr(_style_measure, '_strip_bullet_prefix', None)
+                strip_bul_fn = _strip_bullet_prefix
                 raw_lines_n = [ln_s.strip() for ln_s in new_txt.splitlines() if ln_s.strip()]
                 tpl = old_paras[0]
                 has_bul = bool(tpl.get('bullet'))
@@ -708,26 +580,6 @@ def apply_refinement_patch(
                 ]
             else:
                 tn['text'] = new_txt
-    updated['_locked_fields'] = updated['locked_fields'] = locked_fields
-    if base_state.get('_calibrated_tables'):
-        updated['_calibrated_tables'] = copy.deepcopy(base_state['_calibrated_tables'])
-    if 'source_panel_ids' in base_state:
-        updated['source_panel_ids'] = copy.deepcopy(base_state['source_panel_ids'])
-    updated['rejected_patch_items'] = rejected_patch_items
-    if accepted_asset_patches:
-        updated['asset_patches'] = accepted_asset_patches
-    if not any_effective_change:
-        noop_state = clone_measured_state(measured)
-        noop_state['rejected_patch_items'] = rejected_patch_items
-        return noop_state, False
-    for shape in updated['blueprint'].shapes:
-        record = updated.get('decorations', {}).get(shape.id)
-        style = updated['shape_styles'].get(shape.id)
-        if record and style and (record.get('fill') != style.get('fill')
-                                 or record.get('measurement_bbox') != shape.bbox
-                                 or record.get('fill_gradient') != style.get('fill_gradient')):
-            updated['decorations'][shape.id] = _style_measure.measure_decoration(
-                surf_rgb, shape, updated['blueprint'], surf_ink_mask, style, locks=locked_fields)
-    updated['text_styles'] = _style_measure._sync_text_styles_dict(updated['text_nodes'])
-    return updated, True
-__all__ = [name for name in globals() if not name.startswith("__") and name != "_osr_ns"]
+    return any_effective_change
+
+__all__ = [name for name in globals() if not name.startswith("__")]

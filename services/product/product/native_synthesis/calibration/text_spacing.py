@@ -1,10 +1,10 @@
 """Fit an editable line's height and character advance independently from its actual Office rendering."""
+from .text_calibration import _observed_rows, _source_line_boxes
 
 from copy import deepcopy
 
 import numpy as np
 
-from ..text_calibration import _observed_rows, _source_line_boxes
 
 
 def propose_text_spacing(source, rendered, ir, office_lines):

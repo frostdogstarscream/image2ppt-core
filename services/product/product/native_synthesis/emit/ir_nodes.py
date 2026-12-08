@@ -1,8 +1,9 @@
 """Stage 6 SlideIR 0.1 DAG-topological emitter synchronized with `scripts/ir.mjs` & `scripts/pptx_xml.py`."""
 from __future__ import annotations
+from ..core.suppression import _is_text_in_asset_cavity
 from .ir_normalize import normalize_ir_groups
-from .resource_staging import stage_card_resource
-from . import group_order as _helpers_group_order
+from .resource_staging import encode_card_resource
+import product.native_synthesis.emit.group_order as _helpers_group_order
 from ..core.geometry import clamp_canvas_bbox as _clamp_canvas_bbox
 from ..core.geometry import square_canvas_bbox as _square_canvas_bbox
 from ..core.geometry import inter_area as _inter_area
@@ -10,12 +11,12 @@ from ..core.geometry import center_in as _center_in
 from ..core.units import snap_half_pt
 import math
 import copy
+import hashlib
 import re
 import numpy as np
 from pathlib import Path
 from ...materialize import digest, write
 from ..contracts import AssetBundle, NativeShapeSpec, NativeSlideBlueprint
-from ..asset_cutout import _is_text_in_asset_cavity
 _VALID_IMAGE_CLIPS = frozenset({'rect', 'roundRect', 'ellipse'})
 _VALID_PARAGRAPH_KEYS = frozenset({
     'text',
@@ -30,7 +31,6 @@ _VALID_PARAGRAPH_KEYS = frozenset({
     'bullet',
     'runs',
 })
-from .. import synthesizer as _legacy_ns
 def serialize_font(font):
     """Snap down when nearest-half rounding would exceed the measured ceiling."""
     size = max(1., min(400., float(font['size_pt'])))
@@ -39,7 +39,7 @@ def serialize_font(font):
             'size_pt': snap_half_pt(size, floor=1., ceiling=ceiling)}
 
 
-def serialize_ir_nodes(normalized, bg_result, out_root, cw, ch):
+def serialize_ir_nodes(normalized, bg_result, cw, ch):
     measured = normalized['measured']
     bp = normalized['bp']
     assets_list = normalized['assets_list']
@@ -56,22 +56,7 @@ def serialize_ir_nodes(normalized, bg_result, out_root, cw, ch):
     ir_evidence: list[dict] = []
     ir_assets: list[dict] = []
     ir_groups: list[dict] = []
-    if bg_result.get('asset_id') and bg_result.get('asset_path'):
-        bg_ev_id = 'ev-bg-clean'
-        ir_evidence.append({
-            'id': bg_ev_id,
-            'kind': 'image',
-            'bbox': [0.0, 0.0, float(cw), float(ch)],
-            'description': 'Clean scenery background plate with UI shapes and text removed',
-        })
-        ir_assets.append({
-            'id': bg_result['asset_id'],
-            'path': bg_result['asset_path'],
-            'purpose': 'cleaned_background',
-            'sha256': bg_result['sha256'],
-            'contains_evidence_ids': [bg_ev_id],
-            'description': 'Clean scenery background plate',
-        })
+    _serialize_background_asset(bg_result, ir_evidence, cw, ch, ir_assets)
     z_seq = 1
     used_group_ids: set[str] = set()
     all_reserved_ids = set(shape_by_id) | set(text_by_id) | set(asset_by_id)
@@ -109,13 +94,13 @@ def serialize_ir_nodes(normalized, bg_result, out_root, cw, ch):
                     and np.any(alpha == 255)
                     and (alpha >= 200).sum() / max(1, (alpha > 0).sum()) >= 0.35
                 ):
-                    path = stage_card_resource(rgba, out_root)
+                    relative_path, payload = encode_card_resource(rgba)
                     ir_assets.append(
                         {
                             'id': f'ast-card-{s.id}',
-                            'path': path.relative_to(out_root).as_posix(),
+                            'path': relative_path,
                             'purpose': 'module',
-                            'sha256': digest(path),
+                            'sha256': hashlib.sha256(payload).hexdigest(),
                             'contains_evidence_ids': [],
                             'description': 'Text-free card with integral glow',
                         }
@@ -270,76 +255,9 @@ def serialize_ir_nodes(normalized, bg_result, out_root, cw, ch):
         if paragraph_runs and not is_multiline:
             raw_paras = [{'text': t_text, 'font': font_spec, 'bold': t_bold,
                           'color': t_color, 'align': t_align, 'runs': paragraph_runs}]
-        if raw_paras or is_multiline:
-            default_lsp = round(float(tn.get('line_spacing_pt') or (font_spec['size_pt'] * 1.35)), 1)
-            lines_split = t_text.split('\n')
-            built_paras: list[dict] = []
-            if isinstance(raw_paras, list) and len(raw_paras) == len(lines_split) and all(
-                isinstance(p, dict) and p.get('text') and '\n' not in str(p.get('text')) for p in raw_paras
-            ):
-                for p_raw, line_s in zip(raw_paras, lines_split):
-                    p_clean: dict = {k: copy.deepcopy(v) for k, v in p_raw.items() if k in _VALID_PARAGRAPH_KEYS and v is not None}
-                    p_clean['text'] = line_s
-                    p_clean['font'] = serialize_font(p_clean.get('font') or font_spec)
-                    p_clean['bold'] = bool(p_clean.get('bold', t_bold))
-                    p_clean['color'] = str(p_clean.get('color') or t_color).lstrip('#').upper()
-                    if p_clean.get('align') not in ('left', 'center', 'right'):
-                        p_clean['align'] = t_align
-                    p_clean['line_spacing_pt'] = round(max(1.0, float(p_clean.get('line_spacing_pt') or default_lsp)), 1)
-                    if 'runs' in p_clean:
-                        norm_r = _helpers_group_order._normalize_paragraph_runs(p_clean.get('runs'), line_s, p_clean['bold'])
-                        if norm_r:
-                            p_clean['runs'] = norm_r
-                        else:
-                            p_clean.pop('runs', None)
-                    built_paras.append(p_clean)
-            elif all(len(ls) > 0 for ls in lines_split):
-                for line_s in lines_split:
-                    built_paras.append({
-                        'text': line_s,
-                        'font': dict(font_spec),
-                        'bold': t_bold,
-                        'color': t_color,
-                        'align': t_align,
-                        'line_spacing_pt': default_lsp,
-                    })
-            if built_paras and '\n'.join(p['text'] for p in built_paras) == t_text:
-                t_node['paragraphs'] = built_paras
-            if tn.get('line_spacing_pt'):
-                t_node['line_spacing_pt'] = round(max(1.0, float(tn['line_spacing_pt'])), 1)
-        else:
-            if tn.get('runs') and isinstance(tn['runs'], list):
-                valid_runs = [
-                    {
-                        'text': str(r['text']),
-                        'color': str(r.get('color') or t_color).lstrip('#').upper(),
-                        'bold': bool(r.get('bold', t_bold)),
-                    }
-                    for r in tn['runs']
-                    if isinstance(r, dict) and r.get('text') and '\n' not in str(r['text'])
-                ]
-                if valid_runs and ''.join(r['text'] for r in valid_runs) == t_text:
-                    t_node['runs'] = valid_runs
-            if tn.get('line_spacing_pt'):
-                t_node['line_spacing_pt'] = round(max(1.0, float(tn['line_spacing_pt'])), 1)
-        if (tn.get('character_spacing_pt') is not None
-                and not t_node.get('runs') and not t_node.get('paragraphs')
-                and '\n' not in t_node['text']):
-            t_node['character_spacing_pt'] = tn['character_spacing_pt']
-        for paragraph in t_node.get('paragraphs', []):
-            if paragraph.get('bullet'):
-                prefix = re.match(r'^\s*(?:(?:[\u25aa\u2022\u25cf\u25c6]\s*)|(?:-\s+))+', paragraph.get('text', '')) or re.match(r'^\u2009+', paragraph.get('text', ''))
-                if prefix and paragraph['text'][prefix.end():].strip():
-                    count = prefix.end()
-                    paragraph['text'] = paragraph['text'][count:]
-                    for run in paragraph.get('runs', []):
-                        removed = min(count, len(run.get('text', '')))
-                        run['text'] = run.get('text', '')[removed:]
-                        count -= removed
-                    if 'runs' in paragraph:
-                        paragraph['runs'] = [r for r in paragraph['runs'] if r.get('text')]
-                        if not paragraph['runs']:
-                            paragraph.pop('runs')
+        _serialize_text_paragraphs(
+            raw_paras, is_multiline, tn, font_spec, t_text, t_bold, t_color, t_align, t_node,
+        )
         if t_node.get('paragraphs'):
             t_node['text'] = '\n'.join(p['text'] for p in t_node['paragraphs'])
         if ev_text != t_node['text'] and not t_node.get('text_override_reason'):
@@ -355,4 +273,100 @@ def serialize_ir_nodes(normalized, bg_result, out_root, cw, ch):
     verified_groups = normalize_ir_groups(ir_nodes, ir_groups)
     return ir_nodes, ir_evidence, ir_assets, verified_groups
 
-__all__ = [name for name in globals() if not name.startswith('__') and name != '_legacy_ns']
+
+
+
+def _serialize_background_asset(bg_result, ir_evidence, cw, ch, ir_assets):
+    if bg_result.get('asset_id') and bg_result.get('asset_path'):
+        bg_ev_id = 'ev-bg-clean'
+        ir_evidence.append({
+            'id': bg_ev_id,
+            'kind': 'image',
+            'bbox': [0.0, 0.0, float(cw), float(ch)],
+            'description': 'Clean scenery background plate with UI shapes and text removed',
+        })
+        ir_assets.append({
+            'id': bg_result['asset_id'],
+            'path': bg_result['asset_path'],
+            'purpose': 'cleaned_background',
+            'sha256': bg_result['sha256'],
+            'contains_evidence_ids': [bg_ev_id],
+            'description': 'Clean scenery background plate',
+        })
+
+
+def _serialize_text_paragraphs(
+    raw_paras, is_multiline, tn, font_spec, t_text, t_bold, t_color, t_align, t_node,
+):
+    if raw_paras or is_multiline:
+        default_lsp = round(float(tn.get('line_spacing_pt') or (font_spec['size_pt'] * 1.35)), 1)
+        lines_split = t_text.split('\n')
+        built_paras: list[dict] = []
+        if isinstance(raw_paras, list) and len(raw_paras) == len(lines_split) and all(
+            isinstance(p, dict) and p.get('text') and '\n' not in str(p.get('text')) for p in raw_paras
+        ):
+            for p_raw, line_s in zip(raw_paras, lines_split):
+                p_clean: dict = {k: copy.deepcopy(v) for k, v in p_raw.items() if k in _VALID_PARAGRAPH_KEYS and v is not None}
+                p_clean['text'] = line_s
+                p_clean['font'] = serialize_font(p_clean.get('font') or font_spec)
+                p_clean['bold'] = bool(p_clean.get('bold', t_bold))
+                p_clean['color'] = str(p_clean.get('color') or t_color).lstrip('#').upper()
+                if p_clean.get('align') not in ('left', 'center', 'right'):
+                    p_clean['align'] = t_align
+                p_clean['line_spacing_pt'] = round(max(1.0, float(p_clean.get('line_spacing_pt') or default_lsp)), 1)
+                if 'runs' in p_clean:
+                    norm_r = _helpers_group_order._normalize_paragraph_runs(p_clean.get('runs'), line_s, p_clean['bold'])
+                    if norm_r:
+                        p_clean['runs'] = norm_r
+                    else:
+                        p_clean.pop('runs', None)
+                built_paras.append(p_clean)
+        elif all(len(ls) > 0 for ls in lines_split):
+            for line_s in lines_split:
+                built_paras.append({
+                    'text': line_s,
+                    'font': dict(font_spec),
+                    'bold': t_bold,
+                    'color': t_color,
+                    'align': t_align,
+                    'line_spacing_pt': default_lsp,
+                })
+        if built_paras and '\n'.join(p['text'] for p in built_paras) == t_text:
+            t_node['paragraphs'] = built_paras
+        if tn.get('line_spacing_pt'):
+            t_node['line_spacing_pt'] = round(max(1.0, float(tn['line_spacing_pt'])), 1)
+    else:
+        if tn.get('runs') and isinstance(tn['runs'], list):
+            valid_runs = [
+                {
+                    'text': str(r['text']),
+                    'color': str(r.get('color') or t_color).lstrip('#').upper(),
+                    'bold': bool(r.get('bold', t_bold)),
+                }
+                for r in tn['runs']
+                if isinstance(r, dict) and r.get('text') and '\n' not in str(r['text'])
+            ]
+            if valid_runs and ''.join(r['text'] for r in valid_runs) == t_text:
+                t_node['runs'] = valid_runs
+        if tn.get('line_spacing_pt'):
+            t_node['line_spacing_pt'] = round(max(1.0, float(tn['line_spacing_pt'])), 1)
+    if (tn.get('character_spacing_pt') is not None
+            and not t_node.get('runs') and not t_node.get('paragraphs')
+            and '\n' not in t_node['text']):
+        t_node['character_spacing_pt'] = tn['character_spacing_pt']
+    for paragraph in t_node.get('paragraphs', []):
+        if paragraph.get('bullet'):
+            prefix = re.match(r'^\s*(?:(?:[\u25aa\u2022\u25cf\u25c6]\s*)|(?:-\s+))+', paragraph.get('text', '')) or re.match(r'^\u2009+', paragraph.get('text', ''))
+            if prefix and paragraph['text'][prefix.end():].strip():
+                count = prefix.end()
+                paragraph['text'] = paragraph['text'][count:]
+                for run in paragraph.get('runs', []):
+                    removed = min(count, len(run.get('text', '')))
+                    run['text'] = run.get('text', '')[removed:]
+                    count -= removed
+                if 'runs' in paragraph:
+                    paragraph['runs'] = [r for r in paragraph['runs'] if r.get('text')]
+                    if not paragraph['runs']:
+                        paragraph.pop('runs')
+
+__all__ = [name for name in globals() if not name.startswith('__')]

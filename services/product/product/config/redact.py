@@ -6,6 +6,7 @@ import os
 import re
 from typing import Iterable
 
+active_config = ContextVar('image2ppt_active_config', default=None)
 active_pool = ContextVar('native_worker_key_pool', default=None)
 
 SECRET_ENV_VARS = tuple(prefix + suffix for prefix in (
@@ -21,7 +22,6 @@ def secret_fingerprint(secret: str) -> str:
 
 
 def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
-    from .loader import active_config
     secrets = list(extra_secrets)
     cfg, pool = active_config.get(), active_pool.get()
     if cfg is not None:

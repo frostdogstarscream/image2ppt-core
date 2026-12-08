@@ -1,7 +1,11 @@
 """Style layout: containment dag."""
 from __future__ import annotations
+from ..perception.canvas_field import measure_boundary_de2000
+from ..perception.cv_discovery import dark_banner_surface_bbox
+from ..planning.sanitize_rules import _ground_compact_children
+from ..planning.sanitize_rules import _release_sibling_anchor_collisions
+from ..planning.sanitize_rules import rejects_anchor_geometry
 
-from ..blueprint import _ground_compact_children
 from ..contracts import CVAnchor
 from ..contracts import NativeShapeSpec
 from ..contracts import TextBlockSpec
@@ -9,8 +13,6 @@ from ..contracts import VisualAssetSpec
 from ..core.geometry import center_in as _center_in
 from ..core.geometry import clip_box_preserve_extent as _clip_box
 from ..core.geometry import inter_area as _inter
-from ..cv_anchors import dark_banner_surface_bbox
-from ..cv_anchors import measure_boundary_de2000
 from .typography_primitives import (_is_locked)
 
 
@@ -274,7 +276,6 @@ def crossing_frames(header, shapes):
 def _ground_source_boxes(bp, pack, src_lab, w_img, h_img, lf, local_masks):
     rejected_aids = set(bp.rejected_anchor_ids or [])
     anchor_by_id: dict[str, CVAnchor] = {a.id: a for a in pack.anchors if a.id not in rejected_aids}
-    from ..blueprint import _release_sibling_anchor_collisions
     _release_sibling_anchor_collisions(bp.shapes)
     _ground_compact_children(bp, anchor_by_id, w_img, h_img, lf)
     source_bboxes: dict[str, list[float]] = {}
@@ -302,7 +303,6 @@ def _ground_source_boxes(bp, pack, src_lab, w_img, h_img, lf, local_masks):
                 it for it in [*bp.shapes, *bp.visual_assets, *bp.text_blocks]
                 if it.id != s.id and getattr(it, 'parent_id', None) == s.id and _center_in(it.bbox, orig_bb)
             ]
-            from ..blueprint import rejects_anchor_geometry
             unsafe_geometry = rejects_anchor_geometry(
                 s, orig_bb, cand_bb, [it.bbox for it in explicit_kids_in_orig], anchor_peers,
             )
@@ -397,7 +397,7 @@ def _display_backing_evidence(measured, source, lab, shape):
     import numpy as np
     from ..core.color_lab import delta_e_cie2000
     from ..planning.sanitize_rules import _is_clean_overlay_card_surface
-    from .decorations import _ridge_outline
+    from ..perception.ridge_outline import _ridge_outline
     bp = measured['blueprint']
     height, width = source.shape[:2]
     masks = measured.get('masks') or {}

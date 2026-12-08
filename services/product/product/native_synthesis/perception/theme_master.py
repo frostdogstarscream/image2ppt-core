@@ -279,125 +279,9 @@ def extract_deck_master_and_theme(
         if len(members) >= 2:
             aligned_list: list[np.ndarray] = []
             inv_affines: list[tuple[np.ndarray, np.ndarray]] = []
-            for m_i in members:
-                if m_i == ref_i:
-                    aligned_list.append(imgs_rgb[m_i])
-                    inv_affines.append((np.ones(3, dtype=np.float32), np.zeros(3, dtype=np.float32)))
-                else:
-                    unm = (~fg_masks[ref_i]) & (~fg_masks[m_i])
-                    if int(unm.sum()) < 256:
-                        unm = np.ones((h, w), dtype=bool)
-                    g, off = _fit_channel_affine(imgs_rgb[ref_i], imgs_rgb[m_i], unm)
-                    aligned_list.append(_apply_affine(imgs_rgb[m_i], g, off))
-                    inv_g = 1.0 / np.maximum(g, 1e-4)
-                    inv_off = -off * inv_g
-                    inv_affines.append((inv_g.astype(np.float32), inv_off.astype(np.float32)))
-
-            stack_f32 = np.stack(aligned_list, axis=0).astype(np.float32)  # (K, H, W, 3)
-            unmasked_stack = np.stack([~fg_masks[m_i] for m_i in members], axis=0)  # (K, H, W)
-            k_cnt = len(members)
-            min_static_agree = max(2, int(math.ceil(0.4 * k_cnt)))
-
-            # 1. Raw cross-slide pixel agreement (catches static waves/mountains/grids; exclude foreground at every slide height!)
-            raw_med = np.median(stack_f32, axis=0)
-            raw_agree = np.abs(stack_f32 - raw_med[None, ...]).max(axis=-1) <= 6.5
-            foreground_agree_count = raw_agree.sum(axis=0)
-            raw_agree &= unmasked_stack
-            raw_agree_cnt = raw_agree.sum(axis=0)
-
-            # 2. Unmasked clean background samples (recovers background behind cards where >=2 siblings expose it)
-            unm_cnt = unmasked_stack.sum(axis=0)
-            masked_vals = np.where(unmasked_stack[..., None], stack_f32, np.nan)
-            with np.errstate(all='ignore'), warnings.catch_warnings():
-                warnings.simplefilter('ignore', RuntimeWarning)
-                unm_med = np.nanmedian(masked_vals, axis=0)
-                unm_mad = np.nanmedian(np.abs(masked_vals - unm_med[None, ...]), axis=0).max(axis=-1)
-            unm_valid = (unm_cnt >= 2) & np.isfinite(unm_mad) & (unm_mad <= 4.5)
-
-            use_samples = np.where(unm_valid[None, ...], unmasked_stack, raw_agree)
-            master_valid_mask = unm_valid | (raw_agree_cnt >= min_static_agree)
-            master_plate = _geometric_median_stack(stack_f32, use_samples, n_iter=3)
-
-            # Fill any remaining uncovered pixels from smooth canvas field of master_plate
-            if not master_valid_mask.all():
-                f_rgb, _, _, _, _ = _estimate_canvas_field_lab(master_plate, excluded_mask=~master_valid_mask)
-                master_plate = np.where(master_valid_mask[..., None], master_plate, np.clip(np.rint(f_rgb), 0, 255).astype(np.uint8))
-
-            # Cross-slide invariant header brand logo detection via connected-component clustering (never quadrant min..max!)
-            hdr_h = max(16, int(0.14 * h))
-            master_logo_bbox = None
-            master_logo_boxes = []
-            ocr_mask = np.zeros((h, w), dtype=bool)
-            for member in members:
-                for line in ocr_lists[member]:
-                    box = line.get('bbox') if isinstance(line, dict) else getattr(line, 'raw_bbox', None)
-                    if box and len(box) == 4:
-                        ocr_mask |= _box_mask(box, h, w, pad=6)
-            non_ocr_agree = np.where(ocr_mask, 0, foreground_agree_count)
-            raw_med_u8 = np.clip(np.rint(raw_med), 0, 255).astype(np.uint8)
-            left_header_artifacts = np.zeros((h, w), dtype=bool)
-            for hdr_x0, hdr_x1 in ((int(.62*w), w), (0, int(.28*w))):
-                if hdr_x1 - hdr_x0 >= 24:
-                    left_corner = hdr_x0 == 0
-                    hdr_plate_lab = rgb_to_lab(np.clip(np.rint(raw_med[:hdr_h, hdr_x0:hdr_x1]), 0, 255).astype(np.uint8))
-                    outer_border = hdr_plate_lab[:, :2] if left_corner else hdr_plate_lab[:, -2:]
-                    bdr_h = np.concatenate([hdr_plate_lab[:2, :].reshape(-1, 3), outer_border.reshape(-1, 3)], axis=0)
-                    hdr_bg_lab = np.median(bdr_h, axis=0)
-                    graphic_agreement = non_ocr_agree if left_corner else foreground_agree_count
-                    hdr_fg_agree = (graphic_agreement[:hdr_h, hdr_x0:hdr_x1] >= min_static_agree) & (
-                        delta_e_cie2000(hdr_plate_lab, hdr_bg_lab) >= 8.5
-                    )
-                    if left_corner:
-                        # Even tiny rejected graphics must not survive as master scenery.
-                        left_header_artifacts[:hdr_h, hdr_x0:hdr_x1] = hdr_fg_agree
-                    if int(hdr_fg_agree.sum()) >= 24:
-                        n_lcc, _, st_lcc, _ = cv2.connectedComponentsWithStats(hdr_fg_agree.astype(np.uint8), 8)
-                        lcc_boxes = [
-                            [float(hdr_x0 + st_lcc[k, 0]), float(st_lcc[k, 1]), float(st_lcc[k, 2]), float(st_lcc[k, 3]), float(st_lcc[k, 4])]
-                            for k in range(1, n_lcc)
-                            if int(st_lcc[k, 4]) >= 12
-                        ]
-                        seeds = [b for b in lcc_boxes if b[0] <= int(.12*w) and b[2] >= 10 and b[3] >= 10
-                                 and .35 <= b[2] / max(1.0, b[3]) <= 4.0] if left_corner else lcc_boxes
-                        if seeds:
-                            # Seed at the outer corner; left candidates contain only non-OCR agreement.
-                            # Merge nearby components within a bounded logo width.
-                            seed_cc = min(seeds, key=lambda b: (b[0] + b[2]*.5, -b[4])) if left_corner else max(seeds, key=lambda b: (b[0] + b[2]*.5, b[4]))
-                            cluster = [seed_cc[:4]]
-                            changed_c = True
-                            while changed_c:
-                                changed_c = False
-                                ux0_c = min(b[0] for b in cluster)
-                                uy0_c = min(b[1] for b in cluster)
-                                ux1_c = max(b[0] + b[2] for b in cluster)
-                                uy1_c = max(b[1] + b[3] for b in cluster)
-                                for cb_c in lcc_boxes:
-                                    bb4 = cb_c[:4]
-                                    if bb4 in cluster:
-                                        continue
-                                    gx_gap = max(0.0, max(bb4[0] - ux1_c, ux0_c - (bb4[0] + bb4[2])))
-                                    gy_gap = max(0.0, max(bb4[1] - uy1_c, uy0_c - (bb4[1] + bb4[3])))
-                                    cand_w = max(ux1_c, bb4[0] + bb4[2]) - min(ux0_c, bb4[0])
-                                    if gx_gap <= 28.0 and gy_gap <= 18.0 and cand_w <= 0.28 * w:
-                                        cluster.append(bb4)
-                                        changed_c = True
-                            seed_logo = [
-                                min(b[0] for b in cluster),
-                                min(b[1] for b in cluster),
-                                max(b[0] + b[2] for b in cluster) - min(b[0] for b in cluster),
-                                max(b[1] + b[3] for b in cluster) - min(b[1] for b in cluster),
-                            ]
-                            union_boxes = ([expand_logo_bbox_cc(raw_med_u8, seed_logo)] if left_corner else
-                                           [expand_logo_bbox_cc(aligned_list[idx_m], seed_logo) for idx_m in range(k_cnt)])
-                            ux0 = min(b[0] for b in union_boxes)
-                            uy0 = min(b[1] for b in union_boxes)
-                            ux1 = max(b[0] + b[2] for b in union_boxes)
-                            uy1 = max(b[1] + b[3] for b in union_boxes)
-                            if (ux1 - ux0) <= 0.30 * w:
-                                logo_box = _clip_box([ux0, uy0, ux1 - ux0, uy1 - uy0], w, h)
-                                master_logo_boxes.append(logo_box)
-                                if master_logo_bbox is None:
-                                    master_logo_bbox = logo_box
+            min_static_agree, raw_agree_cnt, unm_mad, master_valid_mask, master_plate, master_logo_bbox, master_logo_boxes, left_header_artifacts = _measure_cluster_background(
+                members, ref_i, aligned_list, imgs_rgb, inv_affines, fg_masks, h, w, ocr_lists,
+            )
 
             # Static master scenery mask: invariant non-OCR, non-logo pixels that carry master graphics/scenery
             master_lab = rgb_to_lab(master_plate)
@@ -447,27 +331,10 @@ def extract_deck_master_and_theme(
                 'master_plate_path': plate_path_str,
                 'static_master_mask_path': static_path_str,
             }
-            for local_k, m_i in enumerate(members):
-                inv_g, inv_off = inv_affines[local_k]
-                page_plate = _apply_affine(master_plate, inv_g, inv_off)
-                p_theme = _measure_slide_theme(
-                    imgs_rgb[m_i],
-                    imgs_lab[m_i],
-                    ocr_lists[m_i],
-                    master_cluster_id=cid,
-                    master_logo_bbox=master_logo_bbox,
-                )
-                per_page[m_i] = {
-                    'source_sha256': shas[m_i],
-                    'cluster_id': cid,
-                    'theme': p_theme,
-                    'master_plate': page_plate,
-                    'master_valid_mask': master_valid_mask,
-                    'static_master_mask': static_master_mask,
-                    'master_logo_bbox': master_logo_bbox,
-                    'master_plate_ref': plate_path_str or 'master_plate',
-                    'static_master_mask_ref': static_path_str or 'static_master_mask',
-                }
+            _record_cluster_members(
+                members, inv_affines, master_plate, imgs_rgb, imgs_lab, ocr_lists, cid, master_logo_bbox,
+                per_page, shas, master_valid_mask, static_master_mask, plate_path_str, static_path_str,
+            )
         else:
             m_i = members[0]
             _, _, _, scenery_guard, _ = _estimate_canvas_field_lab(imgs_rgb[m_i], imgs_lab[m_i], excluded_mask=fg_masks[m_i])
@@ -505,3 +372,155 @@ def extract_deck_master_and_theme(
         'clusters': clusters_out,
         'per_page': per_page,
     }
+
+
+def _measure_cluster_background(
+    members, ref_i, aligned_list, imgs_rgb, inv_affines, fg_masks, h, w, ocr_lists,
+):
+    for m_i in members:
+        if m_i == ref_i:
+            aligned_list.append(imgs_rgb[m_i])
+            inv_affines.append((np.ones(3, dtype=np.float32), np.zeros(3, dtype=np.float32)))
+        else:
+            unm = (~fg_masks[ref_i]) & (~fg_masks[m_i])
+            if int(unm.sum()) < 256:
+                unm = np.ones((h, w), dtype=bool)
+            g, off = _fit_channel_affine(imgs_rgb[ref_i], imgs_rgb[m_i], unm)
+            aligned_list.append(_apply_affine(imgs_rgb[m_i], g, off))
+            inv_g = 1.0 / np.maximum(g, 1e-4)
+            inv_off = -off * inv_g
+            inv_affines.append((inv_g.astype(np.float32), inv_off.astype(np.float32)))
+
+    stack_f32 = np.stack(aligned_list, axis=0).astype(np.float32)  # (K, H, W, 3)
+    unmasked_stack = np.stack([~fg_masks[m_i] for m_i in members], axis=0)  # (K, H, W)
+    k_cnt = len(members)
+    min_static_agree = max(2, int(math.ceil(0.4 * k_cnt)))
+
+    # 1. Raw cross-slide pixel agreement (catches static waves/mountains/grids; exclude foreground at every slide height!)
+    raw_med = np.median(stack_f32, axis=0)
+    raw_agree = np.abs(stack_f32 - raw_med[None, ...]).max(axis=-1) <= 6.5
+    foreground_agree_count = raw_agree.sum(axis=0)
+    raw_agree &= unmasked_stack
+    raw_agree_cnt = raw_agree.sum(axis=0)
+
+    # 2. Unmasked clean background samples (recovers background behind cards where >=2 siblings expose it)
+    unm_cnt = unmasked_stack.sum(axis=0)
+    masked_vals = np.where(unmasked_stack[..., None], stack_f32, np.nan)
+    with np.errstate(all='ignore'), warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        unm_med = np.nanmedian(masked_vals, axis=0)
+        unm_mad = np.nanmedian(np.abs(masked_vals - unm_med[None, ...]), axis=0).max(axis=-1)
+    unm_valid = (unm_cnt >= 2) & np.isfinite(unm_mad) & (unm_mad <= 4.5)
+
+    use_samples = np.where(unm_valid[None, ...], unmasked_stack, raw_agree)
+    master_valid_mask = unm_valid | (raw_agree_cnt >= min_static_agree)
+    master_plate = _geometric_median_stack(stack_f32, use_samples, n_iter=3)
+
+    # Fill any remaining uncovered pixels from smooth canvas field of master_plate
+    if not master_valid_mask.all():
+        f_rgb, _, _, _, _ = _estimate_canvas_field_lab(master_plate, excluded_mask=~master_valid_mask)
+        master_plate = np.where(master_valid_mask[..., None], master_plate, np.clip(np.rint(f_rgb), 0, 255).astype(np.uint8))
+
+    # Cross-slide invariant header brand logo detection via connected-component clustering (never quadrant min..max!)
+    hdr_h = max(16, int(0.14 * h))
+    master_logo_bbox = None
+    master_logo_boxes = []
+    ocr_mask = np.zeros((h, w), dtype=bool)
+    for member in members:
+        for line in ocr_lists[member]:
+            box = line.get('bbox') if isinstance(line, dict) else getattr(line, 'raw_bbox', None)
+            if box and len(box) == 4:
+                ocr_mask |= _box_mask(box, h, w, pad=6)
+    non_ocr_agree = np.where(ocr_mask, 0, foreground_agree_count)
+    raw_med_u8 = np.clip(np.rint(raw_med), 0, 255).astype(np.uint8)
+    left_header_artifacts = np.zeros((h, w), dtype=bool)
+    for hdr_x0, hdr_x1 in ((int(.62*w), w), (0, int(.28*w))):
+        if hdr_x1 - hdr_x0 >= 24:
+            left_corner = hdr_x0 == 0
+            hdr_plate_lab = rgb_to_lab(np.clip(np.rint(raw_med[:hdr_h, hdr_x0:hdr_x1]), 0, 255).astype(np.uint8))
+            outer_border = hdr_plate_lab[:, :2] if left_corner else hdr_plate_lab[:, -2:]
+            bdr_h = np.concatenate([hdr_plate_lab[:2, :].reshape(-1, 3), outer_border.reshape(-1, 3)], axis=0)
+            hdr_bg_lab = np.median(bdr_h, axis=0)
+            graphic_agreement = non_ocr_agree if left_corner else foreground_agree_count
+            hdr_fg_agree = (graphic_agreement[:hdr_h, hdr_x0:hdr_x1] >= min_static_agree) & (
+                delta_e_cie2000(hdr_plate_lab, hdr_bg_lab) >= 8.5
+            )
+            if left_corner:
+                # Even tiny rejected graphics must not survive as master scenery.
+                left_header_artifacts[:hdr_h, hdr_x0:hdr_x1] = hdr_fg_agree
+            if int(hdr_fg_agree.sum()) >= 24:
+                n_lcc, _, st_lcc, _ = cv2.connectedComponentsWithStats(hdr_fg_agree.astype(np.uint8), 8)
+                lcc_boxes = [
+                    [float(hdr_x0 + st_lcc[k, 0]), float(st_lcc[k, 1]), float(st_lcc[k, 2]), float(st_lcc[k, 3]), float(st_lcc[k, 4])]
+                    for k in range(1, n_lcc)
+                    if int(st_lcc[k, 4]) >= 12
+                ]
+                seeds = [b for b in lcc_boxes if b[0] <= int(.12*w) and b[2] >= 10 and b[3] >= 10
+                         and .35 <= b[2] / max(1.0, b[3]) <= 4.0] if left_corner else lcc_boxes
+                if seeds:
+                    # Seed at the outer corner; left candidates contain only non-OCR agreement.
+                    # Merge nearby components within a bounded logo width.
+                    seed_cc = min(seeds, key=lambda b: (b[0] + b[2]*.5, -b[4])) if left_corner else max(seeds, key=lambda b: (b[0] + b[2]*.5, b[4]))
+                    cluster = [seed_cc[:4]]
+                    changed_c = True
+                    while changed_c:
+                        changed_c = False
+                        ux0_c = min(b[0] for b in cluster)
+                        uy0_c = min(b[1] for b in cluster)
+                        ux1_c = max(b[0] + b[2] for b in cluster)
+                        uy1_c = max(b[1] + b[3] for b in cluster)
+                        for cb_c in lcc_boxes:
+                            bb4 = cb_c[:4]
+                            if bb4 in cluster:
+                                continue
+                            gx_gap = max(0.0, max(bb4[0] - ux1_c, ux0_c - (bb4[0] + bb4[2])))
+                            gy_gap = max(0.0, max(bb4[1] - uy1_c, uy0_c - (bb4[1] + bb4[3])))
+                            cand_w = max(ux1_c, bb4[0] + bb4[2]) - min(ux0_c, bb4[0])
+                            if gx_gap <= 28.0 and gy_gap <= 18.0 and cand_w <= 0.28 * w:
+                                cluster.append(bb4)
+                                changed_c = True
+                    seed_logo = [
+                        min(b[0] for b in cluster),
+                        min(b[1] for b in cluster),
+                        max(b[0] + b[2] for b in cluster) - min(b[0] for b in cluster),
+                        max(b[1] + b[3] for b in cluster) - min(b[1] for b in cluster),
+                    ]
+                    union_boxes = ([expand_logo_bbox_cc(raw_med_u8, seed_logo)] if left_corner else
+                                   [expand_logo_bbox_cc(aligned_list[idx_m], seed_logo) for idx_m in range(k_cnt)])
+                    ux0 = min(b[0] for b in union_boxes)
+                    uy0 = min(b[1] for b in union_boxes)
+                    ux1 = max(b[0] + b[2] for b in union_boxes)
+                    uy1 = max(b[1] + b[3] for b in union_boxes)
+                    if (ux1 - ux0) <= 0.30 * w:
+                        logo_box = _clip_box([ux0, uy0, ux1 - ux0, uy1 - uy0], w, h)
+                        master_logo_boxes.append(logo_box)
+                        if master_logo_bbox is None:
+                            master_logo_bbox = logo_box
+    return min_static_agree, raw_agree_cnt, unm_mad, master_valid_mask, master_plate, master_logo_bbox, master_logo_boxes, left_header_artifacts
+
+
+def _record_cluster_members(
+    members, inv_affines, master_plate, imgs_rgb, imgs_lab, ocr_lists, cid, master_logo_bbox,
+    per_page, shas, master_valid_mask, static_master_mask, plate_path_str, static_path_str,
+):
+    for local_k, m_i in enumerate(members):
+        inv_g, inv_off = inv_affines[local_k]
+        page_plate = _apply_affine(master_plate, inv_g, inv_off)
+        p_theme = _measure_slide_theme(
+            imgs_rgb[m_i],
+            imgs_lab[m_i],
+            ocr_lists[m_i],
+            master_cluster_id=cid,
+            master_logo_bbox=master_logo_bbox,
+        )
+        per_page[m_i] = {
+            'source_sha256': shas[m_i],
+            'cluster_id': cid,
+            'theme': p_theme,
+            'master_plate': page_plate,
+            'master_valid_mask': master_valid_mask,
+            'static_master_mask': static_master_mask,
+            'master_logo_bbox': master_logo_bbox,
+            'master_plate_ref': plate_path_str or 'master_plate',
+            'static_master_mask_ref': static_path_str or 'static_master_mask',
+        }
