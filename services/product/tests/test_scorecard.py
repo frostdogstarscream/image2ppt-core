@@ -83,7 +83,8 @@ def build_pptx(path, size, shapes, media):
                    f'<p:sldSz cx="{w*EMU}" cy="{h*EMU}"/></p:presentation>')
         z.writestr('ppt/_rels/presentation.xml.rels',
                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-                   '<Relationship Id="rId1" Type="slide" Target="/ppt/slides/slide1.xml"/></Relationships>')
+                   '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+                   'Target="/ppt/slides/slide1.xml"/></Relationships>')
         z.writestr('ppt/slides/slide1.xml',
                    f'<p:sld {P}><p:cSld><p:spTree><p:nvGrpSpPr/><p:grpSpPr/>{"".join(shapes)}</p:spTree></p:cSld></p:sld>')
         z.writestr('ppt/slides/_rels/slide1.xml.rels',

@@ -5,7 +5,7 @@ from threading import RLock
 import json
 import time
 import httpx
-from ..model_gateway import (AmbiguousTransportError, credential_scope, decode_completion, gateway,
+from ..model_gateway import (AmbiguousTransportError, EXCESSIVE_URL_DIAGNOSTIC, credential_scope, decode_completion, gateway,
                              extract_url_secrets, redact_transport, retry_delay)
 from ..config import redact_secrets
 
@@ -27,6 +27,8 @@ class KeyPool:
         self.client = client
 
     def redact(self, message):
+        if message == EXCESSIVE_URL_DIAGNOSTIC:
+            return message
         with credential_scope({}, (*self.secrets, *self.query_tokens)):
             return redact_transport(redact_secrets(message, self.secrets))
 
@@ -120,10 +122,10 @@ class KeyPool:
                     content = ''.join(part if isinstance(part, str) else part.get('text', '') for part in content if isinstance(part, (str, dict)))
                 return {'data': data, 'content': content, 'finish_reason': choice.get('finish_reason')}
 
+        default_base = self.config.get(role + 'BaseUrl', '')
         actor = Actor(provider=self.config.get(role + 'Provider', 'moma'),
-                     base_url=self.config.get(role + 'BaseUrl', ''),
+                     base_url=default_base,
                      api_keys=[entry['apiKey'] for entry in self.keys[role]],
                      model=self.config.get(role + 'Model', ''), session='native-worker')
-        actor.review_endpoints = tuple(dict.fromkeys(entry.get('baseUrl') or actor.base_url
-                                                     for entry in self.keys[role]))
+        actor.review_endpoints = tuple(entry.get('baseUrl') or default_base for entry in self.keys[role])
         return actor

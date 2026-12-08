@@ -506,7 +506,15 @@ def test_runner_routes_libreoffice(tmp_path,monkeypatch):
     renders = []
     def render(pptx,irs,directory,previews):
         renders.append(render_preference.get())
-        return previews
+        directory.mkdir()
+        paths = []
+        for index, preview in enumerate(previews, 1):
+            path = directory / f'page-{index:02d}-before.png'
+            path.write_bytes(Path(preview).read_bytes())
+            paths.append(path)
+        atomic_json(directory / 'render-receipt.json', dict(status='PASS_LIBREOFFICE', backend='libreoffice',
+                    pptx_sha256=hashlib.sha256(Path(pptx).read_bytes()).hexdigest(), slide_count=len(paths)))
+        return paths
     monkeypatch.setattr(module,'render_pptx_slides_once',render)
     runner = Runner(Config(token='test-worker-secret',work_root=tmp_path/'jobs',render_backend='libreoffice'),client,
                     lambda source,directory,job:fixture_ir(directory/'fresh'))

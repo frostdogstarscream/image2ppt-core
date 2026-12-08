@@ -1,6 +1,9 @@
 """Shared compiler discovery, process ownership and Office render dispatch."""
 from contextvars import ContextVar
 import ctypes
+import hashlib
+import io
+import json
 import os
 import signal
 import shutil
@@ -220,6 +223,30 @@ def render_pptx_slides_once(
         return [out_root / path.name for path in rendered]
     finally:
         shutil.rmtree(stage)
+
+
+def verified_render_backend(pptx, ir_paths, out_root, renders):
+    """Check native render evidence against the exact package and ordered preview files."""
+    receipt = out_root / 'render-receipt.json'
+    if receipt.is_file():
+        backend, status = 'libreoffice', 'PASS_LIBREOFFICE'
+    else:
+        receipt = out_root / 'report.json'
+        backend, status = 'office_com', 'PASS_APP_AUTOMATED'
+    try:
+        report = json.loads(receipt.read_text('utf-8'))
+        count = report.get('slide_count')
+        if (report.get('status') == status and report.get('backend', 'office_com') == backend
+                and type(count) is int and count == len(ir_paths) == len(renders) > 0
+                and all(Path(path) == out_root / f'page-{i:02d}-before.png' and Path(path).is_file()
+                        for i, path in enumerate(renders, 1))):
+            contents = pptx if isinstance(pptx, bytes) else Path(pptx).read_bytes()
+            if (report.get('pptx_sha256') == hashlib.sha256(contents).hexdigest()
+                    and pptx_slide_count(io.BytesIO(contents)) == count):
+                return backend
+    except (ValueError, OSError, AttributeError):
+        pass
+    return 'preview_fallback'
 
 
 def _publish_render(output, out_root):

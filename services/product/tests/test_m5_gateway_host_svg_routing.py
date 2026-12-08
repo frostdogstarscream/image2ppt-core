@@ -118,6 +118,10 @@ def svg_fixture(tmp_path):
                               'nodes': [{'id': 'graphic', 'type': 'image', 'asset_id': 'asset'}]}))
     with ZipFile(deck, 'w') as archive:
         archive.writestr('[Content_Types].xml', f'<Types xmlns="{CT}"/>')
+        archive.writestr('ppt/presentation.xml', f'<p:presentation xmlns:p="{P}" xmlns:r="{OFF}">'
+                         '<p:sldIdLst><p:sldId id="256" r:id="s1"/></p:sldIdLst></p:presentation>')
+        archive.writestr('ppt/_rels/presentation.xml.rels', f'<Relationships xmlns="{REL}">'
+                         f'<Relationship Id="s1" Type="{OFF}/slide" Target="slides/slide1.xml"/></Relationships>')
         archive.writestr('ppt/slides/slide1.xml', f'<p:sld xmlns:p="{P}" xmlns:a="{A}" xmlns:r="{OFF}"><p:pic><p:cNvPr name="graphic"/><a:blip r:embed="rId1"/></p:pic></p:sld>')
         archive.writestr('ppt/slides/_rels/slide1.xml.rels', f'<Relationships xmlns="{REL}"><Relationship Id="rId1" Target="../media/fallback.png"/></Relationships>')
     return deck, ir

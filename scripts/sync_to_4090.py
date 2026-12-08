@@ -15,6 +15,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 
 STATIC_SYNC_FILES = [
+    'services/resource_lease.py',
     'services/product/run_native_worker.py',
     'configs/fidelity_tolerance.json',
     'services/experiments/native_results.py',

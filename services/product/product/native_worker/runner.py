@@ -14,7 +14,8 @@ import numpy as np
 import httpx
 from .bundle import pack_page_bundle, unpack_page_bundle
 from .key_pool_adapter import KeyPool, render_preference
-from ..vlm_reservation import vlm_reservation_scope
+from ..vlm_reservation import job_reservation_directory, vlm_reservation_scope
+from ..office_host import verified_render_backend
 from ..native_synthesis.compiler_bridge import compile_slide_irs, render_pptx_slides_once, resolve_render_backend
 
 _ATOMIC_REPLACE_LOCK = threading.RLock()
@@ -178,7 +179,7 @@ class Runner:
         validate_spec(spec)
         root = self.config.work_root.resolve() / spec['jobKey']
         with self._run_lock:
-            with vlm_reservation_scope(root / 'vlm-reservations'):
+            with vlm_reservation_scope(job_reservation_directory(root), legacy_root=root):
                 return self._run(spec, root)
 
     def _run(self, spec, root):
@@ -282,6 +283,7 @@ class Runner:
         render_backend = 'preview'
         if irs:
             compiled = compile_slide_irs(irs, root / ('deck-' + uuid4().hex[:12]))
+            pptx_bytes = Path(compiled['pptx']).read_bytes()
             previews = compiled['previews']
             selected_backend = resolve_render_backend(self.config.render_backend)
             if selected_backend != 'preview':
@@ -290,15 +292,16 @@ class Runner:
                     previews = render_pptx_slides_once(compiled['pptx'], irs, root / 'render', previews)
                 finally:
                     render_preference.reset(render_token)
-                if not (root / 'render' / 'office-error.json').exists():
-                    render_backend = selected_backend
+                render_backend = verified_render_backend(pptx_bytes, irs, root / 'render', previews)
+                if render_backend != selected_backend:
+                    raise RuntimeError('Native render receipt does not verify this PPTX and its previews')
             for receipt in pages:
                 if receipt['finalIncluded'] and receipt['outputPage'] <= len(previews):
                     page = next(item for item in spec['pages'] if item['originalPage'] == receipt['originalPage'])
                     self.request('PUT', page['uploadPreviewUrl'], content=Path(previews[receipt['outputPage'] - 1]).read_bytes(),
                                  headers={'Content-Type': 'image/png'})
                     receipt['previewUploaded'] = True
-            self.request('PUT', spec['uploadOutputUrl'], content=Path(compiled['pptx']).read_bytes(),
+            self.request('PUT', spec['uploadOutputUrl'], content=pptx_bytes,
                 headers={'Content-Type': 'application/vnd.openxmlformats-officedocument.presentationml.presentation'})
             output_uploaded = True
         result = dict(specDigest=spec_digest, workerId=self.config.worker_id, leaseId=spec.get('leaseId'), renderBackend=render_backend,

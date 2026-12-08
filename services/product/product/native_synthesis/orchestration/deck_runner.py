@@ -2,14 +2,10 @@
 from __future__ import annotations
 
 import copy
-import hashlib
-import io
 import inspect
 import subprocess
-import json
 from pathlib import Path
 import shutil
-from zipfile import BadZipFile
 
 import cv2
 import numpy as np
@@ -17,7 +13,7 @@ from PIL import Image
 
 
 from .. import pipeline as _pipe_ns
-from ...materialize import pptx_slide_count
+from ...office_host import verified_render_backend
 from .stage_adapters import _compatible_stage, _override_signature
 from .render_budget import nondegradation_tolerance
 
@@ -31,24 +27,7 @@ def _render_deck_with_provenance(
     """Identify the renderer from its receipt for this deck."""
     out_root = Path(out_dir)
     renders = _pipe_ns.render_pptx_slides_once(pptx_path, ir_paths, out_root, fallback_previews=fallback_previews)
-    receipt_path = out_root / 'render-receipt.json'
-    if receipt_path.is_file():
-        backend, status = 'libreoffice', 'PASS_LIBREOFFICE'
-    else:
-        receipt_path = out_root / 'report.json'
-        backend, status = 'office_com', 'PASS_APP_AUTOMATED'
-    try:
-        rep = json.loads(receipt_path.read_text('utf-8'))
-        if (rep.get('status') == status and rep.get('backend', 'office_com') == backend
-                and type(rep.get('slide_count')) is int and rep['slide_count'] == len(ir_paths) == len(renders) > 0
-                and all(Path(path).is_file() for path in renders)):
-            contents = Path(pptx_path).read_bytes()
-            if (rep.get('pptx_sha256') == hashlib.sha256(contents).hexdigest()
-                    and pptx_slide_count(io.BytesIO(contents)) == len(renders)):
-                return renders, backend
-    except (ValueError, OSError, AttributeError, BadZipFile):
-        pass
-    return renders, 'preview_fallback'
+    return renders, verified_render_backend(pptx_path, ir_paths, out_root, renders)
 
 
 def _office_text_layouts(renders, backend, pptx_path, pages, *, require_png=False):

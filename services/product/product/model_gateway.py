@@ -5,12 +5,14 @@ import base64
 import logging
 import re
 from threading import RLock
-from urllib.parse import parse_qsl, urlsplit, urlunsplit, unquote, unquote_plus
+from urllib.parse import urlsplit, urlunsplit, unquote, unquote_plus
 import httpx
 
 _active_secrets = ContextVar('model_gateway_secrets', default=())
 _active_collector = ContextVar('model_gateway_url_collector', default=None)
 _filter_lock = RLock()
+_MAX_URL_DECODE_PASSES = 64
+EXCESSIVE_URL_DIAGNOSTIC = 'Transport error (diagnostic redacted due to excessive URL encoding)'
 
 
 def _decode_multi(text, max_passes=3):
@@ -22,14 +24,29 @@ def _decode_multi(text, max_passes=3):
     return text
 
 
+def _decoded_forms(value, decode):
+    yield value
+    for _ in range(_MAX_URL_DECODE_PASSES):
+        decoded = decode(value)
+        if decoded == value:
+            return
+        yield decoded
+        value = decoded
+
+
 def redact_transport(value):
+    collector = _active_collector.get()
+    if collector is not None and collector.excessive_url_encoding:
+        return EXCESSIVE_URL_DIAGNOSTIC
     text = str(value)
+    if text == EXCESSIVE_URL_DIAGNOSTIC:
+        return text
     secrets = sorted(set(_active_secrets.get()), key=len, reverse=True)
     def query(match):
         sensitive = {'key', 'api_key', 'apikey', 'token', 'access_token', 'secret', 'password', 'auth', 'api-key'}
-        decoded_value = _decode_multi(match[3])
-        if (_decode_multi(match[2]).lower() in sensitive
-                or any(secret and secret in decoded_value for secret in secrets)):
+        if (_decode_multi(match[2], _MAX_URL_DECODE_PASSES).lower() in sensitive
+                or any(secret and secret in value for decode in (unquote, unquote_plus)
+                       for value in _decoded_forms(match[3], decode) for secret in secrets)):
             return match[1] + match[2] + '=***'
         return match[0]
     text = re.sub(r"([?&])([^=?&\s\"']+)=([^&\s\"']+)", query, text)
@@ -51,8 +68,13 @@ def redact_transport(value):
 
 class TransportLogFilter(logging.Filter):
     def filter(self, record):
+        collector = _active_collector.get()
+        if collector is not None and collector.excessive_url_encoding:
+            record.msg, record.args = EXCESSIVE_URL_DIAGNOSTIC, ()
+            record.exc_info = record.exc_text = record.stack_info = None
+            return True
         message = record.getMessage()
-        if (_active_collector.get() is not None and message.startswith('receive_response_headers.complete ')
+        if (collector is not None and message.startswith('receive_response_headers.complete ')
                 and 'location' in message.lower()):
             # HTTPCore logs raw Location headers before HTTPX can expose the response or next request.
             message = 'receive_response_headers.complete [redirect headers redacted]'
@@ -105,30 +127,52 @@ def _basic_token(parsed):
     return base64.b64encode(credentials.encode('utf-8')).decode('ascii')
 
 
+class _RequestUrls:
+    def __init__(self):
+        self.secrets = set()
+        self.excessive_url_encoding = False
+
+    def collect(self, url):
+        values = set()
+        try:
+            parsed = urlsplit(str(url))
+            query = parsed.query
+            parts = [parsed.netloc, *parsed.path.split('/'), parsed.fragment]
+            if parsed.username is not None or parsed.password is not None:
+                token = _basic_token(parsed)
+                values.update((parsed.username, parsed.password, token, 'Basic ' + token))
+        except ValueError:
+            # Invalid authorities still need redaction before formatting the pre-send error.
+            parts = [str(url)]
+            query = str(url).partition('?')[2].partition('#')[0]
+        for pair in query.split('&'):
+            name, _, value = pair.partition('=')
+            parts.append(name)
+            values.add(value)
+        values.update(part for part in parts if '%' in part)
+        for value in filter(None, values):
+            for decode in (unquote, unquote_plus):
+                for decoded in _decoded_forms(value, decode):
+                    self.secrets.add(decoded)
+                if decode(decoded) != decoded:
+                    self.excessive_url_encoding = True
+
+
 def extract_url_secrets(url):
-    values = set()
+    collected = _RequestUrls()
+    collected.collect(url)
+    return tuple(collected.secrets)
+
+
+@contextmanager
+def _request_url_scope(base_url):
+    collected = _RequestUrls()
+    collected.collect(base_url)
+    marker = _active_collector.set(collected)
     try:
-        parsed = urlsplit(str(url))
-        query = parsed.query
-        if parsed.username is not None or parsed.password is not None:
-            token = _basic_token(parsed)
-            values.update((parsed.username, parsed.password, token, 'Basic ' + token))
-    except ValueError:
-        # Invalid authorities still need redaction before the pre-send error is formatted.
-        query = str(url).partition('?')[2].partition('#')[0]
-    values.update(pair.partition('=')[2] for pair in query.split('&'))
-    values.update(value for _, value in parse_qsl(query, keep_blank_values=False))
-    secrets = {value for value in values if value}
-    for value in tuple(secrets):
-        for decode in (unquote, unquote_plus):
-            current = value
-            for _ in range(4):
-                decoded = decode(current)
-                if decoded == current:
-                    break
-                secrets.add(decoded)
-                current = decoded
-    return tuple(secrets)
+        yield collected
+    finally:
+        _active_collector.reset(marker)
 
 
 def query_secrets(base_url):
@@ -141,12 +185,10 @@ def _capture_request_urls(client, collected):
     if not isinstance(hooks, dict):
         yield
         return
-    marker = _active_collector.set(collected)
     def capture(url):
         if _active_collector.get() is collected:
-            secrets = extract_url_secrets(url)
-            collected.extend(secrets)
-            _active_secrets.set((*_active_secrets.get(), *secrets))
+            collected.collect(url)
+            _active_secrets.set(tuple(collected.secrets.union(_active_secrets.get())))
 
     def on_request(request):
         capture(request.url)
@@ -166,7 +208,6 @@ def _capture_request_urls(client, collected):
         with _filter_lock:
             for event, hook in added.items():
                 hooks[event] = [existing for existing in hooks[event] if existing is not hook]
-        _active_collector.reset(marker)
 
 
 def decode_completion(response):
@@ -220,14 +261,14 @@ def _transport_failure(error, collected, *, dispatched):
     for owner in [error, response, *getattr(response, 'history', ())]:
         location = getattr(owner, 'headers', {}).get('location')
         if location:
-            collected.extend(extract_url_secrets(location))
+            collected.collect(location)
         try:
             request = getattr(owner, 'request', None)
         except RuntimeError:  # HTTPX raises if no request was attached.
             continue
         if request is not None:
-            collected.extend(extract_url_secrets(request.url))
-    with credential_scope({}, collected):
+            collected.collect(request.url)
+    with credential_scope({}, collected.secrets):
         message = re.sub(r'''(?i)https?://[^\s'"<>]+''', '[redacted URL]', redact_transport(error))
     return kind(message)
 
@@ -240,8 +281,7 @@ class ModelGateway:
 
     def request(self, base_url, *, json, headers, client=None, client_options=None, **kwargs):
         """Own a short-lived client unless a caller supplies its existing transport."""
-        collected = list(extract_url_secrets(base_url))
-        with credential_scope(headers, collected):
+        with _request_url_scope(base_url) as collected, credential_scope(headers, collected.secrets):
             dispatched = False
             try:
                 if client is not None:

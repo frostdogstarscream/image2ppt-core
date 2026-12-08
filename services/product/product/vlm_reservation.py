@@ -4,7 +4,9 @@ from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 from functools import cache
 import json
+import os
 from pathlib import Path
+import re
 from stat import S_ISREG
 
 import httpx
@@ -25,24 +27,60 @@ _receipt_history = ContextVar('vlm_receipt_history', default=None)
 _UNCERTAIN = ('UNKNOWN', 'UNKNOWN_IN_FLIGHT', 'RESERVED')
 
 
+def job_reservation_directory(scratch):
+    return scratch.parent / '.vlm-reservations' / scratch.name
+
+
+def _receipt_identity(path, file_version):
+    # The scope cache keys on the file version if another worker replaces a receipt.
+    try:
+        record = json.loads(path.read_text('utf-8-sig'))
+    except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
+        return None
+    if isinstance(record, dict) and record.get('status') in _UNCERTAIN:
+        request_hash = record.get('request_hash')
+        if isinstance(request_hash, str) and re.fullmatch('[a-zA-Z0-9_-]+', request_hash):
+            return request_hash, None
+        return None, path.name
+
+
+def _uncertain_records(scratch, read_identity):
+    def scan_error(error):
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
+    # A directory that could not be read must not be treated as safe to delete.
+    paths = (Path(folder) / name for folder, _, files in os.walk(scratch, onerror=scan_error)
+             for name in files if name.lower().endswith('.json'))
+    for path in paths:
+        if path.parent.name == 'vlm-reservations':
+            # A process may have stopped before filling in the reserved marker.
+            yield path.stem, None
+            continue
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        if S_ISREG(info.st_mode):
+            identity = read_identity(path, (info.st_mtime_ns, info.st_size, info.st_ino))
+            if identity:
+                yield identity
+
+
+def promote_job_reservations(scratch):
+    ledger = job_reservation_directory(scratch)
+    for request_hash, name in _uncertain_records(scratch, _receipt_identity):
+        marker = ledger / (request_hash + '.json') if request_hash else ledger / 'legacy' / name
+        if not marker.is_file():
+            write(marker, {'status': 'UNKNOWN'})
+
+
 @contextmanager
-def vlm_reservation_scope(directory):
+def vlm_reservation_scope(directory, *, legacy_root=None):
     directory = Path(directory)
 
-    @cache
-    def receipt_identity(path, file_version):
-        # Cache only the identity, and invalidate it if an older worker replaces the file.
-        try:
-            record = json.loads(path.read_text('utf-8-sig'))
-        except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
-            return None
-        if isinstance(record, dict) and record.get('status') in _UNCERTAIN:
-            request_hash = record.get('request_hash')
-            return request_hash if isinstance(request_hash, str) else path.name
-        return None
-
     token = _job_root.set(directory)
-    history_token = _receipt_history.set(receipt_identity)
+    history_token = _receipt_history.set((legacy_root or directory.parent, cache(_receipt_identity)))
     try:
         yield
     finally:
@@ -83,20 +121,10 @@ def _has_uncertain_record(receipt, request_hash, reservations, scope, legacy_nam
     names = {receipt.name, *legacy_names}
     if scope is not None:
         # A pre-upgrade worker may have visited another page or batch directory first.
-        receipt_identity = _receipt_history.get()
-        for path in scope.parent.rglob('*.json'):
-            if path.parent.name == 'vlm-reservations':
-                if path.name == request_hash + '.json':
-                    return True
-                continue
-            try:
-                info = path.stat()
-            except FileNotFoundError:
-                continue
-            if not S_ISREG(info.st_mode):
-                continue
-            identity = receipt_identity(path, (info.st_mtime_ns, info.st_size, info.st_ino))
-            if identity == request_hash or identity in names:
+        if any((scope / 'legacy' / name).is_file() for name in names):
+            return True
+        for previous_hash, previous_name in _uncertain_records(*_receipt_history.get()):
+            if previous_hash == request_hash or previous_name in names:
                 return True
     for name in names:
         path = receipt.parent / name

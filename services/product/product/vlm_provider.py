@@ -11,7 +11,7 @@ import time
 
 import httpx
 from .config.redact import active_pool
-from .model_gateway import (AmbiguousTransportError, completion_url, credential_scope, decode_completion, gateway,
+from .model_gateway import (AmbiguousTransportError, EXCESSIVE_URL_DIAGNOSTIC, completion_url, credential_scope, decode_completion, gateway,
                             extract_url_secrets, redact_transport, retry_delay)
 
 GO_BASE_URL = 'https://opencode.ai/inference/go/openai/v1'
@@ -154,10 +154,10 @@ def _configured_spec(role, job=None):
 
 def review_cache_binding(actor):
     base = getattr(actor, 'base_url', '')
-    endpoints = dict.fromkeys((base, *getattr(actor, 'review_endpoints', ())))
+    endpoints = getattr(actor, 'review_endpoints', (base,))
     try:
-        return {'provider': getattr(actor, 'provider', ''), 'endpoints': [
-            hashlib.sha256(completion_url(url).encode('utf-8')).hexdigest()[:16] for url in endpoints if url]}
+        return {'provider': getattr(actor, 'provider', ''), 'ordered_endpoints': [
+            hashlib.sha256(completion_url(url).encode('utf-8')).hexdigest() for url in endpoints]}
     except ValueError:
         pass
     raise ValueError('Invalid review endpoint')
@@ -304,6 +304,8 @@ class OpenAICompatReviewer:
         self._ssl_context = _build_ssl_context()
 
     def _redact(self, text: str) -> str:
+        if text == EXCESSIVE_URL_DIAGNOSTIC:
+            return text
         secrets = (*self.keys, *self.extra_headers.values())
         with credential_scope({}, (*secrets, *extract_url_secrets(self.base_url))):
             return redact_transport(redact_secrets(text, secrets))
@@ -352,8 +354,9 @@ class OpenAICompatReviewer:
                     if getattr(exc, 'outcome_unknown', False):
                         last_error = AmbiguousTransportError(self._redact(str(exc))[:500])
                         break
-                    err = PipelineError(f'{self.provider}_{type(exc).__name__}')
-                    err.transport_detail = self._redact(str(exc))[:500]
+                    detail = self._redact(str(exc))[:500]
+                    err = PipelineError(detail if detail == EXCESSIVE_URL_DIAGNOSTIC else f'{self.provider}_{type(exc).__name__}')
+                    err.transport_detail = detail
                     last_error = err
                     if has_next:
                         continue

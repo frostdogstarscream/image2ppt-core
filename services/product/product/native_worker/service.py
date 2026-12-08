@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import socket
 import os
 import shutil
@@ -15,6 +16,7 @@ from contextlib import asynccontextmanager, contextmanager
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, Header, HTTPException
 from .runner import Runner, validate_spec
+from ..vlm_reservation import promote_job_reservations
 
 
 class NativeWorker:
@@ -226,7 +228,13 @@ class NativeWorker:
             updated = connection.execute('UPDATE jobs SET state=?, next_retry_at=?, receipt=? WHERE key=? AND lease_id IS ? AND state=\'PROCESSING\'',
                 (state, time.time() + min(60, 2 ** (attempts + 1)), json.dumps(receipt) if state != 'QUEUED' else None, key, lease))
             if updated.rowcount and state in ('COMPLETE', 'FAILED'):
-                shutil.rmtree(self.config.work_root / key, ignore_errors=True)
+                scratch = self.config.work_root / key
+                try:
+                    promote_job_reservations(scratch)
+                except OSError:
+                    logging.getLogger(__name__).warning('Retained job scratch after VLM reservation migration failed')
+                else:
+                    shutil.rmtree(scratch, ignore_errors=True)
             self.active = 0
             self.active_key = None
             self.active_lease = None

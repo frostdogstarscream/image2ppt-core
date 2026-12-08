@@ -18,10 +18,10 @@ def lease(name,root=None,capacity=None,timeout=3600):
     handle=None
     while handle is None:
         for slot in range(limit):
-            f=(root/f'{name}-{slot}.lock').open('a+b')
-            if f.tell()==0:f.write(b'0');f.flush()
-            f.seek(0)
+            f = None
             try:
+                f = (root / f'{name}-{slot}.lock').open('a+b')
+                f.seek(0)
                 if os.name=='nt':
                     import msvcrt
                     msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
@@ -29,7 +29,9 @@ def lease(name,root=None,capacity=None,timeout=3600):
                     import fcntl
                     fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 handle=f;break
-            except (OSError,BlockingIOError):f.close()
+            except OSError:
+                if f is not None:
+                    f.close()
         if handle is None:
             if time.monotonic()>deadline:raise TimeoutError('resource wait exceeded: '+name)
             time.sleep(.1)

@@ -4,7 +4,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
-import re
+import posixpath
 import shutil
 import time
 from uuid import uuid4
@@ -20,8 +20,41 @@ def digest(path):
 
 
 def pptx_slide_count(path):
-    with zipfile.ZipFile(path) as archive:
-        return sum(1 for name in archive.namelist() if re.fullmatch(r'ppt/slides/slide[0-9]+\.xml', name))
+    """Count the slides referenced by the presentation, validating each internal part."""
+    package_rels = '{http://schemas.openxmlformats.org/package/2006/relationships}'
+    namespaces = {
+        '{http://schemas.openxmlformats.org/presentationml/2006/main}':
+            'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+        '{http://purl.oclc.org/ooxml/presentationml/main}':
+            'http://purl.oclc.org/ooxml/officeDocument/relationships',
+    }
+    try:
+        with zipfile.ZipFile(path) as archive:
+            presentation = ET.fromstring(archive.read('ppt/presentation.xml'))
+            ns = presentation.tag.removesuffix('presentation')
+            rel_ns = namespaces[ns]
+            rels = ET.fromstring(archive.read('ppt/_rels/presentation.xml.rels'))
+            if presentation.tag != ns + 'presentation' or rels.tag != package_rels + 'Relationships':
+                raise ValueError('Invalid PPTX presentation or relationships')
+            targets = {}
+            for rel in rels.findall(package_rels + 'Relationship'):
+                rid = rel.attrib['Id']
+                if rid in targets:
+                    raise ValueError('Duplicate PPTX relationship ID')
+                targets[rid] = rel
+            parts = set()
+            for slide in presentation.findall(f'{ns}sldIdLst/{ns}sldId'):
+                rel = targets[slide.attrib[f'{{{rel_ns}}}id']]
+                if rel.get('Type') != rel_ns + '/slide' or rel.get('TargetMode', 'Internal') != 'Internal':
+                    raise ValueError('Invalid PPTX slide relationship')
+                target = rel.attrib['Target']
+                part = posixpath.normpath(posixpath.join('ppt', target)).lstrip('/')
+                if part in parts or ET.fromstring(archive.read(part)).tag != ns + 'sld':
+                    raise ValueError('Invalid or duplicate PPTX slide part')
+                parts.add(part)
+            return len(parts)
+    except (KeyError, ET.ParseError, zipfile.BadZipFile, OSError) as error:
+        raise ValueError('Invalid PPTX presentation, relationships or slide part') from error
 
 
 def write(path, value):

@@ -1,7 +1,7 @@
 """Offline regressions for review evidence, paid dispatch, rendering and pixel scale."""
 import ast
 import asyncio
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from hashlib import sha256
 import io
@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import traceback
+from zipfile import ZipFile
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import quote
@@ -358,8 +359,9 @@ def test_scaled_text_fit_and_morphology(scale, monkeypatch):
         for n in ast.walk(tree))
 
 
-def _run_two_page_job(tmp_path, monkeypatch, *, legacy_crash=False):
-    from test_native_worker_phase2 import Config, Runner, spec
+@contextmanager
+def _two_page_transport(tmp_path, monkeypatch, *, legacy_crash=False, terminal_failure=False):
+    from test_native_worker_phase2 import Config, spec
     from product.native_worker import runner as runner_module
     job = spec(count=2)
     job.update(visionKeys=[dict(keyId=1, fingerprint='fixture', apiKey='fixture-auth')], modelConfig=dict(
@@ -375,7 +377,9 @@ def _run_two_page_job(tmp_path, monkeypatch, *, legacy_crash=False):
             if legacy_crash and request.url.path.endswith(job['pages'][1]['sourceUrl']):
                 return httpx.Response(503)
             return httpx.Response(200, content=next(data for path, data in sources.items() if request.url.path.endswith(path)))
-        return httpx.Response(200, json={})
+        if terminal_failure and request.url.path.endswith(('/complete', '/fail')):
+            return httpx.Response(503)
+        return httpx.Response(200, json={'code': 200})
 
     preparations = []
     def prepare(source, directory, **kwargs):
@@ -393,15 +397,56 @@ def _run_two_page_job(tmp_path, monkeypatch, *, legacy_crash=False):
 
     if legacy_crash:
         # R1 had only a page-local reservation. The second missing source forces per-page mode.
-        monkeypatch.setattr(runner_module, 'vlm_reservation_scope', lambda _: nullcontext())
+        monkeypatch.setattr(runner_module, 'vlm_reservation_scope', lambda *a, **kw: nullcontext())
     client_type = httpx.Client
     monkeypatch.setattr(httpx, 'Client', lambda **kw: client_type(transport=httpx.MockTransport(model)))
     monkeypatch.setattr(pipeline, '_default_ocr_manifest', lambda: None)
     monkeypatch.setattr(pipeline, '_prepare_page_perception', prepare)
     with client_type(transport=httpx.MockTransport(backend)) as backend_client:
-        runner = Runner(Config(token='fixture', work_root=tmp_path, render_backend='preview'), backend_client)
-        result = runner.run(job)
+        config = Config(mode='push', token='fixture', work_root=tmp_path, render_backend='preview')
+        yield job, config, backend_client, preparations, bodies
+
+
+def _run_two_page_job(tmp_path, monkeypatch, *, legacy_crash=False):
+    from test_native_worker_phase2 import Runner
+    with _two_page_transport(tmp_path, monkeypatch, legacy_crash=legacy_crash) as transport:
+        job, config, backend_client, preparations, bodies = transport
+        result = Runner(config, backend_client).run(job)
     return job, preparations, bodies, result
+
+
+def test_terminal_cleanup_and_new_leases_preserve_unknown_and_allow_independent_page(tmp_path, monkeypatch):
+    from test_native_worker_phase2 import NativeWorker, Runner
+    with _two_page_transport(tmp_path, monkeypatch, terminal_failure=True) as transport:
+        job, config, client, _, bodies = transport
+        scratch = tmp_path / job['jobKey']
+        ledger = tmp_path / '.vlm-reservations' / job['jobKey']
+        independent = job['pages'].pop()
+        job['maxAttempts'] = 1
+        old = scratch / 'page-07/cache'
+        (old / 'vlm-reservations').mkdir(parents=True)
+        (old / 'vlm-reservations/interrupted.json').write_text('{"status":"RESERVED"}')
+        (old / 'legacy-review.json').write_text('{"status":"UNKNOWN_IN_FLIGHT"}')
+        (old / 'pre-upgrade.json').write_text('{"status":"UNKNOWN","request_hash":"old-request"}')
+        for attempt, expected_sends in enumerate((1, 1, 2)):
+            worker = NativeWorker(config, Runner(config, client))
+            job['leaseId'] = f'lease-{attempt}'
+            if attempt == 2:
+                job['pages'].append(independent)
+            assert worker.submit(job)['state'] == 'QUEUED'
+            worker.tick()
+            terminal = worker.snapshot(job['jobKey'])
+            assert terminal['state'] == 'FAILED' and terminal['failureReportPending']
+            assert not scratch.exists()
+            assert len(bodies) == len(set(bodies)) == expected_sends
+            records = {p.stem for p in ledger.glob('*.json') if json.loads(p.read_text())['status'] == 'UNKNOWN'}
+            assert {'interrupted', 'old-request'} <= records and len(records) == expected_sends + 2
+            assert (ledger / 'legacy/legacy-review.json').is_file()
+            worker.close()
+        with vlm_reservation_scope(ledger, legacy_root=scratch):
+            for name, key in [('legacy-review.json', 'new'), ('unrelated-name.json', 'old-request')]:
+                with cached_vlm_request(scratch / name, key) as dispatch, pytest.raises(VlmReplayBlocked):
+                    dispatch(pytest.fail)
 
 
 def test_runner_batch_timeout_and_page_fallback_share_job_reservations(tmp_path, monkeypatch):
@@ -412,7 +457,7 @@ def test_runner_batch_timeout_and_page_fallback_share_job_reservations(tmp_path,
     assert [p['attemptStatus'] for p in result['pages']] == ['FAILED', 'FAILED']
     assert 'previous vlm dispatch' in result['pages'][0]['failureReason'].lower()
     assert 'test read timeout' in result['pages'][1]['failureReason']
-    store = tmp_path / job['jobKey'] / 'vlm-reservations'
+    store = tmp_path / '.vlm-reservations' / job['jobKey']
     assert [json.loads(p.read_text())['status'] for p in store.glob('*.json')] == ['UNKNOWN', 'UNKNOWN']
 
 
@@ -435,7 +480,7 @@ _run_two_page_job(Path(sys.argv[1]), pytest.MonkeyPatch(), legacy_crash=True)
     assert len(bodies) == 1 and first_body not in bodies
     assert 'previous vlm dispatch' in result['pages'][0]['failureReason'].lower()
     assert 'test read timeout' in result['pages'][1]['failureReason']
-    assert json.loads((tmp_path / job['jobKey'] / 'vlm-reservations' / marker.name).read_text()) == {'status': 'UNKNOWN'}
+    assert json.loads((tmp_path / '.vlm-reservations' / job['jobKey'] / marker.name).read_text()) == {'status': 'UNKNOWN'}
 
 
 @pytest.mark.parametrize('status', ['UNKNOWN', 'UNKNOWN_IN_FLIGHT', 'RESERVED'])
@@ -809,17 +854,42 @@ def two_slide_pptx(tmp_path_factory):
     from test_native_worker_phase2 import fixture_ir
     root = tmp_path_factory.mktemp('two-slide-package')
     irs = [fixture_ir(root / name) for name in ('first', 'second')]
-    return compiler_bridge.compile_slide_irs(irs, root / 'deck')['pptx']
+    compiled = compiler_bridge.compile_slide_irs(irs, root / 'deck')['pptx']
+    path = root / 'renamed.pptx'
+    with ZipFile(compiled) as source, ZipFile(path, 'w') as target:
+        for name in source.namelist():
+            data = source.read(name)
+            if name in ('ppt/_rels/presentation.xml.rels', '[Content_Types].xml'):
+                data = data.replace(b'slides/slide2.xml', b'slides/appendix.xml')
+            target.writestr(name.replace('/slide2.xml', '/appendix.xml'), data)
+    return path
 
 
-def test_package_slide_count_includes_zero_padded_numbers_and_excludes_relationships(tmp_path):
-    from zipfile import ZipFile
+def test_package_slide_count_follows_references_and_ignores_orphan_parts(tmp_path, two_slide_pptx):
     path = tmp_path / 'numbered.pptx'
-    with ZipFile(path, 'w') as archive:
-        for name in ('ppt/slides/slide1.xml', 'ppt/slides/slide02.xml',
-                     'ppt/slides/_rels/slide1.xml.rels', 'ppt/notesSlides/notesSlide1.xml'):
-            archive.writestr(name, '<part/>')
+    with ZipFile(two_slide_pptx) as source, ZipFile(path, 'w') as archive:
+        for name in source.namelist():
+            data = source.read(name)
+            if name == 'ppt/_rels/presentation.xml.rels':
+                data = data.replace(b'slides/slide1.xml', b'slides/./slide01.xml')
+            archive.writestr(name.replace('/slide1.xml', '/slide01.xml'), data)
+        for number in (88, 99):
+            archive.writestr(f'ppt/slides/slide{number}.xml', source.read('ppt/slides/appendix.xml'))
     assert office_host.pptx_slide_count(path) == 2
+
+
+@pytest.mark.parametrize('part', ['ppt/presentation.xml', 'ppt/_rels/presentation.xml.rels', 'ppt/slides/appendix.xml'])
+@pytest.mark.parametrize('replacement', [None, b'<broken', b'<wrong/>'])
+def test_slide_count_rejects_missing_or_invalid_parts(tmp_path, two_slide_pptx, part, replacement):
+    path = tmp_path / 'invalid.pptx'
+    with ZipFile(two_slide_pptx) as source, ZipFile(path, 'w') as target:
+        for name in source.namelist():
+            if name != part:
+                target.writestr(name, source.read(name))
+            elif replacement is not None:
+                target.writestr(name, replacement)
+    with pytest.raises(ValueError):
+        office_host.pptx_slide_count(path)
 
 
 @pytest.mark.parametrize('backend', ['office_com', 'libreoffice'])
@@ -1146,3 +1216,171 @@ def test_unreconstructable_cancellation_falls_back_to_sanitized_cancelled_error(
         dispatch(cancel)
     assert not caught.value.args and caught.value.__cause__ is caught.value.__context__ is None
     assert json.loads((tmp_path / 'vlm-reservations/cancel.json').read_text()) == {'status': 'UNKNOWN'}
+
+
+@pytest.mark.parametrize('tamper', ['source', 'missing_receipt', 'wrong_hash', 'wrong_count'])
+def test_runner_uploads_only_snapshot_verified_against_native_render(tmp_path, monkeypatch, tamper):
+    import fitz
+    from product.native_worker import runner as worker_runner
+    from test_native_worker_phase2 import Config, Runner, backend, fixture_ir, spec
+    job = spec(count=1)
+    client, _, uploads, _ = backend(tmp_path, job)
+    config = Config(token='test-worker-secret', work_root=tmp_path / 'jobs', render_backend='libreoffice')
+    receipt_hashes = []
+
+    def render(pptx, irs, out, previews):
+        def convert(command, **kwargs):
+            staged = Path(command[-1])
+            receipt_hashes.append(office_host.digest(staged))
+            build_pptx(pptx, (320, 180), [], {})
+            assert office_host.digest(pptx) != receipt_hashes[0]
+            with fitz.open() as pdf:
+                pdf.new_page(width=160, height=90)
+                pdf.save(Path(command[command.index('--outdir') + 1]) / (staged.stem + '.pdf'))
+        paths = office_host.render_pptx_slides_once(pptx, irs, out, previews,
+                    backend_resolver=lambda _: 'libreoffice', command_runner=convert)
+        receipt = out / 'render-receipt.json'
+        report = json.loads(receipt.read_text())
+        assert report['pptx_sha256'] == receipt_hashes[0]
+        if tamper == 'missing_receipt':
+            receipt.unlink()
+        elif tamper == 'wrong_hash':
+            receipt.write_text(json.dumps(dict(report, pptx_sha256=office_host.digest(pptx))))
+        elif tamper == 'wrong_count':
+            receipt.write_text(json.dumps(dict(report, slide_count=True)))
+        return paths
+
+    which = office_host.shutil.which
+    monkeypatch.setattr(office_host.shutil, 'which', lambda name, *a, **kw:
+                        'fixture-converter' if name == 'soffice' else which(name, *a, **kw))
+    monkeypatch.setattr(worker_runner, 'render_pptx_slides_once', render)
+    with client:
+        runner = Runner(config, client, lambda source, directory, _: fixture_ir(directory / 'fresh'))
+        if tamper != 'source':
+            with pytest.raises(RuntimeError, match='Native render receipt'):
+                runner.run(job)
+            assert not any('/preview/' in url or url.endswith('/output') for url in uploads)
+            return
+        result = runner.run(job)
+    assert result['outputUploaded'] and result['renderBackend'] == 'libreoffice'
+    output, = [data for url, data in uploads.items() if url.endswith(job['uploadOutputUrl'])]
+    preview, = [data for url, data in uploads.items() if url.endswith(job['pages'][0]['uploadPreviewUrl'])]
+    assert sha256(output).hexdigest() == receipt_hashes[0]
+    assert preview == (config.work_root / job['jobKey'] / 'render/page-01-before.png').read_bytes()
+
+
+@pytest.mark.parametrize('depth', [6, 12, 80])
+@pytest.mark.parametrize('route', ['request', 'post', 'pool', 'reviewer'])
+@pytest.mark.parametrize('error', [httpx.ReadTimeout, httpx.ConnectError])
+def test_deep_url_encoding_scrubs_all_public_diagnostics(monkeypatch, caplog, depth, route, error):
+    marker = 'inert/token+marker'
+    variants = [marker]
+    for _ in range(depth):
+        variants.append(quote(variants[-1], safe=''))
+    base = 'https://fixture.invalid/v1?opaque=' + variants[-1]
+    def fail(request):
+        diagnostic = ' '.join(variants)
+        logging.getLogger('httpcore.transport').warning('test transport %s', diagnostic, stack_info=True)
+        raise error(diagnostic)
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, 'Client', lambda **kw: real_client(transport=httpx.MockTransport(fail)))
+    with httpx.Client() as client, pytest.raises((httpx.TransportError, PipelineError)) as caught:
+        if route == 'reviewer':
+            actor = OpenAICompatReviewer(provider='fixture', base_url=base, api_keys=['sample-auth'],
+                                          model='primary', session='test')
+            actor._post({})
+        elif route == 'pool':
+            pool = key_pool_adapter.KeyPool(dict(modelConfig=dict(visionBaseUrl=base, visionModel='primary'),
+                visionKeys=[dict(apiKey='sample-auth', keyId=1, fingerprint='fixture')]), client=client)
+            pool.post('vision', {})
+        elif route == 'post':
+            model_gateway.gateway.post(client, base, json={}, headers={})
+        else:
+            model_gateway.gateway.request(base, client=client, json={}, headers={})
+    diagnostics = [str(caught.value)]
+    if route == 'reviewer' and error is httpx.ConnectError:
+        diagnostics.append(caught.value.transport_detail)
+    if route == 'pool':
+        diagnostics.append(pool.peek()[0]['lastError'])
+    records = [r for r in caplog.records if r.name == 'httpcore.transport']
+    assert records
+    diagnostics.extend(r.getMessage() for r in records)
+    assert all(token not in text for token in variants for text in [*diagnostics, caplog.text])
+    if depth == 80:
+        assert set(diagnostics) == {model_gateway.EXCESSIVE_URL_DIAGNOSTIC}
+        assert all(r.exc_text is None and r.stack_info is None for r in records)
+
+
+@pytest.mark.parametrize('kind', ['whole', 'crop'])
+@pytest.mark.parametrize('first_unknown', [False, True])
+def test_review_key_priority_controls_cached_result_and_preserves_replay_barrier(tmp_path, monkeypatch, kind, first_unknown):
+    from product.vlm_provider import review_cache_binding
+    calls = []
+    def respond(request):
+        calls.append(request.url.host)
+        if first_unknown:
+            raise httpx.ReadTimeout('fixture')
+        reply = {'verdict': 'PASS'} if request.url.host == 'a.invalid' else {'dropped_ids': ['shape']}
+        return httpx.Response(200, json=dict(model=request.url.host, choices=[
+            dict(message=dict(content=json.dumps(reply)), finish_reason='stop')]))
+    def actor_for(order, client, default_base='https://a.invalid/v1'):
+        entries = [dict(keyId=i, fingerprint='fixture', apiKey=f'fixture-key-{i}',
+                        baseUrl='https://b.invalid/v1' if host == 'b' else '') for i, host in enumerate(order)]
+        return key_pool_adapter.KeyPool(dict(modelConfig=dict(reviewModel='primary', reviewProvider='shared',
+            reviewBaseUrl=default_base), reviewKeys=entries), client).actor('review')
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        first, second, duplicate = [actor_for(order, client) for order in ('ab', 'ba', 'aab')]
+        assert review_cache_binding(first) != review_cache_binding(second)
+        assert review_cache_binding(first) != review_cache_binding(duplicate)
+        assert review_cache_binding(actor_for('ab', client, '')) != review_cache_binding(actor_for('ba', client, ''))
+        current = first
+        run = _review_runner(kind, monkeypatch, tmp_path, lambda job: current, lambda *a, **kw: True)
+        initial, initial_record = run()
+        current = second
+        next_patch, record = run()
+        if first_unknown:
+            assert initial.verdict == next_patch.verdict == 'UNAVAILABLE'
+            assert record['request_hash'] == initial_record['request_hash'] and not record['vlm_called']
+            assert calls == ['a.invalid']
+        else:
+            assert initial.verdict == 'PASS' and next_patch.verdict == 'REVISE'
+            assert run()[1]['vlm_called'] is False
+            current = first
+            assert run()[0].verdict == 'PASS' and calls == ['a.invalid', 'b.invalid']
+
+
+def test_new_host_lock_serializes_six_concurrent_processes(tmp_path):
+    code = """import sys, time
+from pathlib import Path
+from resource_lease import lease
+root = Path(sys.argv[1])
+(root / ('ready-' + sys.argv[2])).touch()
+limit = time.monotonic() + 20
+while not (root / 'start').exists():
+    assert time.monotonic() < limit
+    time.sleep(.005)
+for _ in range(3):
+    with lease('slot', root=root, capacity=1, timeout=20):
+        with (root / 'exclusive').open('x') as f:
+            time.sleep(.01)
+            with (root / 'entries').open('a') as log:
+                print(sys.argv[2], file=log)
+        (root / 'exclusive').unlink()
+"""
+    services = Path(office_host.__file__).resolve().parents[2]
+    children = [subprocess.Popen([sys.executable, '-c', code, str(tmp_path), str(i)], cwd=services)
+                for i in range(6)]
+    try:
+        deadline = time.monotonic() + 20
+        while len(list(tmp_path.glob('ready-*'))) != len(children):
+            assert time.monotonic() < deadline and all(child.poll() is None for child in children)
+            time.sleep(.01)
+        assert not (tmp_path / 'slot-0.lock').exists()
+        (tmp_path / 'start').touch()
+        assert [child.wait(timeout=30) for child in children] == [0] * 6
+        assert sorted((tmp_path / 'entries').read_text().splitlines()) == sorted([str(i) for i in range(6)] * 3)
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
