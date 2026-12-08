@@ -169,6 +169,7 @@ def _enforce_ellipse_chord_bounds(
     """Ensure every text node inside an `ellipse` container (`P05 sh_top_oval`) stays strictly
     within the rising ellipse chord at its vertical band (even after `lock_post_asset_alignment`)."""
     w_img, h_img = slide_size
+    scale = canvas_scale(w_img, h_img)
     shape_map = {s.id: s for s in bp.shapes}
     for tn in text_nodes:
         if _is_locked(locked_fields, tn['id'], 'bbox'):
@@ -178,29 +179,29 @@ def _enforce_ellipse_chord_bounds(
         if p_sh is None or p_sh.geometry != 'ellipse':
             continue
         text = str(tn.get('text') or '').strip()
-        if p_sh.role == 'circle_badge' and (min(p_sh.bbox[2:]) < 72 or
+        if p_sh.role == 'circle_badge' and (min(p_sh.bbox[2:]) < 72 * scale or
                 (len(text) <= 2 and not any('\u4e00' <= c <= '\u9fff' for c in text))):
             continue
         sx, sy, sw, sh = p_sh.bbox
-        min_ey = sy + max(4.0, 0.10 * sh)
-        max_ey1 = sy + sh - max(5.0, 0.10 * sh)
+        min_ey = sy + max(4.0 * scale, 0.10 * sh)
+        max_ey1 = sy + sh - max(5.0 * scale, 0.10 * sh)
         tx, ty, tw, th = [float(v) for v in tn['bbox']]
         if ty < min_ey:
             ty = min_ey
         if ty + th > max_ey1:
-            if max_ey1 - ty >= 16.0:
+            if max_ey1 - ty >= 16.0 * scale:
                 th = max_ey1 - ty
             else:
-                ty = max(min_ey, max_ey1 - min(th, max(16.0, 0.34 * sh)))
-                th = max(14.0, max_ey1 - ty)
-        cx0, cx1 = _container_usable_chord_x(p_sh, ty, ty + th, pad_x=8.0)
+                ty = max(min_ey, max_ey1 - min(th, max(16.0 * scale, 0.34 * sh)))
+                th = max(14.0 * scale, max_ey1 - ty)
+        cx0, cx1 = _container_usable_chord_x(p_sh, ty, ty + th, pad_x=8.0 * scale, scale=scale)
         nx = max(tx, cx0)
         nx1 = min(tx + tw, cx1)
-        if nx1 - nx < 36.0 and not _has_horizontal_text_sibling(tn, text_nodes, parent_of):
+        if nx1 - nx < 36.0 * scale and not _has_horizontal_text_sibling(tn, text_nodes, parent_of):
             nx = cx0
             nx1 = cx1
-        fitted_width = max(24.0, nx1 - nx)
-        if (tn.get('align') == 'center' or nx1 - nx < 24.0) and not _has_horizontal_text_sibling(tn, text_nodes, parent_of):
+        fitted_width = max(24.0 * scale, nx1 - nx)
+        if (tn.get('align') == 'center' or nx1 - nx < 24.0 * scale) and not _has_horizontal_text_sibling(tn, text_nodes, parent_of):
             nx = sx + sw / 2 - fitted_width / 2
         tn['bbox'] = _clip_box([nx, ty, fitted_width, th], w_img, h_img)
 
@@ -286,15 +287,15 @@ def _fit_nonwrapping_single_line_texts(
         ):
             continue
         sz = float(tn.get('font', {}).get('size_pt') or 14.0)
-        if p_sh.role == 'circle_badge' and (min(p_sh.bbox[2:]) < 72 or
+        if p_sh.role == 'circle_badge' and (min(p_sh.bbox[2:]) < 72 * scale or
                 (len(txt) <= 2 and not any('\u4e00' <= c <= '\u9fff' for c in txt))):
             continue
         est_w = PX_PER_PT * sz * _estimate_em(txt) + 8.0 * scale
-        if (p_sh.bbox[2] <= 360 and tn.get('bold')
+        if (p_sh.bbox[2] <= max(360 * scale, est_w * 1.10) and tn.get('bold')
                 and any('\u4e00' <= char <= '\u9fff' for char in txt)
                 and (p_sh.role in ('subcard', 'header_pill', 'circle_badge', 'section_tag') or p_sh.geometry == 'ellipse')):
             est_w = PX_PER_PT * sz * _estimate_em(txt) * 1.10 + 8.0 * scale
-        _, right_limit = _container_usable_chord_x(p_sh, tn['bbox'][1], tn['bbox'][1] + tn['bbox'][3], pad_x=6.0 * scale)
+        left_limit, right_limit = _container_usable_chord_x(p_sh, tn['bbox'][1], tn['bbox'][1] + tn['bbox'][3], pad_x=6.0 * scale, scale=scale)
         right_icons = [
             ic for ic in extracted
             if ic.get('asset_kind') in ('icon', 'vector_icon')
@@ -311,11 +312,8 @@ def _fit_nonwrapping_single_line_texts(
             max_box_w = round(max(24.0 * scale, right_limit - tn['bbox'][0]), 1)
             if tn.get('align') == 'center' and (p_sh.role in ('header_pill', 'banner', 'section_tag', 'circle_badge', 'subcard') or p_sh.geometry == 'ellipse'):
                 # Preserve exact horizontal center on centered pills/tags!
-                left_limit, _ = _container_usable_chord_x(
-                    p_sh, tn['bbox'][1], tn['bbox'][1] + tn['bbox'][3], pad_x=6.0 * scale
-                )
                 center, left_limit, right_limit = _text_row_center_bounds(tn, measured.get('text_nodes', []), parent_of, p_sh, left_limit, right_limit)
-                available = max(1.0, 2 * min(center - left_limit, right_limit - center))
+                available = max(scale, 2 * min(center - left_limit, right_limit - center))
                 width = min(available, max(tn['bbox'][2], est_w))
                 tn['bbox'][0] = round(center - width / 2, 2)
                 tn['bbox'][2] = round(width, 2)
@@ -323,8 +321,9 @@ def _fit_nonwrapping_single_line_texts(
                 tn['bbox'][2] = max_box_w
             elif est_w > tn['bbox'][2] and max_box_w > tn['bbox'][2]:
                 tn['bbox'][2] = round(min(est_w, max_box_w), 1)
-        if est_w > tn['bbox'][2] + 1.5 and not _is_locked(locked_fields, tn['id'], 'size_pt'):
-            new_pt = min(sz, round(max(5.5 if sz < 10.5 else 10.5, sz * (tn['bbox'][2] / est_w) * 0.96), 1))
+        if est_w > tn['bbox'][2] + 1.5 * scale and not _is_locked(locked_fields, tn['id'], 'size_pt'):
+            floor_pt = (5.5 if sz < 10.5 * scale else 10.5) * scale
+            new_pt = min(sz, round(max(floor_pt, sz * (tn['bbox'][2] / est_w) * 0.96), 1))
             tn['font']['size_pt'] = new_pt
             for p in tn.get('paragraphs', []):
                 p['font']['size_pt'] = new_pt

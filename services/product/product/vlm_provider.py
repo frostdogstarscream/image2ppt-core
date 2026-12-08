@@ -10,7 +10,8 @@ import time
 
 import httpx
 from .config.redact import active_pool
-from .model_gateway import AmbiguousTransportError, credential_scope, gateway, retry_delay
+from .model_gateway import (AmbiguousTransportError, credential_scope, decode_completion, gateway,
+                            query_secrets, redact_transport, retry_delay)
 
 GO_BASE_URL = 'https://opencode.ai/inference/go/openai/v1'
 DEFAULT_GO_MODEL = 'hy4-flash-free'
@@ -276,7 +277,7 @@ class OpenAICompatReviewer:
         timeout_s: float = 300.0,
     ):
         self.provider = provider
-        self.base_url = base_url.rstrip('/')
+        self.base_url = base_url if '?' in base_url else base_url.rstrip('/')
         self.keys = _dedupe_nonempty(list(api_keys))
         if not self.keys:
             raise RuntimeError(f'{provider} credentials absent')
@@ -291,7 +292,9 @@ class OpenAICompatReviewer:
         self._ssl_context = _build_ssl_context()
 
     def _redact(self, text: str) -> str:
-        return redact_secrets(text, [*self.keys, *self.extra_headers.values()])
+        secrets = (*self.keys, *self.extra_headers.values())
+        with credential_scope({}, (*secrets, *query_secrets(self.base_url))):
+            return redact_transport(redact_secrets(text, secrets))
 
     def _post(self, body: dict) -> dict:
         from .model_protocol import PipelineError
@@ -320,7 +323,7 @@ class OpenAICompatReviewer:
                         if has_next and (response.status_code in (401, 402, 403, 429) or response.status_code >= 500):
                             continue
                         break
-                    data = response.json()
+                    data = decode_completion(response)
                     choice = data['choices'][0]
                     content = choice['message']['content']
                     if isinstance(content, list):

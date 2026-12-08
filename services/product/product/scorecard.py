@@ -453,7 +453,7 @@ def _duplicate_backing(plate, box, pixels=None, shape=None, source=None):
     return matches[contrasted].mean() >= 0.70
 
 
-def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1, *, office_lines=None, source=None) -> dict:
+def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1, *, office_lines=None, source=None, index_by_z=False) -> dict:
     """Return z-ordered objects and a per-pixel ownership class map at canvas size."""
     width, height = canvas
     with zipfile.ZipFile(pptx) as archive:
@@ -735,7 +735,8 @@ def inspect_pptx(pptx: str | Path, canvas: tuple[int, int], slide: int = 1, *, o
     exploded_view.update(text_layout_conflicts({n: b for n, _, b, _ in text_records_z}, office_lines, containers))
     if fully_covered_text_names:
         exploded_view['fully_covered_text_names'] = fully_covered_text_names
-    return {'slide_count': len(parts), 'objects': objects, 'owner': owner, 'owner_z': owner_z, 'exploded_view': exploded_view}
+    return {'slide_count': len(parts), 'objects': {o['z']: o for o in objects} if index_by_z else objects,
+            'owner': owner, 'owner_z': owner_z, 'exploded_view': exploded_view}
 
 
 def content_mask(source: np.ndarray, std_threshold: float = 6.0) -> np.ndarray:

@@ -40,6 +40,36 @@ from ..cv_anchors import delta_e_cie2000, hex_to_rgb, rgb_to_lab
 
 from .. import regional_gate as _legacy_ns
 
+_AUDIT_COUNTS = ('nogrp_lock', 'duplicate_backing', 'ghost_png', 'washed_out_asset',
+                 'text_punch_hole', 'occluded_text')
+
+
+def _merge_ooxml_audit(inspected, evidence):
+    if not isinstance(inspected, dict) or not isinstance(inspected.get('objects'), dict):
+        raise ValueError('Expected an OOXML objects dictionary')
+    view = inspected.get('exploded_view')
+    if not isinstance(view, dict):
+        raise ValueError('Expected an OOXML exploded_view dictionary')
+    inconsistent = []
+    for defect in _AUDIT_COUNTS:
+        count_key = defect + '_count'
+        names_key = defect + '_names'
+        count = view.get(count_key)
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise ValueError(f'Expected a non-negative integer for {count_key}')
+        evidence[count_key] = max(evidence.get(count_key, 0), count)
+        if defect == 'nogrp_lock' or (defect == 'washed_out_asset' and names_key not in view):
+            continue
+        names = view.get(names_key)
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ValueError(f'Expected a list of names for {names_key}')
+        evidence[names_key] = list(dict.fromkeys([*evidence[names_key], *names]))
+        if len(names) != count:
+            inconsistent.append(count_key)
+    if inconsistent:
+        raise ValueError('OOXML counts disagree with names: ' + ', '.join(inconsistent))
+
+
 def evaluate_regional_gate(
     src_rgb: np.ndarray,
     render_rgb: np.ndarray,
@@ -118,10 +148,21 @@ def evaluate_regional_gate(
     office_wrap_ids = []
     card_overflows = _legacy_ns._office_card_overflows(solved_measured, office_text_lines, pack)
     ir_nodes_by_id = {str(n.get('id', '')): n for n in ((ir or {}).get('nodes') or [])}
-    inspected = None
-    if pptx_path is not None and Path(pptx_path).is_file():
-        inspected = inspect_pptx(pptx_path, (w, h), slide=slide, source=src_rgb)
-    active, owners, invalid_text = text_ownership(solved_measured, ir, inspected['objects'] if inspected else None)
+    ev_info = _helpers_gate_checks._inspect_ir_and_assets_exploded_view(ir, bp, bundle, wdir)
+    ev_info.setdefault('occluded_text_count', 0)
+    ev_info.setdefault('occluded_text_names', [])
+    if pptx_path is not None:
+        try:
+            inspected = inspect_pptx(pptx_path, (w, h), slide=slide, source=src_rgb, index_by_z=True)
+            _merge_ooxml_audit(inspected, ev_info)
+            ownership = text_ownership(solved_measured, ir, inspected['objects'].values())
+        except Exception as exc:
+            ev_info['inspect_pptx_error'] = str(exc) or type(exc).__name__
+            _emit_region([0, 0, w, h], ['inspect_pptx_audit_error'], [])
+            ownership = text_ownership(solved_measured, ir)
+    else:
+        ownership = text_ownership(solved_measured, ir)
+    active, owners, invalid_text = ownership
     invalid_text -= sup_texts
     photo_nodes_z = {
         a.id: int(ir_nodes_by_id[a.id].get('z', 0))
@@ -413,33 +454,6 @@ def evaluate_regional_gate(
                 _emit_region(lbb, ['unmatched_ocr'], [ln.id])
 
     # 7. `exploded_view` & Sliver Checks (`inspect_pptx` + IR/PNG direct check)
-    ev_info = _helpers_gate_checks._inspect_ir_and_assets_exploded_view(ir, bp, bundle, wdir)
-    ev_info.setdefault('occluded_text_count', 0)
-    ev_info.setdefault('occluded_text_names', [])
-    if pptx_path is not None and Path(pptx_path).is_file():
-        try:
-            pptx_sc = inspected
-            pev = pptx_sc.get('exploded_view') or {}
-            ev_info['duplicate_backing_names'] = pev.get('duplicate_backing_names', [])
-            ev_info['duplicate_backing_count'] = len(ev_info['duplicate_backing_names'])
-            ev_info['nogrp_lock_count'] = max(ev_info['nogrp_lock_count'], int(pev.get('nogrp_lock_count', 0)))
-            ev_info['ghost_png_count'] = max(ev_info['ghost_png_count'], int(pev.get('ghost_png_count', 0)))
-            ev_info['washed_out_asset_count'] = max(ev_info['washed_out_asset_count'], int(pev.get('washed_out_asset_count', 0)))
-            ev_info['text_punch_hole_count'] = max(ev_info['text_punch_hole_count'], int(pev.get('text_punch_hole_count', 0)))
-            ev_info['occluded_text_count'] = max(ev_info['occluded_text_count'], int(pev.get('occluded_text_count', 0)))
-            for gnm in pev.get('ghost_png_names') or []:
-                if gnm not in ev_info['ghost_png_names']:
-                    ev_info['ghost_png_names'].append(gnm)
-            for pnm in pev.get('text_punch_hole_names') or []:
-                if pnm not in ev_info['text_punch_hole_names']:
-                    ev_info['text_punch_hole_names'].append(pnm)
-            for onm in pev.get('occluded_text_names') or []:
-                if onm not in ev_info['occluded_text_names']:
-                    ev_info['occluded_text_names'].append(onm)
-        except Exception as exc:
-            ev_info['inspect_pptx_error'] = str(exc) or type(exc).__name__
-            _emit_region([0, 0, w, h], ['inspect_pptx_audit_error'], [])
-
     layout = _legacy_ns._native_layout_conflicts(solved_measured, ir, office_text_lines)
     ev_info.update(layout)
     for pair in layout['text_on_text_overlap_pairs']:
@@ -447,24 +461,17 @@ def evaluate_regional_gate(
     for name in layout['severe_card_overflow_names']:
         _emit_region((ir_nodes_by_id.get(name) or {}).get('bbox', [0, 0, 120, 48]), ['severe_card_overflow'], [name])
 
-    for onm in ev_info['occluded_text_names']:
-        n_o = ir_nodes_by_id.get(onm)
-        _emit_region((n_o or {}).get('bbox') or [0, 0, 120, 48], ['exploded_view_occluded_text'], [onm])
-
-    for name in ev_info['duplicate_backing_names']:
-        node = ir_nodes_by_id.get(name) or bundle_by_id.get(name) or {}
-        _emit_region(node.get('bbox') or [0,0,64,64], ['duplicate_backing'], [name])
-    for gid in ev_info['ghost_png_names']:
-        n_g = ir_nodes_by_id.get(gid) or bundle_by_id.get(gid)
-        _emit_region((n_g or {}).get('bbox') or [0, 0, 64, 64], ['exploded_view_ghost_png'], [gid])
+    for defect in _AUDIT_COUNTS:
+        trigger = defect if defect == 'duplicate_backing' else 'exploded_view_' + defect
+        names = ev_info.get(defect + '_names', [])
+        for name in names:
+            node = ir_nodes_by_id.get(name) or bundle_by_id.get(name) or {}
+            _emit_region(node.get('bbox') or [0, 0, 64, 64], [trigger], [name])
+        if ev_info[defect + '_count'] and not names:
+            _emit_region([0, 0, w, h], [trigger], [])
     for sid in ev_info['sliver_ids']:
         n_s = ir_nodes_by_id.get(sid) or bundle_by_id.get(sid)
         _emit_region((n_s or {}).get('bbox') or [0, 0, 32, 32], ['exploded_view_sliver'], [sid])
-    for pid_h in ev_info['text_punch_hole_names']:
-        n_p = ir_nodes_by_id.get(pid_h) or bundle_by_id.get(pid_h)
-        _emit_region((n_p or {}).get('bbox') or [0, 0, 64, 64], ['exploded_view_text_punch_hole'], [pid_h])
-    if ev_info['nogrp_lock_count'] > 0:
-        _emit_region([0, 0, min(w, 320), min(h, 240)], ['exploded_view_nogrp_lock'], [])
 
     # Consolidate heavily overlapping `raw_regions` (`IoU >= 0.55` or identical object_ids)
     merged_regions: list[FailingRegion] = []

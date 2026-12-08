@@ -1,10 +1,12 @@
 """Shared compiler discovery, process ownership and Office render dispatch."""
 from contextvars import ContextVar
+import ctypes
 import os
-import json
 import signal
 import shutil
 import subprocess
+from threading import Thread
+import time
 from pathlib import Path
 from uuid import uuid4
 from .repo_bootstrap import bootstrap
@@ -64,26 +66,113 @@ def _terminate_process_tree(proc, *, platform=None, killpg=None):
         pass
 
 
+def _attach_windows_job(process):
+    """Assign the suspended process before it can launch any descendants."""
+    from ctypes import wintypes
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [('process_time', ctypes.c_int64), ('job_time', ctypes.c_int64),
+                    ('flags', wintypes.DWORD), ('min_working_set', ctypes.c_size_t),
+                    ('max_working_set', ctypes.c_size_t), ('active_limit', wintypes.DWORD),
+                    ('affinity', ctypes.c_size_t), ('priority', wintypes.DWORD),
+                    ('scheduling', wintypes.DWORD)]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [('basic', BasicLimits), ('io_counters', ctypes.c_uint64 * 6),
+                    ('memory_limits_and_peaks', ctypes.c_size_t * 4)]
+
+    kernel = ctypes.windll.kernel32
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    job = wintypes.HANDLE(kernel.CreateJobObjectW(None, None))
+    if not job:
+        raise ctypes.WinError()
+    try:
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, no breakaway
+        if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError()
+        handle = wintypes.HANDLE(process._handle)
+        if not kernel.AssignProcessToJobObject(job, handle):
+            raise ctypes.WinError()
+        # Popen closes the primary thread handle. Resume using the retained process handle.
+        if ctypes.windll.ntdll.NtResumeProcess(handle) != 0:
+            raise OSError('Unable to resume job-owned child process')
+    except BaseException:
+        kernel.CloseHandle(job)
+        raise
+    return job
+
+
+def _terminate_windows_job(job):
+    from ctypes import wintypes
+
+    class Accounting(ctypes.Structure):
+        _fields_ = [('times', ctypes.c_int64 * 4), ('page_faults', wintypes.DWORD),
+                    ('total_processes', wintypes.DWORD), ('active_processes', wintypes.DWORD),
+                    ('terminated_processes', wintypes.DWORD)]
+
+    kernel = ctypes.windll.kernel32
+    if not kernel.TerminateJobObject(job, 1):
+        return False
+    # Termination is asynchronous. Wait briefly for *all* members, including orphans.
+    accounting = Accounting()
+    deadline = time.monotonic() + .5
+    while kernel.QueryInformationJobObject(job, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None):
+        if accounting.active_processes == 0 or time.monotonic() >= deadline:
+            break
+        time.sleep(.01)
+    return True
+
+
 def run_process_tree(command, *, timeout, check=False, capture_output=False, **options):
     """Run a contained child and clean its descendants on every interrupted wait."""
     options.setdefault('start_new_session', os.name != 'nt')
     options.setdefault('creationflags', subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+    if os.name == 'nt':
+        options['creationflags'] |= 0x00000004  # CREATE_SUSPENDED
     if capture_output:
         options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     process = subprocess.Popen(command, **options)
-    stdout = stderr = None
+    deadline = time.monotonic() + timeout
+    readers = []
+    outputs = {}
+    errors = []
+    job = None
+
+    def drain(name, stream):
+        try:
+            with stream:
+                outputs[name] = stream.read()
+        except Exception as error:
+            errors.append(error)
+
     try:
+        if os.name == 'nt' and isinstance(getattr(process, '_handle', None), int):
+            job = _attach_windows_job(process)
         if capture_output:
-            stdout, stderr = process.communicate(timeout=timeout)
-            returncode = process.returncode
-        else:
-            returncode = process.wait(timeout=timeout)
+            for name in ('stdout', 'stderr'):
+                reader = Thread(target=drain, args=(name, getattr(process, name)), daemon=True)
+                reader.start()
+                readers.append(reader)
+        wait_timeout = max(0, deadline - time.monotonic()) if capture_output else timeout
+        returncode = process.wait(timeout=wait_timeout)
+        for reader in readers:
+            reader.join(max(0, deadline - time.monotonic()))
+            if reader.is_alive():
+                raise subprocess.TimeoutExpired(command, timeout)
+        if errors:
+            raise errors[0]
     except BaseException:
-        _terminate_process_tree(process)
-        if capture_output:
-            process.stdout.close()
-            process.stderr.close()
+        if job is None or not _terminate_windows_job(job):
+            _terminate_process_tree(process)
         raise
+    finally:
+        if job is not None:
+            ctypes.windll.kernel32.CloseHandle(job)
+        for reader in readers:
+            if reader.is_alive():
+                reader.join(.1)
+    stdout, stderr = outputs.get('stdout'), outputs.get('stderr')
     if check and returncode:
         raise subprocess.CalledProcessError(returncode, command, output=stdout, stderr=stderr)
     return subprocess.CompletedProcess(command, returncode, stdout, stderr)
@@ -96,61 +185,78 @@ def render_pptx_slides_once(
     fallback_previews: list[Path] = (),
     *, backend_resolver=None, command_runner=None,
 ) -> list[Path]:
-    """Export each slide through the selected renderer; surface native-render failures."""
+    """Render in an isolated directory, then publish only this attempt's artifacts."""
     out_root = Path(out_dir)
-    backend = 'preview'
-    if out_root.exists():
-        shutil.rmtree(out_root, ignore_errors=True)
+    stage = out_root.parent / ('.render-stage-' + uuid4().hex)
+    stage.mkdir(parents=True)
+    output = stage / 'output'
     try:
         backend = (backend_resolver or resolve_render_backend)(render_preference.get())
-        if backend == 'libreoffice':
-            import fitz
-            executable = shutil.which('soffice') or shutil.which('libreoffice')
-            if not executable:
-                raise RuntimeError('LibreOffice unavailable')
-            out_root.mkdir(parents=True, exist_ok=True)
-            profile = (out_root / ('profile-' + uuid4().hex)).resolve()
-            try:
-                (command_runner or run_process_tree)([executable, '-env:UserInstallation=' + profile.as_uri(), '--headless',
-                                '--convert-to', 'pdf', '--outdir', str(out_root.resolve()),
-                                str(Path(pptx_path).resolve())], check=True, timeout=180)
-                rendered = []
-                with fitz.open(out_root / (Path(pptx_path).stem + '.pdf')) as document:
-                    if len(document) != len(ir_paths):
-                        raise ValueError('Rendered slide count mismatch')
-                    for index, page in enumerate(document, 1):
-                        destination = out_root / f'page-{index:02d}-before.png'
-                        page.get_pixmap(matrix=fitz.Matrix(2, 2)).save(destination)
-                        rendered.append(destination)
-            finally:
-                shutil.rmtree(profile, ignore_errors=True)
-            write(out_root / 'render-receipt.json', {
-                'backend': backend, 'status': 'PASS_LIBREOFFICE',
-                'pptx_sha256': digest(Path(pptx_path)), 'slide_count': len(rendered),
-            })
-            return rendered
-        if backend == 'preview':
-            raise RuntimeError('Compiler preview rendering selected')
-        from .office_metrics import inspect
-        inspect(pptx_path, ir_paths, out_root, render_only=True)
-        rendered = [out_root / f'page-{i:02d}-before.png' for i in range(1, len(ir_paths) + 1)]
-        if all(p.is_file() for p in rendered):
-            return rendered
-        raise RuntimeError('Office did not export every slide')
-    except Exception as error:
-        out_root.mkdir(parents=True, exist_ok=True)
-        (out_root / 'office-error.json').write_text(json.dumps({
-            'backend': 'preview_fallback', 'error_type': type(error).__name__, 'error': str(error),
-        }, ensure_ascii=False, indent=2), encoding='utf-8')
-        if backend != 'preview':
+        try:
+            rendered = _render_in_stage(backend, Path(pptx_path), ir_paths, output, fallback_previews, command_runner)
+        except Exception as error:
+            # Retain the failure diagnostic without publishing any partial render/receipt.
+            failures = stage / 'failure'
+            write(failures / 'office-error.json', {'backend': backend, 'error_type': type(error).__name__, 'error': str(error)})
+            _publish_render(failures, out_root)
             raise RuntimeError(f'{backend} rendering failed') from error
-    out_root.mkdir(parents=True, exist_ok=True)
-    out: list[Path] = []
-    for i, fp in enumerate(fallback_previews, 1):
-        dst = out_root / f'page-{i:02d}-before.png'
-        shutil.copy2(fp, dst)
-        out.append(dst)
-    return out
+        _publish_render(output, out_root)
+        return [out_root / path.name for path in rendered]
+    finally:
+        shutil.rmtree(stage)
+
+
+def _publish_render(output, out_root):
+    try:
+        if out_root.exists():
+            shutil.rmtree(out_root)
+        output.rename(out_root)
+    except OSError as error:
+        raise RuntimeError('Could not replace render output directory') from error
+
+
+def _render_in_stage(backend, pptx, ir_paths, output, fallback_previews, command_runner):
+    if backend == 'office_com':
+        from .office_metrics import inspect
+        inspect(pptx, ir_paths, output, render_only=True)
+        rendered = [output / f'page-{i:02d}-before.png' for i in range(1, len(ir_paths) + 1)]
+        if not all(path.is_file() for path in rendered):
+            raise RuntimeError('Office did not export every slide')
+        return rendered
+
+    output.mkdir()
+    rendered = []
+    if backend == 'libreoffice':
+        import fitz
+        executable = shutil.which('soffice') or shutil.which('libreoffice')
+        if not executable:
+            raise RuntimeError('LibreOffice unavailable')
+        profile = (output.parent / 'profile').resolve()
+        (command_runner or run_process_tree)([executable, '-env:UserInstallation=' + profile.as_uri(),
+            '--headless', '--convert-to', 'pdf', '--outdir', str(output.resolve()), str(pptx.resolve())],
+            check=True, timeout=180)
+        pdf = output / (pptx.stem + '.pdf')
+        if not pdf.is_file():
+            raise RuntimeError('LibreOffice did not produce the expected PDF')
+        with fitz.open(pdf) as document:
+            if len(document) != len(ir_paths):
+                raise ValueError('Rendered slide count mismatch')
+            for index, page in enumerate(document, 1):
+                destination = output / f'page-{index:02d}-before.png'
+                page.get_pixmap(matrix=fitz.Matrix(2, 2)).save(destination)
+                rendered.append(destination)
+        status = 'PASS_LIBREOFFICE'
+    elif backend == 'preview':
+        for index, preview in enumerate(fallback_previews, 1):
+            destination = output / f'page-{index:02d}-before.png'
+            shutil.copy2(preview, destination)
+            rendered.append(destination)
+        backend, status = 'preview_fallback', 'PREVIEW_FALLBACK'
+    else:
+        raise ValueError('Invalid render backend')
+    write(output / 'render-receipt.json', {'backend': backend, 'status': status,
+          'pptx_sha256': digest(pptx), 'slide_count': len(rendered)})
+    return rendered
 
 
 class OfficeHost:
@@ -161,7 +267,6 @@ class OfficeHost:
 
 import gc
 import sys
-import time
 from .model_protocol import PipelineError
 from .materialize import write, digest, verify_package
 from image2ppt_vision.conversion import _compiled_artifacts

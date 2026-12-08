@@ -102,6 +102,7 @@ def container_usable_chord_x(
     band_y0: float,
     band_y1: float,
     pad_x: float = 8.0,
+    *, scale: float = 1.0,
 ) -> tuple[float, float]:
     """Compute usable `[x0, x1]` inside `shape` at vertical band `[band_y0, band_y1]`
     respecting exact ellipse chords, parallelogram slants, and homePlate tips."""
@@ -109,11 +110,11 @@ def container_usable_chord_x(
     if shape.geometry == 'ellipse':
         cx = sx + 0.5 * sw
         cy = sy + 0.5 * sh
-        rx = max(6.0, 0.5 * sw - max(4.0, pad_x * 0.75))
-        ry = max(6.0, 0.5 * sh - 3.0)
+        rx = max(6.0 * scale, 0.5 * sw - max(4.0 * scale, pad_x * 0.75))
+        ry = max(6.0 * scale, 0.5 * sh - 3.0 * scale)
         # Evaluate worst-case vertical offset across the inner 70% of the text band
-        by0_in = band_y0 + min(3.0, 0.15 * max(0.0, band_y1 - band_y0))
-        by1_in = band_y1 - min(3.0, 0.15 * max(0.0, band_y1 - band_y0))
+        by0_in = band_y0 + min(3.0 * scale, 0.15 * max(0.0, band_y1 - band_y0))
+        by1_in = band_y1 - min(3.0 * scale, 0.15 * max(0.0, band_y1 - band_y0))
         dy_max = min(0.92 * ry, max(abs(by0_in - cy), abs(by1_in - cy)))
         chord_half = rx * math.sqrt(max(0.12, 1.0 - (dy_max / ry) ** 2))
         return round(cx - chord_half, 2), round(cx + chord_half, 2)

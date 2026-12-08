@@ -5,7 +5,8 @@ from threading import RLock
 import json
 import time
 import httpx
-from ..model_gateway import AmbiguousTransportError, credential_scope, gateway, retry_delay
+from ..model_gateway import (AmbiguousTransportError, credential_scope, decode_completion, gateway,
+                             query_secrets, redact_transport, retry_delay)
 from ..config import redact_secrets
 
 from ..config.redact import active_pool
@@ -18,15 +19,16 @@ class KeyPool:
         self.config = spec.get('modelConfig', {})
         self.keys = {role: spec.get(role + 'Keys', []) for role in ('vision', 'review')}
         self.secrets = [entry['apiKey'] for entries in self.keys.values() for entry in entries]
+        bases = [self.config.get(role + 'BaseUrl', '') for role in self.keys]
+        bases.extend(entry.get('baseUrl', '') for entries in self.keys.values() for entry in entries)
+        self.query_tokens = tuple(token for base in bases for token in query_secrets(base))
         self.metrics = {}
         self.lock = RLock()
         self.client = client
 
     def redact(self, message):
-        for secret in sorted(self.secrets, key=len, reverse=True):
-            if secret:
-                message = message.replace(secret, '[REDACTED]')
-        return redact_secrets(message, self.secrets)
+        with credential_scope({}, (*self.secrets, *self.query_tokens)):
+            return redact_transport(redact_secrets(message, self.secrets))
 
     @contextmanager
     def scope(self):
@@ -68,7 +70,7 @@ class KeyPool:
                 status = response.status_code
                 if status != 200:
                     raise ValueError(f'Model HTTP {status}')
-                data = response.json()
+                data = decode_completion(response)
                 if any(secret and secret in json.dumps(data) for secret in self.secrets):
                     raise ValueError('Credential echo rejected')
                 tokens = int((data.get('usage') or {}).get('total_tokens') or 0)
@@ -99,7 +101,9 @@ class KeyPool:
                 break
             if status is not None and status not in (401, 402, 403, 429) and status < 500:
                 break
-        raise PipelineError(error or 'No model credentials available') from None
+        failure = PipelineError(error or 'No model credentials available')
+        failure.outcome_unknown = False
+        raise failure from None
 
     def actor(self, role):
         from ..vlm_provider import OpenAICompatReviewer

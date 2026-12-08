@@ -5,7 +5,7 @@ import base64
 import logging
 import re
 from threading import RLock
-from urllib.parse import urlsplit, urlunsplit, unquote, unquote_plus
+from urllib.parse import parse_qsl, urlsplit, urlunsplit, unquote, unquote_plus
 import httpx
 
 _active_secrets = ContextVar('model_gateway_secrets', default=())
@@ -94,6 +94,41 @@ def credential_scope(headers, secrets=()):
         _active_secrets.reset(marker)
 
 
+def query_secrets(base_url):
+    try:
+        query = urlsplit(str(base_url)).query
+    except ValueError:
+        # Invalid authorities still need redaction before the pre-send error is formatted.
+        query = str(base_url).partition('?')[2].partition('#')[0]
+    return tuple(value for _, value in parse_qsl(query) if value)
+
+
+def decode_completion(response):
+    """An invalid HTTP 200 envelope is a received response and can be retried."""
+    try:
+        data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get('choices'), list):
+            raise ValueError
+        choice = data['choices'][0]
+        if not isinstance(choice, dict) or not isinstance(choice['message'], dict):
+            raise ValueError
+        content = choice['message']['content']
+        if not isinstance(content, (str, list)):
+            raise ValueError
+        if isinstance(content, list) and any(isinstance(part, dict) and not isinstance(part.get('text', ''), str)
+                                             for part in content):
+            raise ValueError
+        if data.get('usage') is not None:
+            if not isinstance(data['usage'], dict):
+                raise ValueError
+            int(data['usage'].get('total_tokens') or 0)
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+        pass
+    else:
+        return data
+    raise ValueError('Invalid model HTTP 200 response structure')
+
+
 def completion_url(base_url):
     parsed = urlsplit(str(base_url))
     # Validate the port before any HTTP library can format/log the original URL.
@@ -127,7 +162,7 @@ class ModelGateway:
 
     def request(self, base_url, *, json, headers, client=None, client_options=None, **kwargs):
         """Own a short-lived client unless a caller supplies its existing transport."""
-        with credential_scope(headers):
+        with credential_scope(headers, query_secrets(base_url)):
             dispatched = False
             try:
                 if client is not None:
@@ -137,14 +172,18 @@ class ModelGateway:
                 with httpx.Client(**options) as transport:
                     dispatched = True
                     return self.post(transport, base_url, json=json, headers=headers, **kwargs)
-            except (PreSendTransportError, AmbiguousTransportError):
-                raise
+            except (PreSendTransportError, AmbiguousTransportError) as error:
+                failure = _transport_failure(error, dispatched=error.outcome_unknown)
             except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
                 failure = _transport_failure(error, dispatched=dispatched)
             # Raising in the handler would retain the raw error in __context__.
             raise failure
 
     def post(self, client, base_url, *, json, headers, **kwargs):
+        with credential_scope(headers, query_secrets(base_url)):
+            return self._post(client, base_url, json=json, headers=headers, **kwargs)
+
+    def _post(self, client, base_url, *, json, headers, **kwargs):
         with self.lock:
             self.calls += 1
         client_headers = getattr(client, 'headers', {})
@@ -183,7 +222,7 @@ class ModelGateway:
                 try:
                     data = response.json()
                     self.tokens += int((data.get('usage') or {}).get('total_tokens') or 0)
-                except (ValueError, TypeError, AttributeError):
+                except (ValueError, TypeError, AttributeError, OverflowError):
                     pass
         return response
 

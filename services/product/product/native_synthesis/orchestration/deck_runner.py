@@ -29,16 +29,21 @@ def _render_deck_with_provenance(
     renders = _pipe_ns.render_pptx_slides_once(pptx_path, ir_paths, out_root, fallback_previews=fallback_previews)
     receipt_path = out_root / 'render-receipt.json'
     if receipt_path.is_file():
-        receipt = json.loads(receipt_path.read_text('utf-8'))
-        if (receipt.get('backend') == 'libreoffice' and receipt.get('status') == 'PASS_LIBREOFFICE'
-                and receipt.get('slide_count') == len(renders) == len(ir_paths)
-                and receipt.get('pptx_sha256') == _pipe_ns.digest(Path(pptx_path))):
-            return renders, 'libreoffice'
+        try:
+            receipt = json.loads(receipt_path.read_text('utf-8'))
+            if (receipt.get('backend') == 'libreoffice' and receipt.get('status') == 'PASS_LIBREOFFICE'
+                    and type(receipt.get('slide_count')) is int and receipt['slide_count'] == len(renders) == len(ir_paths)
+                    and receipt.get('pptx_sha256') == _pipe_ns.digest(Path(pptx_path))):
+                return renders, 'libreoffice'
+        except (ValueError, OSError, AttributeError):
+            pass
+        return renders, 'preview_fallback'
     report_file = out_root / 'report.json'
     if report_file.is_file():
         try:
             rep = json.loads(report_file.read_text('utf-8'))
-            if rep.get('status') == 'PASS_APP_AUTOMATED':
+            if (rep.get('status') == 'PASS_APP_AUTOMATED' and len(renders) == len(ir_paths)
+                    and rep.get('pptx_sha256') == _pipe_ns.digest(Path(pptx_path))):
                 return renders, 'office_com'
         except Exception:
             pass

@@ -66,11 +66,11 @@ def _match_line(source, render, box, ink_color, frame, anchor, allow_scale):
     tx, ty = x - left, y - top
     template = cv2.morphologyEx(gray, operation, kernel)[ty : ty + height, tx : tx + width]
     strokes = np.count_nonzero(template > 35)
-    if strokes < 55 or strokes > 0.72 * template.size:
+    if strokes < max(8, round(55 * pixel_scale ** 2)) or strokes > 0.72 * template.size:
         return None
     drawn = cv2.cvtColor(render[top:bottom, left:right], cv2.COLOR_RGB2GRAY)
     drawn = cv2.morphologyEx(drawn, operation, kernel)
-    radius = min(18, max(4, round(height * 0.55)), tx, ty, right - x - width, bottom - y - height)
+    radius = min(max(4, round(18 * pixel_scale)), max(4, round(height * 0.55)), tx, ty, right - x - width, bottom - y - height)
     if radius < 3:
         return None
     cx = frame[0] + anchor[0] * frame[2] - left

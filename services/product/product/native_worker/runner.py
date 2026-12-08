@@ -14,6 +14,7 @@ import numpy as np
 import httpx
 from .bundle import pack_page_bundle, unpack_page_bundle
 from .key_pool_adapter import KeyPool, render_preference
+from ..vlm_reservation import vlm_reservation_scope
 from ..native_synthesis.compiler_bridge import compile_slide_irs, render_pptx_slides_once, resolve_render_backend
 
 _ATOMIC_REPLACE_LOCK = threading.RLock()
@@ -174,17 +175,18 @@ class Runner:
             return {}
 
     def run(self, spec):
-        with self._run_lock:
-            return self._run(spec)
-
-    def _run(self, spec):
         validate_spec(spec)
+        root = self.config.work_root.resolve() / spec['jobKey']
+        with self._run_lock:
+            with vlm_reservation_scope(root / 'vlm-reservations'):
+                return self._run(spec, root)
+
+    def _run(self, spec, root):
         self._job = spec
         self.base = spec.get('backendBaseUrl', self.config.backend_url).rstrip('/')
         parsed, trusted = urlsplit(self.base), urlsplit(self.config.backend_url)
         if (parsed.scheme, parsed.netloc) != (trusted.scheme, trusted.netloc):
             raise ValueError('Untrusted backend origin')
-        root = self.config.work_root.resolve() / spec['jobKey']
         root.mkdir(parents=True, exist_ok=True)
         execution_spec = {k: v for k, v in spec.items() if k not in ('leaseId', 'leaseExpiresAt', 'maxAttempts')}
         execution_spec['configuredRenderBackend'] = self.config.render_backend

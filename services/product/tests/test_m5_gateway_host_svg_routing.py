@@ -504,7 +504,9 @@ def test_bridge_renderer_uses_current_resolver(tmp_path, monkeypatch):
     from product.native_synthesis.emit import compiler_bridge
     resolver = Mock(return_value='preview')
     monkeypatch.setattr(compiler_bridge, 'resolve_render_backend', resolver)
-    assert compiler_bridge.render_pptx_slides_once(tmp_path / 'absent.pptx', [], tmp_path / 'render') == []
+    package = tmp_path / 'fixture.pptx'
+    package.write_bytes(b'fixture')
+    assert compiler_bridge.render_pptx_slides_once(package, [], tmp_path / 'render') == []
     resolver.assert_called_once()
 
 
@@ -512,7 +514,9 @@ def test_bridge_renderer_delegates_to_current_host_resolver(tmp_path, monkeypatc
     from product.native_synthesis.emit import compiler_bridge
     resolver = Mock(return_value='preview')
     monkeypatch.setattr(office_host, 'resolve_render_backend', resolver)
-    assert compiler_bridge.render_pptx_slides_once(tmp_path / 'absent.pptx', [], tmp_path / 'render') == []
+    package = tmp_path / 'fixture.pptx'
+    package.write_bytes(b'fixture')
+    assert compiler_bridge.render_pptx_slides_once(package, [], tmp_path / 'render') == []
     resolver.assert_called_once_with('auto', platform=os.name)
     resolver.reset_mock()
     assert compiler_bridge.resolve_render_backend('auto', platform='posix') == 'preview'
@@ -637,13 +641,17 @@ def test_host_timeout_removes_real_grandchild(tmp_path, monkeypatch, route):
         assert pidfile.is_file(), 'The real grandchild must have started'
         pid = int(pidfile.read_text())
         deadline = time.monotonic() + 3
-        while psutil.pid_exists(pid) and time.monotonic() < deadline:
-            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
-                break
-            time.sleep(.05)
-        assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+        try:
+            grandchild = psutil.Process(pid)
+            while grandchild.status() != psutil.STATUS_ZOMBIE:
+                assert time.monotonic() < deadline, 'Grandchild survived process-tree termination'
+                time.sleep(.05)
+        except psutil.NoSuchProcess:
+            pass  # The process may finish between PID lookup and the status query.
     finally:
         if pidfile.is_file():
             pid = int(pidfile.read_text())
-            if psutil.pid_exists(pid):
+            try:
                 psutil.Process(pid).kill()
+            except psutil.NoSuchProcess:
+                pass

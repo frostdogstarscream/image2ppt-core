@@ -52,14 +52,16 @@ def _is_pure_formatting_edit(old_text: str, new_text: str) -> bool:
 
 def _unwrap_refinement_patch(raw) -> RefinementPatch:
     """Unwrap list-wrapped or `{'patch': ...}`-wrapped VLM JSON replies before validation."""
-    cur = raw
-    while isinstance(cur, list):
-        if not cur:
+    if isinstance(raw, list):
+        from .auto_repairs import merge_crop_patches
+        parts = [_unwrap_refinement_patch(item) for item in raw if item not in (None, {}, [], '')]
+        if not parts:
             raise ValueError('Empty or unverified VLM review payload')
-        cur = cur[0]
-    if isinstance(cur, dict) and isinstance(cur.get('patch'), (dict, list)):
-        return _unwrap_refinement_patch(cur['patch'])
-    return RefinementPatch.from_vlm(cur)
+        merged = merge_crop_patches(*parts)
+        return RefinementPatch.model_validate(merged.model_dump())
+    if isinstance(raw, dict) and isinstance(raw.get('patch'), (dict, list)):
+        return _unwrap_refinement_patch(raw['patch'])
+    return RefinementPatch.from_vlm(raw)
 
 def request_one_shot_patch(
     source_path: str | Path,
@@ -110,26 +112,34 @@ def request_one_shot_patch(
         'render_sha256': digest(rnd_p),
         'summary_sha256': key(summary),
     }
-    rkey = key({'version': 'native-review/v7', **request_inputs})
+    actor = None
+    actor_error = None
+    model_tag = 'no_vision'
+    try:
+        if has_vision_model(job, role='crop_review'):
+            factory = _osr_ns.vision_actor
+            actor = factory(job, role='crop_review') if 'role' in inspect.signature(factory).parameters else factory(job)
+            model_tag = getattr(actor, 'model', None)
+    except Exception as exc:
+        actor_error = format_vlm_error(exc)
+    rkey = key({'version': 'native-review/v7', 'model': model_tag, **request_inputs})
+    # Keep the pre-upgrade reservation key so an uncertain paid call stays blocked.
     reservation_key = key({'stage': 'review', **request_inputs})
     receipt = cache_root / f'review-{rkey[:16]}.json'
     with cached_vlm_request(receipt, reservation_key) as dispatch:
         called = False
         try:
-            if receipt.is_file():
+            if actor_error is not None:
+                raise ValueError(actor_error)
+            if actor is None:
+                rec = {'status': 'SKIPPED_NO_VISION_MODEL'}
+                write(receipt, rec)
+                return RefinementPatch(verdict='SKIPPED', notes=['review_skipped:no_vision_model']), rec
+            if model_tag and receipt.is_file():
                 saved = json.loads(receipt.read_text('utf-8'))
                 if saved.get('status') == 'READY':
                     return _unwrap_refinement_patch(saved['patch']), {**saved, 'vlm_called': False}
 
-            if not has_vision_model(job, role='crop_review'):
-                rec = {'status': 'SKIPPED_NO_VISION_MODEL'}
-                write(receipt, rec)
-                return RefinementPatch(verdict='SKIPPED', notes=['review_skipped:no_vision_model']), rec
-
-            if 'role' in inspect.signature(_osr_ns.vision_actor).parameters:
-                actor = _osr_ns.vision_actor(job, role='crop_review')
-            else:
-                actor = _osr_ns.vision_actor(job)
             ctx = {
                 'image_order': ['1_source_slide', '2_rendered_native_pptx'],
                 'current_layout': summary,
@@ -137,6 +147,8 @@ def request_one_shot_patch(
             called = True
             reply = dispatch(actor.ask, REVIEW_SYSTEM_PROMPT, ctx, [str(src_p), str(rnd_p)], RefinementPatch)
             patch = _unwrap_refinement_patch(reply)
+            if not model_tag:
+                raise ValueError('Cannot verify the review model identity')
             rec = {
                 'status': 'READY',
                 'model': actor.reported_model or actor.model,
