@@ -6,7 +6,10 @@ from ..core.color_lab import rgb_to_lab, delta_e_cie2000
 
 
 def strip_surface_prefixes(lines, src_rgb, icon_boxes=()):
-    """Strip only badge-surface noise, never numbers sharing the text surface."""
+    """Strip corroborated noise; icon_boxes must be confirmed non-text assets.
+
+    Raw circle/pad anchors and native badge backings do not establish ownership.
+    """
     from .ocr_hygiene import _estimate_char_em
     if src_rgb is None:
         return

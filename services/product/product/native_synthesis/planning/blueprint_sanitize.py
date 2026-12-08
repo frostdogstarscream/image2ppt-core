@@ -102,7 +102,8 @@ def sanitize_blueprint(
 
     from ..perception.ocr_hygiene import strip_surface_prefixes
     badge_anchors = [a for a in (anchor_pack.anchors if anchor_pack else []) if a.category_hint == "circle_or_pad" and a.surface_polarity == "vivid"]
-    strip_surface_prefixes(local_ocr_list, src_rgb, [a.source_bbox for a in badge_anchors] + [a.bbox for a in bp.visual_assets if a.asset_kind == "icon"] + [s.bbox for s in bp.shapes if s.role in ("circle_badge", "icon_pad")])
+    # A coloured pad is a backing surface, not confirmation of a non-text icon.
+    strip_surface_prefixes(local_ocr_list, src_rgb, [a.bbox for a in bp.visual_assets if a.asset_kind == "icon"])
     for line in local_ocr_list:
         if not line.suspect_icon_ocr:
             continue
@@ -321,7 +322,8 @@ def sanitize_blueprint(
         if getattr(item_r, 'host_id', None) in id_remap:
             item_r.host_id = id_remap[item_r.host_id]  # type: ignore[index]
 
-    from .column_split import split_columns
+    from .column_split import split_columns, split_badge_headings
+    bp.text_blocks = split_badge_headings(bp, ocr_by_id, w, h)
     bp.text_blocks = split_columns(bp.text_blocks, ocr_by_id, w, h)
 
     # 3. Rescue misclassified small `embedded_ui` (`<= 6` OCR lines on clean card surface) BEFORE protected purge

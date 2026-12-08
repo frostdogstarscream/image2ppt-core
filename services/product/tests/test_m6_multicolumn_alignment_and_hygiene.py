@@ -192,7 +192,7 @@ def test_r2_number_controls(background, text):
     (['GB 30871-2022','化学品生产单位特殊作业安全规范'], [[20,20,150,20],[210,20,400,20]]),
     (['ISO 9001','Quality management'], [[20,20,150,20],[400,20,300,20]]),
     (['作业时间：','2024-05-20 09:00~15:00'], [[20,20,110,20],[170,20,260,20]]),
-    (['Label:','Value'], [[20,20,110,20],[400,20,260,20]]),
+    (['Label:','Value'], [[20,20,110,20],[170,20,260,20]]),
     (['JHA','+','LEC'], [[20,20,40,20],[100,20,12,20],[152,20,40,20]]),
     (['Alpha','Beta'], [[20,20,60,20],[120,20,60,20]]),
     (['1.','Paragraph text','continued'], [[20,20,15,20],[85,20,250,20],[85,50,150,20]]),
@@ -239,3 +239,84 @@ def test_r2_real_border_overrides_invented_stroke(visible):
     parent = NativeShapeSpec(id='p',bbox=[50,50,600,400],fill_color='FAFAFA')
     child = NativeShapeSpec(id='c',role='subcard',parent_id='p',bbox=[100,100,200,100],fill_color='F4F7FC',stroke_color='777777',stroke_width_pt=1)
     assert is_empty_container(child,NativeSlideBlueprint(shapes=[parent,child]),rgb_to_lab(image)) == (not visible)
+
+
+@pytest.mark.parametrize('scale', [.5, 1, 2])
+@pytest.mark.parametrize('label', ['Field:', '字段：', '+'])
+def test_r3_wide_form_rows_are_columns_despite_punctuation(scale, label):
+    ocr = {}
+    for row in range(3):
+        for column, text in enumerate([label, 'Value']):
+            ident = f'{row}-{column}'
+            box = [scale * (20 + column * 400), scale * (20 + row * 35), scale * 80, scale * 20]
+            ocr[ident] = line(ident, text, box)
+    block = TextBlockSpec(id='form',bbox=[20,20,480,100],ocr_ids=list(ocr))
+    columns = split_columns([block],ocr,int(1920*scale),int(1080*scale))
+    assert len(columns) == 2
+    assert all(len(column.ocr_ids) == 3 for column in columns)
+    assert [column.bbox[0] for column in columns] == [20*scale,420*scale]
+
+
+@pytest.mark.parametrize('number,title', [('01','核心优势'),('12','安全规范'),('25','风险项'),('1','核心优势')])
+@pytest.mark.parametrize('native_backing', [False, True])
+def test_r3_pad_backing_does_not_confirm_icon_ownership(number, title, native_backing):
+    import cv2
+    from product.native_synthesis.contracts import CVAnchorPack, CVAnchor
+    from product.native_synthesis.planning.blueprint_sanitize import sanitize_blueprint
+    image = np.full((1080,1920,3),255,np.uint8)
+    image[100:140,100:150] = [10,80,220]
+    cv2.putText(image,number,(107,129),cv2.FONT_HERSHEY_SIMPLEX,.7,(255,255,255),1,cv2.LINE_8)
+    text = number + ' ' + title
+    item = line('l',text,[100,100,180,40])
+    anchor = CVAnchor(id='pad',category_hint='circle_or_pad',surface_polarity='vivid',source_bbox=[100,100,50,40],boundary_de2000=40)
+    pack = CVAnchorPack(source_sha256='synthetic',image_size=[1920,1080],ocr_lines=[item],anchors=[anchor])
+    shapes = [NativeShapeSpec(id='backing',role='circle_badge',bbox=[100,100,50,40],fill_color='0A50DC',anchor_id='pad')] if native_backing else []
+    bp = NativeSlideBlueprint(shapes=shapes,text_blocks=[TextBlockSpec(id='heading',bbox=item.clean_bbox,ocr_ids=['l'],explicit_text=text)])
+    clean = sanitize_blueprint(bp,[],(1920,1080),src_rgb=image,anchor_pack=pack)
+    assert next(t for t in clean.text_blocks if t.id=='heading').explicit_text == text
+    assert not clean.visual_assets
+    assert item.text == text and not item.suspect_icon_ocr
+
+
+@pytest.mark.parametrize('number', ['01','12','25','1'])
+def test_r3_separate_badge_ocr_keeps_number_inside_existing_shape(number):
+    from product.native_synthesis.contracts import CVAnchorPack
+    from product.native_synthesis.planning.blueprint_sanitize import sanitize_blueprint
+    from product.native_synthesis.style_layout.solver import solve_style_and_layout
+    image = np.full((1080,1920,3),255,np.uint8)
+    image[100:140,100:150] = [10,80,220]
+    rows = [line('n',number,[110,110,28,20]),line('h','Heading',[165,110,100,20])]
+    pack = CVAnchorPack(source_sha256='synthetic',image_size=[1920,1080],ocr_lines=rows)
+    bp = NativeSlideBlueprint(shapes=[NativeShapeSpec(id='pad',role='circle_badge',bbox=[100,100,50,40],fill_color='0A50DC')],text_blocks=[TextBlockSpec(id='heading',bbox=[110,110,155,20],ocr_ids=['n','h'],explicit_text=number+' Heading')])
+    clean = sanitize_blueprint(bp,[],(1920,1080),src_rgb=image,anchor_pack=pack)
+    badge = next(t for t in clean.text_blocks if t.ocr_ids==['n'])
+    heading = next(t for t in clean.text_blocks if t.ocr_ids==['h'])
+    assert badge.parent_id=='pad' and badge.role=='badge_symbol'
+    assert heading.id=='heading' and badge.id!=heading.id
+    measured = solve_style_and_layout(image,pack,clean,[],{})
+    box = next(t['bbox'] for t in measured['text_nodes'] if t['id']==badge.id)
+    host = next(s.bbox for s in measured['blueprint'].shapes if s.id=='pad')
+    assert host[0]<=box[0] and box[0]+box[2]<=host[0]+host[2]
+    assert host[1]<=box[1] and box[1]+box[3]<=host[1]+host[3]
+    assert abs(box[0]+box[2]/2-host[0]-host[2]/2)<=1
+    assert abs(box[1]+box[3]/2-host[1]-host[3]/2)<=1
+    assert next(t['text'] for t in measured['text_nodes'] if t['id']==badge.id)==number
+    again = sanitize_blueprint(clean,[],(1920,1080),src_rgb=image,anchor_pack=pack)
+    assert [t.id for t in again.text_blocks]==[t.id for t in clean.text_blocks]
+
+
+@pytest.mark.parametrize('number', ['01','81','44'])
+@pytest.mark.parametrize('combined', [False, True])
+def test_r3_explicit_visual_icon_still_corroborates_prefix_cleanup(number, combined):
+    from product.native_synthesis.contracts import CVAnchorPack, VisualAssetSpec
+    from product.native_synthesis.planning.blueprint_sanitize import sanitize_blueprint
+    image = np.full((1080,1920,3),255,np.uint8)
+    image[100:140,100:150] = [10,80,220]
+    text = number + ' 核心优势'
+    item = line('l',text,[100,100,180,40])
+    rows = [item] if combined else [line('n',number,[110,110,28,20]),line('h','核心优势',[165,110,100,20])]
+    pack = CVAnchorPack(source_sha256='synthetic',image_size=[1920,1080],ocr_lines=rows)
+    bp = NativeSlideBlueprint(visual_assets=[VisualAssetSpec(id='confirmed_symbol',asset_kind='icon',bbox=[100,100,50,40])],text_blocks=[TextBlockSpec(id='heading',bbox=item.clean_bbox,ocr_ids=[row.id for row in rows],explicit_text=text)])
+    clean = sanitize_blueprint(bp,[],(1920,1080),src_rgb=image,anchor_pack=pack)
+    assert next(t for t in clean.text_blocks if t.id=='heading').explicit_text == '核心优势'
+    assert any(a.id=='confirmed_symbol' for a in clean.visual_assets)

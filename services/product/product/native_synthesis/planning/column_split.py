@@ -1,7 +1,7 @@
 """Recover disjoint column tracks from OCR geometry, without interpreting content."""
 from statistics import median
 import re
-from ..core.geometry import union_boxes
+from ..core.geometry import inter_area, union_boxes
 
 
 def _inline_link(left, right):
@@ -14,6 +14,61 @@ def _inline_link(left, right):
 
 def _standard_prefix(text):
     return bool(re.match(r'^(?:GB(?:/T)?|AQ(?:/T)?|ISO|JGJ)\s*\d', text.strip(), re.I))
+
+
+def split_badge_headings(bp, ocr, width, height):
+    """Keep a separately recognized number in its existing coloured backing."""
+    result = []
+    used_ids = {item.id for item in [*bp.text_blocks, *bp.shapes, *bp.visual_assets]}
+    for block in bp.text_blocks:
+        lines = [ocr[key] for key in block.ocr_ids if key in ocr]
+        lines.sort(key=lambda row: (row.clean_bbox[1], row.clean_bbox[0]))
+        if len(lines) < 2 or block.intrinsic:
+            result.append(block)
+            continue
+        first = min(lines, key=lambda row: row.clean_bbox[0])
+        x, y, w, h = first.clean_bbox
+        if not re.fullmatch(r'\d{1,2}', first.text.strip()) or first.suspect_icon_ocr:
+            result.append(block)
+            continue
+        hosts = []
+        for shape in bp.shapes:
+            if shape.role not in ('circle_badge', 'subcard', 'header_pill', 'section_tag') or not shape.fill_color:
+                continue
+            rgb = bytes.fromhex(shape.fill_color)
+            if max(rgb) - min(rgb) < 50 or shape.bbox[2] > 4 * h or shape.bbox[3] > 3 * h:
+                continue
+            if inter_area(first.clean_bbox, shape.bbox) < .85 * w * h:
+                continue
+            others = [row for row in lines if row is not first]
+            if all(inter_area(row.clean_bbox, shape.bbox) == 0 for row in others) and any(
+                0 <= row.clean_bbox[0] - x - w <= 2 * h and abs(row.clean_bbox[1] - y) <= .65 * h for row in others
+            ):
+                hosts.append(shape)
+        if not hosts:
+            result.append(block)
+            continue
+        host = min(hosts, key=lambda shape: shape.bbox[2] * shape.bbox[3])
+        badge = block.model_copy(deep=True)
+        base_id = f'{block.id[:48]}__badge'
+        badge.id = base_id
+        suffix = 2
+        while badge.id in used_ids:
+            badge.id = f'{base_id}{suffix}'
+            suffix += 1
+        used_ids.add(badge.id)
+        badge.ocr_ids, badge.explicit_text = [first.id], first.text
+        badge.ocr_correction = None
+        badge.bbox, badge.parent_id = list(first.clean_bbox), host.id
+        badge.role, badge.align, badge.is_bullet_list = 'badge_symbol', 'center', False
+        badge.color_hint = None  # Re-measure the light glyph on the coloured backing.
+        heading = block.model_copy(deep=True)
+        heading.ocr_ids = [row.id for row in lines if row is not first]
+        heading.explicit_text = None
+        heading.ocr_correction = None
+        heading.bbox = union_boxes([ocr[key].clean_bbox for key in heading.ocr_ids], width, height)
+        result.extend([badge, heading])
+    return result
 
 
 def split_columns(blocks, ocr, width, height):
@@ -52,7 +107,8 @@ def split_columns(blocks, ocr, width, height):
                 corroborated = gap > max(1.65 * em, 26 * scale) and any(
                     ident != block.id and abs(x - line.clean_bbox[0]) <= .65 * em
                     and abs(y - line.clean_bbox[1]) <= 12 * em for x, y, ident in column_starts)
-                linked = bool(groups and _inline_link(groups[-1][-1].text, line.text))
+                linked = bool(groups and gap <= max(3.6 * em, 75 * scale)
+                              and _inline_link(groups[-1][-1].text, line.text))
                 if not groups or ((gap > threshold or corroborated) and not linked):
                     groups.append([])
                 groups[-1].append(line)
