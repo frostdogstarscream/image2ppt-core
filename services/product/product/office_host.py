@@ -212,7 +212,8 @@ def render_pptx_slides_once(
                 write(output / 'render-receipt.json', {
                     'backend': backend if native else 'preview_fallback',
                     'status': 'PASS_LIBREOFFICE' if native else 'PREVIEW_FALLBACK',
-                    'pptx_sha256': input_sha256, 'slide_count': slide_count})
+                    'pptx_sha256': input_sha256, 'slide_count': slide_count,
+                    'page_sha256s': [digest(path) for path in rendered]})
         except Exception as error:
             # Retain the failure diagnostic without publishing any partial render/receipt.
             failures = stage / 'failure'
@@ -225,8 +226,23 @@ def render_pptx_slides_once(
         shutil.rmtree(stage)
 
 
-def verified_render_backend(pptx, ir_paths, out_root, renders):
-    """Check native render evidence against the exact package and ordered preview files."""
+def verified_render_backend(pptx, ir_paths, out_root, renders, *, snapshot_hashes=None, allow_legacy=False):
+    """Bind native provenance to the package and the ordered PNGs or their frozen upload hashes."""
+    try:
+        if len(ir_paths) != len(renders) or any(
+                Path(path) != out_root / f'page-{i:02d}-before.png' or not Path(path).is_file()
+                for i, path in enumerate(renders, 1)):
+            return 'preview_fallback'
+        hashes = snapshot_hashes if snapshot_hashes is not None else [digest(path) for path in renders]
+        if len(hashes) == len(renders):
+            return verified_receipt_backend(pptx, out_root, hashes, allow_legacy=allow_legacy)
+    except OSError:
+        pass
+    return 'preview_fallback'
+
+
+def verified_receipt_backend(pptx, out_root, page_sha256s, *, allow_legacy=False):
+    """Verify a render receipt against the exact package and an ordered set of page digests."""
     receipt = out_root / 'render-receipt.json'
     if receipt.is_file():
         backend, status = 'libreoffice', 'PASS_LIBREOFFICE'
@@ -236,14 +252,16 @@ def verified_render_backend(pptx, ir_paths, out_root, renders):
     try:
         report = json.loads(receipt.read_text('utf-8'))
         count = report.get('slide_count')
-        if (report.get('status') == status and report.get('backend', 'office_com') == backend
-                and type(count) is int and count == len(ir_paths) == len(renders) > 0
-                and all(Path(path) == out_root / f'page-{i:02d}-before.png' and Path(path).is_file()
-                        for i, path in enumerate(renders, 1))):
-            contents = pptx if isinstance(pptx, bytes) else Path(pptx).read_bytes()
-            if (report.get('pptx_sha256') == hashlib.sha256(contents).hexdigest()
-                    and pptx_slide_count(io.BytesIO(contents)) == count):
-                return backend
+        if (report.get('status') != status or report.get('backend', 'office_com') != backend
+                or type(count) is not int or count <= 0 or count != len(page_sha256s)):
+            return 'preview_fallback'
+        if not allow_legacy or 'page_sha256s' in report:
+            if report.get('page_sha256s') != page_sha256s:
+                return 'preview_fallback'
+        contents = pptx if isinstance(pptx, bytes) else Path(pptx).read_bytes()
+        if (report.get('pptx_sha256') == hashlib.sha256(contents).hexdigest()
+                and pptx_slide_count(io.BytesIO(contents)) == count):
+            return backend
     except (ValueError, OSError, AttributeError):
         pass
     return 'preview_fallback'

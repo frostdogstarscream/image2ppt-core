@@ -374,6 +374,7 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None,actions=('delete
             raise ValueError('Office slide count does not match the PPTX')
         pw=round(float(deck.PageSetup.SlideWidth)/.75);ph=round(float(deck.PageSetup.SlideHeight)/.75)
         sx=pw/float(deck.PageSetup.SlideWidth);sy=ph/float(deck.PageSetup.SlideHeight);inventory=[];before_arrays={};restore_maps={};margin_maps={}
+        page_sha256s = []
         for i,file in enumerate(irs,1):
             irpath=Path(file)
             ir=json.loads(irpath.read_text(encoding='utf-8'));slide=deck.Slides(i)
@@ -435,8 +436,9 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None,actions=('delete
                         row_top += float(table.Rows(r).Height)
                 except (AttributeError, com_error):
                     continue
+            page_sha256s.append(digest(before_png))
             write(output / f'page-{i:02d}-text.json',
-                  {'pptx_sha256': original, 'png_sha256': digest(before_png), 'slide': i, 'source_px': [source_width, source_height],
+                  {'pptx_sha256': original, 'png_sha256': page_sha256s[-1], 'slide': i, 'source_px': [source_width, source_height],
                    'objects': text_layout})
             sig=signature(slide);targets=[] if render_only else [n['id'] for n in ir['nodes'] if n['id']!='source-plate'
                 and (target_ids is None or n['id'] in target_ids)]
@@ -479,7 +481,7 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None,actions=('delete
                 for action in requested_actions:
                     records.append(records_by_key[(name,action)])
         if digest(pptx)!=original:raise ValueError('Office modified original')
-        result={'status':'PASS_APP_AUTOMATED','pptx_sha256':original,'slide_count':slide_count,'records':records,'human_acceptance':False,
+        result={'status':'PASS_APP_AUTOMATED','pptx_sha256':original,'slide_count':slide_count,'page_sha256s':page_sha256s,'records':records,'human_acceptance':False,
                 'edit_checked':not render_only,'embedded_alpha_and_visible_rgb_checked':True,'powerpoint_version':app.Version}
         write(output/'report.json',result);return result
     except Exception as exc:

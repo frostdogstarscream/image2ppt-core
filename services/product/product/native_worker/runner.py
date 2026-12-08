@@ -12,10 +12,10 @@ from pathlib import Path
 from PIL import Image
 import numpy as np
 import httpx
-from .bundle import pack_page_bundle, unpack_page_bundle
+from .bundle import digest, pack_page_bundle, unpack_page_bundle
 from .key_pool_adapter import KeyPool, render_preference
 from ..vlm_reservation import job_reservation_directory, vlm_reservation_scope
-from ..office_host import verified_render_backend
+from ..office_host import verified_receipt_backend, verified_render_backend
 from ..native_synthesis.compiler_bridge import compile_slide_irs, render_pptx_slides_once, resolve_render_backend
 
 _ATOMIC_REPLACE_LOCK = threading.RLock()
@@ -53,6 +53,43 @@ def validate_spec(spec):
     numbers = [page['originalPage'] for page in spec['pages']]
     if not numbers or len(numbers) != len(set(numbers)) or any(type(n) is not int or n < 1 for n in numbers):
         raise ValueError('Invalid page numbers')
+
+
+def _verified_result(root, spec_digest, spec_pages):
+    """A completion retry may describe only the files that were successfully uploaded."""
+    try:
+        result = json.loads((root / 'result.json').read_text('utf-8'))
+        if result['specDigest'] != spec_digest:
+            return None
+        pages = result['pages']
+        if [p['originalPage'] for p in pages] != [p['originalPage'] for p in spec_pages]:
+            return None
+        included = [page for page in pages if page['finalIncluded']]
+        if result['outputUploaded'] is False and not included:
+            return result
+        if result['outputUploaded'] is not True or not included:
+            return None
+        if any(page['outputPage'] != i or page['previewUploaded'] is not True
+               for i, page in enumerate(included, 1)):
+            return None
+        backend = result['renderBackend']
+        attestation = json.loads((root / 'delivery-attestation.json').read_text('utf-8'))
+        if attestation['specDigest'] != spec_digest or attestation['renderBackend'] != backend:
+            return None
+        pptx = (root / 'delivered.pptx').read_bytes()
+        if digest(pptx) != attestation['pptxSha256']:
+            return None
+        numbers = range(1, len(included) + 1)
+        hashes = [digest((root / 'delivered-previews' / f'page-{i:02d}.png').read_bytes()) for i in numbers]
+        if hashes != attestation['pageSha256s']:
+            return None
+        if backend != 'preview':
+            if backend not in ('office_com', 'libreoffice') or verified_receipt_backend(
+                    pptx, root / 'render', hashes) != backend:
+                return None
+        return result
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def _normalize_source_canvas(source_path, dst_path, target_w, target_h):
@@ -182,6 +219,43 @@ class Runner:
             with vlm_reservation_scope(job_reservation_directory(root), legacy_root=root):
                 return self._run(spec, root)
 
+    def _reuse_page(self, page, directory):
+        previous = directory / 'previous.zip'
+        previous.write_bytes(self.request('GET', page['previousBundleUrl']).content)
+        return unpack_page_bundle(previous, directory / 'reused')
+
+    def _failed_page(self, error, page, directory, receipt, spec, pool):
+        receipt.update(attemptStatus='FAILED',
+                       failureReason=pool.redact(str(error)).replace(self.config.token, '[REDACTED]')[:500])
+        if spec['versionNo'] >= 2 and page.get('hasPreviousBundle'):
+            try:
+                return self._reuse_page(page, directory)
+            except Exception:
+                pass
+        return None
+
+    def _snapshot_delivery(self, irs, root, spec_digest):
+        compiled = compile_slide_irs(irs, root / ('deck-' + uuid4().hex[:12]))
+        pptx_bytes = Path(compiled['pptx']).read_bytes()
+        previews = compiled['previews']
+        backend = resolve_render_backend(self.config.render_backend)
+        if backend != 'preview':
+            render_token = render_preference.set(backend)
+            try:
+                previews = render_pptx_slides_once(compiled['pptx'], irs, root / 'render', previews)
+            finally:
+                render_preference.reset(render_token)
+        preview_blobs = [Path(path).read_bytes() for path in previews]
+        preview_hashes = [digest(blob) for blob in preview_blobs]
+        if len(preview_blobs) != len(irs):
+            raise RuntimeError('Missing delivery previews')
+        if backend != 'preview' and verified_render_backend(
+                pptx_bytes, irs, root / 'render', previews, snapshot_hashes=preview_hashes) != backend:
+            raise RuntimeError('Native render receipt does not verify this PPTX and its previews')
+        attestation = dict(specDigest=spec_digest, renderBackend=backend, pptxSha256=digest(pptx_bytes),
+                           pageSha256s=preview_hashes)
+        return pptx_bytes, preview_blobs, attestation
+
     def _run(self, spec, root):
         self._job = spec
         self.base = spec.get('backendBaseUrl', self.config.backend_url).rstrip('/')
@@ -192,19 +266,23 @@ class Runner:
         execution_spec = {k: v for k, v in spec.items() if k not in ('leaseId', 'leaseExpiresAt', 'maxAttempts')}
         execution_spec['configuredRenderBackend'] = self.config.render_backend
         spec_digest = hashlib.sha256(json.dumps(execution_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        if (root / 'result.json').is_file():
-            result = json.loads((root / 'result.json').read_text('utf-8'))
-            if result.get('specDigest') == spec_digest:
+        spec_pages = sorted(spec['pages'], key=lambda item: item['originalPage'])
+        result_path = root / 'result.json'
+        if result_path.is_file():
+            result = _verified_result(root, spec_digest, spec_pages)
+            if result is not None:
                 result['leaseId'] = spec.get('leaseId')
                 self.request('POST', '/ppt/internal/worker/jobs/' + spec['jobKey'] + '/complete', json=result)
                 return result
+            result_path.unlink()
         pool = KeyPool(spec)
         batch_irs = self._batch_reconstruct(spec, root, pool, spec_digest)
         pages = []
-        irs = []
+        page_irs = []
+        pending_bundles = {}
         processed = 0
         endpoint = '/ppt/internal/worker/jobs/' + spec['jobKey']
-        for page in sorted(spec['pages'], key=lambda item: item['originalPage']):
+        for page in spec_pages:
             number = page['originalPage']
             directory = root / f'page-{number:02d}'
             directory.mkdir(exist_ok=True)
@@ -212,14 +290,9 @@ class Runner:
                 finalIncluded=False, outputPage=None, failureReason=None, previewUploaded=False, bundleUploaded=False)
             ir = None
 
-            def reuse():
-                previous = directory / 'previous.zip'
-                previous.write_bytes(self.request('GET', page['previousBundleUrl']).content)
-                return unpack_page_bundle(previous, directory / 'reused')
-
             try:
                 if not page['regenerate']:
-                    ir = reuse()
+                    ir = self._reuse_page(page, directory)
                 else:
                     source_file = directory / 'source-image'
                     source_meta = directory / 'source-meta.json'
@@ -252,24 +325,14 @@ class Runner:
                                     render_preference.reset(render_token)
                         pack_page_bundle(directory, ir, bundle)
                         ir = unpack_page_bundle(bundle, directory)
-                    self.request('PUT', page['uploadBundleUrl'], content=bundle.read_bytes(),
-                                 headers={'Content-Type': 'application/octet-stream'})
-                    receipt.update(attemptStatus='SUCCESS', bundleUploaded=True)
                     atomic_json(checkpoint, {'source_sha256': source_sha, 'specDigest': spec_digest, 'ir_path': str(ir)})
+                    pending_bundles[number] = bundle.read_bytes()
+                    receipt['attemptStatus'] = 'SUCCESS'
             except Exception as exc:
                 if not page['regenerate']:
                     raise RuntimeError('Required reused page unavailable') from exc
-                ir = None
-                receipt.update(attemptStatus='FAILED' if page['regenerate'] else 'REUSED',
-                    failureReason=pool.redact(str(exc)).replace(self.config.token, '[REDACTED]')[:500])
-                if page['regenerate'] and spec['versionNo'] >= 2 and page.get('hasPreviousBundle'):
-                    try:
-                        ir = reuse()
-                    except Exception:
-                        pass
-            if ir is not None:
-                irs.append(ir)
-                receipt.update(finalIncluded=True, outputPage=len(irs))
+                ir = self._failed_page(exc, page, directory, receipt, spec, pool)
+            page_irs.append(ir)
             pages.append(receipt)
             processed += int(page['regenerate'])
             progress = dict(workerId=self.config.worker_id, leaseId=spec.get('leaseId'), state='PROCESSING', processed=processed,
@@ -279,34 +342,43 @@ class Runner:
                 self.request('POST', endpoint + '/progress', json=progress)
             finally:
                 pool.drain()
-        output_uploaded = False
-        render_backend = 'preview'
-        if irs:
-            compiled = compile_slide_irs(irs, root / ('deck-' + uuid4().hex[:12]))
-            pptx_bytes = Path(compiled['pptx']).read_bytes()
-            previews = compiled['previews']
-            selected_backend = resolve_render_backend(self.config.render_backend)
-            if selected_backend != 'preview':
-                render_token = render_preference.set(selected_backend)
+        irs = [ir for ir in page_irs if ir is not None]
+        delivery = self._snapshot_delivery(irs, root, spec_digest) if irs else None
+        for index, (page, receipt) in enumerate(zip(spec_pages, pages)):
+            number = page['originalPage']
+            if number in pending_bundles:
                 try:
-                    previews = render_pptx_slides_once(compiled['pptx'], irs, root / 'render', previews)
-                finally:
-                    render_preference.reset(render_token)
-                render_backend = verified_render_backend(pptx_bytes, irs, root / 'render', previews)
-                if render_backend != selected_backend:
-                    raise RuntimeError('Native render receipt does not verify this PPTX and its previews')
-            for receipt in pages:
-                if receipt['finalIncluded'] and receipt['outputPage'] <= len(previews):
-                    page = next(item for item in spec['pages'] if item['originalPage'] == receipt['originalPage'])
-                    self.request('PUT', page['uploadPreviewUrl'], content=Path(previews[receipt['outputPage'] - 1]).read_bytes(),
-                                 headers={'Content-Type': 'image/png'})
-                    receipt['previewUploaded'] = True
+                    self.request('PUT', page['uploadBundleUrl'], content=pending_bundles.pop(number),
+                                 headers={'Content-Type': 'application/octet-stream'})
+                    receipt['bundleUploaded'] = True
+                except Exception as exc:
+                    page_irs[index] = self._failed_page(exc, page, root / f'page-{number:02d}', receipt, spec, pool)
+        # A failed bundle PUT can exclude a page or restore its previous version.
+        final_irs = [ir for ir in page_irs if ir is not None]
+        if final_irs != irs:
+            delivery = self._snapshot_delivery(final_irs, root, spec_digest) if final_irs else None
+        render_backend = 'preview'
+        if delivery is not None:
+            pptx_bytes, preview_blobs, attestation = delivery
+            render_backend = attestation['renderBackend']
+            output_page = 0
+            for ir, receipt, page in zip(page_irs, pages, spec_pages):
+                if ir is None:
+                    continue
+                output_page += 1
+                receipt.update(finalIncluded=True, outputPage=output_page)
+                self.request('PUT', page['uploadPreviewUrl'], content=preview_blobs[receipt['outputPage'] - 1],
+                             headers={'Content-Type': 'image/png'})
+                receipt['previewUploaded'] = True
             self.request('PUT', spec['uploadOutputUrl'], content=pptx_bytes,
                 headers={'Content-Type': 'application/vnd.openxmlformats-officedocument.presentationml.presentation'})
-            output_uploaded = True
+            atomic_bytes(root / 'delivered.pptx', pptx_bytes)
+            for i, blob in enumerate(preview_blobs, 1):
+                atomic_bytes(root / 'delivered-previews' / f'page-{i:02d}.png', blob)
+            atomic_json(root / 'delivery-attestation.json', attestation)
         result = dict(specDigest=spec_digest, workerId=self.config.worker_id, leaseId=spec.get('leaseId'), renderBackend=render_backend,
-                      outputUploaded=output_uploaded, pages=pages, keyMetrics=pool.peek())
-        atomic_json(root / 'result.json', result)
+                      outputUploaded=delivery is not None, pages=pages, keyMetrics=pool.peek())
+        atomic_json(result_path, result)
         try:
             self.request('POST', endpoint + '/complete', json=result)
         finally:

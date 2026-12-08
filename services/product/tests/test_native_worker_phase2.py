@@ -166,6 +166,38 @@ def test_selected_regeneration_and_fallback(tmp_path, failure):
     assert slide_count(next((tmp_path / 'jobs/100-v2').glob('deck-*/result.pptx'))) == 2
 
 
+@pytest.mark.parametrize('version,expected_pages', [(1, [1]), (2, [1, 2])])
+def test_failed_bundle_upload_recompiles_remaining_or_restored_pages(tmp_path, monkeypatch, version, expected_pages):
+    from product.native_worker import runner as worker
+    job = spec(version)
+    client, calls, uploads, _ = backend(tmp_path, job)
+    config = Config(token='test-worker-secret', backend_url='http://backend.invalid',
+                    work_root=tmp_path / 'jobs', render_backend='preview')
+    def fail_second_bundle(request):
+        if request.method == 'PUT' and request.url.path == job['pages'][1]['uploadBundleUrl']:
+            raise httpx.WriteError('bundle upload failed')
+    client.event_hooks['request'].append(fail_second_bundle)
+    compiled = []
+    def compile_pages(irs, out):
+        compiled.append(list(irs))
+        return compile_slide_irs(irs, out)
+    monkeypatch.setattr(worker, 'compile_slide_irs', compile_pages)
+    runner = Runner(config, client, lambda source, directory, _: fixture_ir(directory / 'fresh'))
+    with client:
+        result = runner.run(job)
+        assert len(compiled) == 2 and len(compiled[0]) == 2 and len(compiled[1]) == len(expected_pages)
+        if version == 2:
+            assert compiled[1][-1].parent.name == 'reused'
+        assert [(p['originalPage'], p['outputPage']) for p in result['pages'] if p['finalIncluded']] == list(
+            zip(expected_pages, range(1, len(expected_pages) + 1)))
+        failed = result['pages'][1]
+        assert failed['attemptStatus'] == 'FAILED' and not failed['bundleUploaded']
+        assert slide_count(io.BytesIO(uploads[job['uploadOutputUrl']])) == len(expected_pages)
+        calls.clear()
+        assert runner.run(job) == result
+        assert calls == [f"/ppt/internal/worker/jobs/{job['jobKey']}/complete"]
+
+
 def test_checkpoint_resume(tmp_path):
     job = spec(1, 3)
     client, _, _, source = backend(tmp_path, job)
@@ -513,7 +545,8 @@ def test_runner_routes_libreoffice(tmp_path,monkeypatch):
             path.write_bytes(Path(preview).read_bytes())
             paths.append(path)
         atomic_json(directory / 'render-receipt.json', dict(status='PASS_LIBREOFFICE', backend='libreoffice',
-                    pptx_sha256=hashlib.sha256(Path(pptx).read_bytes()).hexdigest(), slide_count=len(paths)))
+                    pptx_sha256=hashlib.sha256(Path(pptx).read_bytes()).hexdigest(), slide_count=len(paths),
+                    page_sha256s=[hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]))
         return paths
     monkeypatch.setattr(module,'render_pptx_slides_once',render)
     runner = Runner(Config(token='test-worker-secret',work_root=tmp_path/'jobs',render_backend='libreoffice'),client,

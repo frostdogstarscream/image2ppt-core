@@ -27,7 +27,7 @@ def _render_deck_with_provenance(
     """Identify the renderer from its receipt for this deck."""
     out_root = Path(out_dir)
     renders = _pipe_ns.render_pptx_slides_once(pptx_path, ir_paths, out_root, fallback_previews=fallback_previews)
-    return renders, verified_render_backend(pptx_path, ir_paths, out_root, renders)
+    return renders, verified_render_backend(pptx_path, ir_paths, out_root, renders, allow_legacy=True)
 
 
 def _office_text_layouts(renders, backend, pptx_path, pages, *, require_png=False):

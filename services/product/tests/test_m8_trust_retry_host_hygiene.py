@@ -305,7 +305,8 @@ def test_libreoffice_provenance_and_context_ownership(tmp_path, monkeypatch):
         office_host.render_preference.reset(token)
     assert backend == 'libreoffice' and len(paths) == 1 and paths[0].is_file()
     receipt = json.loads((out / 'render-receipt.json').read_text())
-    assert receipt == dict(backend=backend, status='PASS_LIBREOFFICE', slide_count=1, pptx_sha256=office_host.digest(pptx))
+    assert receipt == dict(backend=backend, status='PASS_LIBREOFFICE', slide_count=1, pptx_sha256=office_host.digest(pptx),
+                           page_sha256s=[office_host.digest(paths[0])])
 
 
 def test_node_compose_and_capability_fallback_share_host(tmp_path, monkeypatch):
@@ -629,7 +630,8 @@ def test_preview_receipt_and_locked_stale_output(tmp_path, monkeypatch):
     paths = render()
     assert paths[0].read_bytes() == preview.read_bytes() and not stale.exists()
     assert json.loads((out / 'render-receipt.json').read_text()) == dict(
-        backend='preview_fallback', status='PREVIEW_FALLBACK', pptx_sha256=office_host.digest(package), slide_count=1)
+        backend='preview_fallback', status='PREVIEW_FALLBACK', pptx_sha256=office_host.digest(package), slide_count=1,
+        page_sha256s=[office_host.digest(preview)])
     assert not list(tmp_path.glob('.render-stage-*'))
 
 
@@ -982,6 +984,7 @@ def test_native_export_uses_staged_bytes_when_original_is_replaced(tmp_path, mon
     assert paths[0].is_file() and source == 'preview_fallback'
     report = json.loads((out / filename).read_text())
     assert report['pptx_sha256'] == original and type(report['slide_count']) is int and report['slide_count'] == 1
+    assert report['page_sha256s'] == [office_host.digest(paths[0])]
 
 
 def test_failed_directory_install_restores_complete_previous_output(tmp_path, monkeypatch):
@@ -1218,7 +1221,7 @@ def test_unreconstructable_cancellation_falls_back_to_sanitized_cancelled_error(
     assert json.loads((tmp_path / 'vlm-reservations/cancel.json').read_text()) == {'status': 'UNKNOWN'}
 
 
-@pytest.mark.parametrize('tamper', ['source', 'missing_receipt', 'wrong_hash', 'wrong_count'])
+@pytest.mark.parametrize('tamper', ['source', 'missing_receipt', 'wrong_hash', 'wrong_count', 'missing_page_hashes'])
 def test_runner_uploads_only_snapshot_verified_against_native_render(tmp_path, monkeypatch, tamper):
     import fitz
     from product.native_worker import runner as worker_runner
@@ -1248,6 +1251,9 @@ def test_runner_uploads_only_snapshot_verified_against_native_render(tmp_path, m
             receipt.write_text(json.dumps(dict(report, pptx_sha256=office_host.digest(pptx))))
         elif tamper == 'wrong_count':
             receipt.write_text(json.dumps(dict(report, slide_count=True)))
+        elif tamper == 'missing_page_hashes':
+            del report['page_sha256s']
+            receipt.write_text(json.dumps(report))
         return paths
 
     which = office_host.shutil.which
@@ -1259,7 +1265,7 @@ def test_runner_uploads_only_snapshot_verified_against_native_render(tmp_path, m
         if tamper != 'source':
             with pytest.raises(RuntimeError, match='Native render receipt'):
                 runner.run(job)
-            assert not any('/preview/' in url or url.endswith('/output') for url in uploads)
+            assert not uploads
             return
         result = runner.run(job)
     assert result['outputUploaded'] and result['renderBackend'] == 'libreoffice'
@@ -1349,7 +1355,7 @@ def test_review_key_priority_controls_cached_result_and_preserves_replay_barrier
             assert run()[0].verdict == 'PASS' and calls == ['a.invalid', 'b.invalid']
 
 
-def test_new_host_lock_serializes_six_concurrent_processes(tmp_path):
+def test_new_host_lock_serializes_eight_concurrent_processes(tmp_path):
     code = """import sys, time
 from pathlib import Path
 from resource_lease import lease
@@ -1359,7 +1365,7 @@ limit = time.monotonic() + 20
 while not (root / 'start').exists():
     assert time.monotonic() < limit
     time.sleep(.005)
-for _ in range(3):
+for _ in range(5):
     with lease('slot', root=root, capacity=1, timeout=20):
         with (root / 'exclusive').open('x') as f:
             time.sleep(.01)
@@ -1369,7 +1375,7 @@ for _ in range(3):
 """
     services = Path(office_host.__file__).resolve().parents[2]
     children = [subprocess.Popen([sys.executable, '-c', code, str(tmp_path), str(i)], cwd=services)
-                for i in range(6)]
+                for i in range(8)]
     try:
         deadline = time.monotonic() + 20
         while len(list(tmp_path.glob('ready-*'))) != len(children):
@@ -1377,10 +1383,175 @@ for _ in range(3):
             time.sleep(.01)
         assert not (tmp_path / 'slot-0.lock').exists()
         (tmp_path / 'start').touch()
-        assert [child.wait(timeout=30) for child in children] == [0] * 6
-        assert sorted((tmp_path / 'entries').read_text().splitlines()) == sorted([str(i) for i in range(6)] * 3)
+        assert [child.wait(timeout=30) for child in children] == [0] * 8
+        assert sorted((tmp_path / 'entries').read_text().splitlines()) == sorted([str(i) for i in range(8)] * 5)
+        assert (tmp_path / 'slot-0.lock').stat().st_size == 0
     finally:
         for child in children:
             if child.poll() is None:
                 child.kill()
             child.wait()
+
+
+@pytest.mark.parametrize('kind', ['readonly', 'directory'])
+def test_permanent_lock_open_error_is_immediate(tmp_path, kind):
+    from product.resource_lease import lease
+    path = tmp_path / 'slot-0.lock'
+    if kind == 'readonly':
+        path.touch()
+        path.chmod(0o444)
+        if os.name != 'nt' and os.access(path, os.W_OK):
+            pytest.skip('This account can write read-only files')
+    else:
+        path.mkdir()
+    try:
+        start = time.perf_counter()
+        with pytest.raises((PermissionError, IsADirectoryError)):
+            with lease('slot', root=tmp_path, capacity=1, timeout=.3):
+                pytest.fail('Invalid lock path was acquired')
+        assert time.perf_counter() - start < .05
+    finally:
+        if kind == 'readonly':
+            path.chmod(0o600)
+
+
+@pytest.fixture
+def native_delivery(tmp_path, monkeypatch, two_slide_pptx):
+    """Two real PPTX packages, local PDF conversion, and an in-memory upload backend."""
+    import fitz
+    from product.native_worker import runner as worker
+    from test_native_worker_phase2 import Config, Runner, backend, fixture_ir, spec
+    job = spec(count=2)
+    client, calls, uploads, _ = backend(tmp_path, job)
+    config = Config(token='test-worker-secret', backend_url='http://backend.invalid',
+                    work_root=tmp_path / 'jobs', render_backend='libreoffice')
+    root = config.work_root / job['jobKey']
+    other = tmp_path / 'other.pptx'
+    with ZipFile(two_slide_pptx) as source, ZipFile(other, 'w') as target:
+        for name in source.namelist():
+            data = source.read(name)
+            if name.startswith('ppt/media/') and name.endswith('.png'):
+                with Image.open(io.BytesIO(data)) as original, io.BytesIO() as buffer:
+                    Image.new('RGB', original.size, 'blue').save(buffer, 'PNG')
+                    data = buffer.getvalue()
+            target.writestr(name, data)
+
+    def convert(command, **kwargs):
+        staged = Path(command[-1])
+        with fitz.open() as pdf:
+            for i in range(office_host.pptx_slide_count(staged)):
+                page = pdf.new_page(width=220, height=60)
+                page.insert_text((8, 30), f'{office_host.digest(staged)[:16]} page {i + 1}')
+            pdf.save(Path(command[command.index('--outdir') + 1]) / (staged.stem + '.pdf'))
+
+    def render(pptx, irs, out, previews=()):
+        return office_host.render_pptx_slides_once(pptx, irs, out, previews,
+                    backend_resolver=lambda _: 'libreoffice', command_runner=convert)
+
+    monkeypatch.setattr(office_host.shutil, 'which', lambda _: 'fixture-converter')
+    monkeypatch.setattr(worker, 'compile_slide_irs', lambda irs, out: dict(pptx=two_slide_pptx, previews=[]))
+    observed = []
+    def render_a(pptx, irs, out, previews):
+        paths = render(pptx, irs, out)
+        observed.append([path.read_bytes() for path in paths])
+        return paths
+    monkeypatch.setattr(worker, 'render_pptx_slides_once', render_a)
+    with client:
+        yield SimpleNamespace(job=job, root=root, client=client, calls=calls, uploads=uploads,
+            runner=Runner(config, client, lambda source, directory, _: fixture_ir(directory / 'fresh')),
+            pptx=two_slide_pptx, other=other, render=render, render_a=render_a, observed=observed)
+
+
+def test_swapped_page_before_verification_aborts_all_puts(native_delivery, monkeypatch):
+    from product.native_worker import runner as worker
+    case = native_delivery
+    def swap_second(pptx, irs, out, previews):
+        paths = case.render_a(pptx, irs, out, previews)
+        other = case.render(case.other, irs, out.parent / 'other-render')
+        assert other[1].read_bytes() != case.observed[0][1]
+        paths[1].write_bytes(other[1].read_bytes())
+        monkeypatch.setattr(pipeline, 'render_pptx_slides_once', lambda *a, **kw: paths)
+        assert deck_runner._render_deck_with_provenance(pptx, irs, out)[1] == 'preview_fallback'
+        return paths
+    monkeypatch.setattr(worker, 'render_pptx_slides_once', swap_second)
+    with pytest.raises(RuntimeError, match='Native render receipt'):
+        case.runner.run(case.job)
+    assert case.uploads == {} and not any(url.endswith('/complete') for url in case.calls)
+    assert not (case.root / 'delivery-attestation.json').exists()
+
+
+def test_publishing_another_render_after_first_preview_put_keeps_the_entire_snapshot(native_delivery):
+    case = native_delivery
+    other_pages = []
+    def publish_other(response):
+        if response.request.method == 'PUT' and response.request.url.path == case.job['pages'][0]['uploadPreviewUrl']:
+            paths = case.render(case.other, [1, 2], case.root / 'render')
+            other_pages.extend(path.read_bytes() for path in paths)
+    case.client.event_hooks['response'].append(publish_other)
+    result = case.runner.run(case.job)
+    assert len(other_pages) == 2 and all(a != b for a, b in zip(case.observed[0], other_pages))
+    assert [case.uploads[p['uploadPreviewUrl']] for p in case.job['pages']] == case.observed[0]
+    assert case.uploads[case.job['uploadOutputUrl']] == (case.root / 'delivered.pptx').read_bytes() == case.pptx.read_bytes()
+    assert [(case.root / 'delivered-previews' / f'page-{i:02d}.png').read_bytes() for i in (1, 2)] == case.observed[0]
+    assert json.loads((case.root / 'delivery-attestation.json').read_text()) == dict(
+        specDigest=result['specDigest'], renderBackend='libreoffice', pptxSha256=office_host.digest(case.pptx),
+        pageSha256s=[sha256(blob).hexdigest() for blob in case.observed[0]])
+
+
+@pytest.mark.parametrize('damage', ['legacy', 'malformed_result', 'bad_spec', 'bad_backend', 'delivered_pptx',
+                                    'delivered_page_2', 'missing_page_2', 'render_pptx', 'render_page_2', 'short_attestation'])
+def test_invalid_delivery_reuploads_then_verified_retry_only_completes(native_delivery, damage):
+    case = native_delivery
+    job, root = case.job, case.root
+    case.runner.run(job)
+    attestation = root / 'delivery-attestation.json'
+    receipt = root / 'render/render-receipt.json'
+    evidence = json.loads(receipt.read_text())
+    proof = json.loads(attestation.read_text())
+    if damage == 'legacy':
+        # Legacy result claims success after uploading B, while its native receipt identifies A.
+        case.uploads[job['uploadOutputUrl']] = case.other.read_bytes()
+        assert sha256(case.uploads[job['uploadOutputUrl']]).hexdigest() != evidence['pptx_sha256']
+        del evidence['page_sha256s']
+        receipt.write_text(json.dumps(evidence))
+        attestation.unlink()
+        (root / 'delivered.pptx').unlink()
+        for path in (root / 'delivered-previews').iterdir():
+            path.unlink()
+    elif damage == 'malformed_result':
+        (root / 'result.json').write_text('{')
+    elif damage in ('bad_spec', 'bad_backend', 'short_attestation'):
+        proof.update({'bad_spec': {'specDigest': 'other'}, 'bad_backend': {'renderBackend': 'preview'},
+                      'short_attestation': {'pageSha256s': proof['pageSha256s'][:1]}}[damage])
+        attestation.write_text(json.dumps(proof))
+    elif damage == 'delivered_pptx':
+        (root / 'delivered.pptx').write_bytes(case.other.read_bytes())
+    elif damage == 'delivered_page_2':
+        (root / 'delivered-previews/page-02.png').write_bytes(case.observed[0][0])
+    elif damage == 'missing_page_2':
+        (root / 'delivered-previews/page-02.png').unlink()
+    else:
+        if damage == 'render_pptx':
+            evidence['pptx_sha256'] = office_host.digest(case.other)
+        else:
+            evidence['page_sha256s'].reverse()
+        receipt.write_text(json.dumps(evidence))
+    job['leaseId'] = 'after-upgrade'
+    case.calls.clear()
+    case.uploads.clear()
+    case.runner.reconstruct = Mock(side_effect=AssertionError('A valid page checkpoint must be reused'))
+    def check_completion(request):
+        if request.url.path.endswith('/complete'):
+            assert len(case.observed) == 2
+            assert case.uploads[job['uploadOutputUrl']] == case.pptx.read_bytes()
+            assert [case.uploads[p['uploadPreviewUrl']] for p in job['pages']] == case.observed[1]
+            assert json.loads(request.content)['leaseId'] == job['leaseId']
+    case.client.event_hooks['request'].append(check_completion)
+    result = case.runner.run(job)
+    assert result['outputUploaded'] and all(p['previewUploaded'] for p in result['pages'])
+    assert case.calls[-1].endswith('/complete') and sum(url.endswith('/complete') for url in case.calls) == 1
+    case.runner.reconstruct.assert_not_called()
+    case.calls.clear()
+    job['leaseId'] = 'retry-after-ack-loss'
+    assert case.runner.run(job) == dict(result, leaseId=job['leaseId'])
+    assert case.calls == [f"/ppt/internal/worker/jobs/{job['jobKey']}/complete"]
