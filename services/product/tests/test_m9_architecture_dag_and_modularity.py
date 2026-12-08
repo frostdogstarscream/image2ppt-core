@@ -391,6 +391,47 @@ def test_nested_facade_patch_recognizes_newly_loaded_consumers(monkeypatch):
     assert independent.hook is late.hook is alias
 
 
+@pytest.mark.parametrize('manager', ['pytest', 'unittest.mock'])
+def test_nested_facade_patch_reuses_earlier_and_current_values(monkeypatch, manager):
+    from contextlib import contextmanager
+    from types import ModuleType
+    from unittest.mock import patch
+    from product.facade import install_facade
+
+    facade, owner, late = map(ModuleType, ('reuse_facade', 'reuse_owner', 'reuse_late'))
+    original, outer_value = object(), object()
+    facade.hook = owner.hook = original
+    monkeypatch.setitem(sys.modules, facade.__name__, facade)
+    install_facade(facade.__name__, [owner], [late.__name__])
+
+    @contextmanager
+    def replace(value):
+        if manager == 'pytest':
+            with monkeypatch.context() as layer:
+                layer.setattr(facade, 'hook', value)
+                yield
+        else:
+            with patch.object(facade, 'hook', value):
+                yield
+
+    with replace(outer_value):
+        with replace(original):
+            late.hook = facade.hook
+            monkeypatch.setitem(sys.modules, late.__name__, late)
+            with replace(outer_value):
+                assert facade.hook is owner.hook is late.hook is outer_value
+                with replace(outer_value):
+                    stack = facade.__patch_history__['hook']
+                    assert len(stack) == 4 and stack[-1] == (outer_value, [])
+                assert len(stack) == 3
+                owner.hook = original
+            assert facade.hook is owner.hook is late.hook is original
+        assert facade.hook is outer_value
+        assert owner.hook is late.hook is original
+    assert facade.hook is owner.hook is late.hook is original
+    assert not facade.__patch_history__
+
+
 def test_pipeline_module_hooks_drive_all_four_stage_adapters(tmp_path, monkeypatch):
     from product.native_synthesis import pipeline
     from product.native_synthesis.contracts import AssetBundle, NativeSlideBlueprint

@@ -33,23 +33,41 @@ def install_facade(module_name, modules, consumer_names=()):
             if name.startswith("__"):
                 return super().__setattr__(name, value)
             original = vars(self).get(name)
-            if name in vars(self) and value is original:
+            unchanged = name in vars(self) and value is original
+            stack = self.__patch_history__.get(name)
+            # An install can reuse an earlier value. Only manual writes infer intent from identity.
+            frame = sys._getframe(1)
+            caller_self = frame.f_locals.get("self")
+            caller_class = type(caller_self).__name__ if caller_self is not None else ""
+            caller = (caller_class, frame.f_code.co_name)
+            if caller in (("MonkeyPatch", "setattr"), ("_patch", "__enter__")):
+                mode = "push"
+            elif caller in (("MonkeyPatch", "undo"), ("_patch", "__exit__")):
+                if not stack:
+                    return super().__setattr__(name, value)
+                mode = "pop"
+            elif unchanged:
                 return
-            stack = self.__patch_history__.setdefault(name, [])
+            else:
+                mode = "pop" if stack and value is stack[-1][0] else "push"
+            if stack is None:
+                stack = self.__patch_history__[name] = []
             # An independent binding may match an outer patch only by coincidence.
             independent = independent_bindings.setdefault(name, set())
-            if stack and value is stack[-1][0]:
-                _, modified = stack.pop()
+            if mode == "pop":
+                previous, modified = stack.pop()
                 for target in modified:
                     if target in independent:
                         continue
                     if name in vars(target) and vars(target)[name] is original:
-                        setattr(target, name, value)
+                        setattr(target, name, previous)
                     else:
                         independent.add(target)
                 if not stack:
                     del independent_bindings[name]
                     del self.__patch_history__[name]
+            elif unchanged:
+                stack.append((original, []))
             else:
                 modified = []
                 for target in (*modules, *(sys.modules.get(key) for key in consumer_names)):
