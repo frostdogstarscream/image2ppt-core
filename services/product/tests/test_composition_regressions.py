@@ -222,7 +222,8 @@ def test_export_keeps_native_table_edges_and_validation_receipt(tmp_path):
     assert len(grid_edges) == 12
 
 
-def test_mixed_font_deck_normalizes_and_compiles_without_mutating_inputs(tmp_path):
+@pytest.mark.parametrize('latin_family', ['Arial', 'Calibri'])
+def test_mixed_font_deck_normalizes_and_compiles_without_mutating_inputs(tmp_path, latin_family):
     import copy
     import json
     from product.native_synthesis.compiler_bridge import compile_slide_irs
@@ -230,13 +231,13 @@ def test_mixed_font_deck_normalizes_and_compiles_without_mutating_inputs(tmp_pat
 
     source = tmp_path / 'source.png'
     Image.new('RGB', (800, 600), 'white').save(source)
-    font = {'latin': 'Arial', 'ea': 'Arial', 'size_pt': 18}
+    font = {'latin': latin_family, 'ea': 'Arial', 'size_pt': 18}
     text = {'id': 'heading', 'type': 'text', 'bbox': [40, 40, 680, 100], 'z': 1,
-            'evidence_ids': ['heading-evidence'], 'text': 'Mixed font heading',
-            'font': font, 'bold': False, 'color': '111111', 'align': 'left', 'wrap': False}
+            'evidence_ids': ['heading-evidence'], 'text': 'Long English slide heading with English content and a distinct Latin typeface',
+            'font': font, 'bold': False, 'color': '111111', 'align': 'left', 'wrap': True}
     table = {'id': 'table', 'type': 'table', 'bbox': [40, 180, 600, 180], 'z': 1,
              'evidence_ids': ['table-evidence'], 'rows': [['中文', '数字'], ['数据', '42']],
-             'font': {'latin': 'Calibri', 'ea': 'Microsoft YaHei', 'size_pt': 16}}
+             'font': {'latin': 'Microsoft YaHei', 'ea': 'Microsoft YaHei', 'size_pt': 16}}
     slides = []
     paths = []
     for index, node in enumerate([text, table]):
@@ -285,3 +286,51 @@ def test_font_normalization_covers_nested_text_chart_and_cjk_fallback():
     explicit_ea = normalize_presentation_fonts([{'nodes': [
         {'text': '42', 'font': {'latin': 'Arial', 'ea': 'Noto Sans SC', 'size_pt': 12}}]}])[0]
     assert explicit_ea['nodes'][0]['font']['latin'] == explicit_ea['nodes'][0]['font']['ea'] == 'Noto Sans SC'
+
+
+@pytest.mark.parametrize('family', [
+    'Microsoft YaHei', '微软雅黑', 'YaHei', 'SimHei', '黑体', 'SimSun', '宋体',
+    'NSimSun', 'FangSong', '仿宋', 'KaiTi', '楷体', 'DengXian', '等线', 'PingFang',
+    '苹方', 'Heiti', 'Songti', 'Kaiti', 'Source Han', '思源', 'Noto Sans CJK',
+    'Noto Serif CJK', 'Noto Sans SC', 'Noto Sans TC', 'HarmonyOS', 'MiSans',
+    'PuHuiTi', 'WenQuanYi', 'STHeiti', 'STKaiti', 'STSong', 'Malgun', 'Meiryo',
+    'Yu Gothic', 'MS Gothic', 'Microsoft YaHei UI', 'Source Han Sans SC',
+])
+def test_cjk_font_candidates_recognize_known_families_case_insensitively(family):
+    from product.native_synthesis.emit.ir_normalize import _is_cjk_capable_font
+    assert _is_cjk_capable_font(family)
+    assert _is_cjk_capable_font(f'  {family.swapcase()}  ')
+
+
+@pytest.mark.parametrize('family', [
+    'Arial', 'Calibri', 'Helvetica', 'Times New Roman', 'Segoe UI', 'Verdana',
+    'Tahoma', 'Trebuchet MS', 'Georgia', 'Courier New', 'Consolas', 'Cambria',
+    'Candara', 'Corbel', 'Impact', 'Roboto', 'Inter', 'Open Sans', 'Lato',
+    'Unknown Custom Font',
+])
+def test_cjk_font_candidates_reject_latin_and_unverified_families(family):
+    from product.native_synthesis.emit.ir_normalize import _is_cjk_capable_font
+    assert not _is_cjk_capable_font(family)
+    assert not _is_cjk_capable_font(family.swapcase())
+
+
+def test_cjk_text_with_only_latin_font_slots_uses_cjk_fallback():
+    import copy
+    from product.native_synthesis.emit.ir_normalize import normalize_presentation_fonts
+    slides = [{'nodes': [{'type': 'text', 'text': '中文标题',
+                         'font': {'latin': 'Calibri', 'ea': 'Arial', 'size_pt': 18}}]}]
+    original = copy.deepcopy(slides)
+    normalized = normalize_presentation_fonts(slides)
+    assert normalized[0]['nodes'][0]['font'] == {
+        'latin': 'Microsoft YaHei', 'ea': 'Microsoft YaHei', 'size_pt': 18}
+    assert slides == original
+
+
+def test_latin_only_deck_keeps_dominant_latin_family_with_split_slots():
+    from product.native_synthesis.emit.ir_normalize import normalize_presentation_fonts
+    slides = [{'nodes': [
+        {'text': 'Long dominant English heading', 'font': {'latin': 'Arial', 'ea': 'Calibri'}},
+        {'text': 'Short', 'font': {'latin': 'Calibri', 'ea': 'Arial'}},
+    ]}]
+    normalized = normalize_presentation_fonts(slides)
+    assert all(node['font']['latin'] == node['font']['ea'] == 'Arial' for node in normalized[0]['nodes'])

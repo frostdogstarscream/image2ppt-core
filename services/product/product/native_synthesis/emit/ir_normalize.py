@@ -366,6 +366,28 @@ def normalize_ir_groups(ir_nodes, ir_groups):
             verified_groups.append({'id': grp['id'], 'member_ids': mids})
     return verified_groups
 
+def _is_cjk_capable_font(family: str) -> bool:
+    """Recognize CJK family names; an EA slot alone is not glyph-coverage evidence."""
+    name = ' '.join(family.split()).casefold()
+    latin_only = (
+        'Arial', 'Calibri', 'Helvetica', 'Times New Roman', 'Segoe UI', 'Verdana',
+        'Tahoma', 'Trebuchet MS', 'Georgia', 'Courier New', 'Consolas', 'Cambria',
+        'Candara', 'Corbel', 'Impact', 'Roboto', 'Inter', 'Open Sans', 'Lato',
+    )
+    if any(name.startswith(prefix.casefold()) for prefix in latin_only):
+        return False
+    cjk_families = (
+        'Microsoft YaHei', '微软雅黑', 'YaHei', 'SimHei', '黑体', 'SimSun', '宋体',
+        'NSimSun', 'FangSong', '仿宋', 'KaiTi', '楷体', 'DengXian', '等线',
+        'PingFang', '苹方', 'Heiti', 'Songti', 'Source Han', '思源',
+        'Noto Sans CJK', 'Noto Serif CJK', 'Noto Sans SC', 'Noto Sans TC',
+        'HarmonyOS', 'MiSans', 'PuHuiTi', 'WenQuanYi', 'STHeiti', 'STKaiti',
+        'STSong', 'Malgun', 'Meiryo', 'Yu Gothic', 'MS Gothic',
+        'Yu Mincho', 'Gulim', 'Batang',
+    )
+    return any(name.startswith(prefix.casefold()) for prefix in cjk_families)
+
+
 def normalize_presentation_fonts(slides):
     """Return independent SlideIR copies with one family across a complete deck."""
     from collections import Counter
@@ -374,9 +396,6 @@ def normalize_presentation_fonts(slides):
     east_asian = Counter()
     latin = Counter()
     cjk = False
-    cjk_family = re.compile(r'yahei|simsun|simhei|fangsong|kaiti|dengxian|cjk|han sans|han serif|'
-                            r'meiryo|yu gothic|yu mincho|malgun|gulim|batang|pingfang|heiti|songti|'
-                            r'[\u3400-\u9fff]', re.I)
 
     def visit(value):
         nonlocal cjk
@@ -385,11 +404,11 @@ def normalize_presentation_fonts(slides):
             if isinstance(font, dict):
                 fonts.append(font)
                 weight = max(1, len(str(value.get('text') or value.get('rows') or value.get('title') or '')))
-                if font.get('ea') and (font['ea'] != font.get('latin') or cjk_family.search(font['ea'])):
+                if font.get('ea') and _is_cjk_capable_font(font['ea']):
                     east_asian[font['ea']] += weight
                 if font.get('latin'):
                     latin[font['latin']] += weight
-                    if cjk_family.search(font['latin']):
+                    if _is_cjk_capable_font(font['latin']):
                         east_asian[font['latin']] += weight
             for item in value.values():
                 visit(item)
