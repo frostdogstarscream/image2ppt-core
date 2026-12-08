@@ -366,4 +366,52 @@ def normalize_ir_groups(ir_nodes, ir_groups):
             verified_groups.append({'id': grp['id'], 'member_ids': mids})
     return verified_groups
 
+def normalize_presentation_fonts(slides):
+    """Return independent SlideIR copies with one family across a complete deck."""
+    from collections import Counter
+    normalized = copy.deepcopy(slides)
+    fonts = []
+    east_asian = Counter()
+    latin = Counter()
+    cjk = False
+    cjk_family = re.compile(r'yahei|simsun|simhei|fangsong|kaiti|dengxian|cjk|han sans|han serif|'
+                            r'meiryo|yu gothic|yu mincho|malgun|gulim|batang|pingfang|heiti|songti|'
+                            r'[\u3400-\u9fff]', re.I)
+
+    def visit(value):
+        nonlocal cjk
+        if isinstance(value, dict):
+            font = value.get('font')
+            if isinstance(font, dict):
+                fonts.append(font)
+                weight = max(1, len(str(value.get('text') or value.get('rows') or value.get('title') or '')))
+                if font.get('ea') and (font['ea'] != font.get('latin') or cjk_family.search(font['ea'])):
+                    east_asian[font['ea']] += weight
+                if font.get('latin'):
+                    latin[font['latin']] += weight
+                    if cjk_family.search(font['latin']):
+                        east_asian[font['latin']] += weight
+            for item in value.values():
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+        elif isinstance(value, str) and re.search(r'[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]', value):
+            cjk = True
+
+    for slide in normalized:
+        visit(slide.get('nodes', []))
+    if fonts:
+        # A Latin family repeated in the EA slot does not provide CJK glyph coverage.
+        if east_asian:
+            family = east_asian.most_common(1)[0][0]
+        elif cjk:
+            family = 'Microsoft YaHei'
+        else:
+            family = latin.most_common(1)[0][0] if latin else 'Arial'
+        for font in fonts:
+            font['latin'] = font['ea'] = family
+    return normalized
+
+
 __all__ = [name for name in globals() if not name.startswith('__') and name != '_legacy_ns']

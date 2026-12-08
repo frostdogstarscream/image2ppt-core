@@ -172,3 +172,116 @@ def test_light_background_repair_respects_neighboring_dark_panel():
     result = _guard_lama_bright_band_smudge(image, holes, holes)
     assert np.all(result[42:52, 120:150] == 45)
     assert np.all(result[42:52, 320:350] == 245)
+
+
+def test_export_keeps_native_table_edges_and_validation_receipt(tmp_path):
+    from product.native_synthesis.compiler_bridge import compile_slide_irs
+    from product.repo_paths import ROOT
+    import json
+
+    source = tmp_path / "page.png"
+    Image.new("RGB", (800, 600), "white").save(source)
+    font = {"latin": "Arial", "ea": "Arial", "size_pt": 12}
+    chart = {
+        "id": "bar", "type": "shape", "bbox": [20, 20, 520, 300], "z": 1,
+        "evidence_ids": ["ev-bar"], "geometry": "rect", "fill": "2266DD",
+    }
+    table = {
+        "id": "table", "type": "table", "bbox": [30, 350, 350, 180], "z": 2,
+        "evidence_ids": ["ev-table"], "rows": [["A", "B"], ["C", "D"]],
+        "font": font, "borders": {"color": "FF0088", "width_pt": 3},
+    }
+    ir = tmp_path / "slideir.json"
+    write(ir, {
+        "schema_version": "0.1", "source_image": source.name, "source_sha256": digest(source),
+        "canvas": {"source_px": [800, 600], "target_px": [800, 600]}, "background": {"color": "FFFFFF"},
+        "review_status": "needs_review", "review_notes": [], "nodes": [chart, table],
+        "evidence": [{"id": n["evidence_ids"][0], "kind": "shape", "bbox": n["bbox"]} for n in (chart, table)],
+        "groups": [], "assets": [], "unresolved_evidence_ids": [],
+    })
+    scratch = ROOT / ".build"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch) as directory:
+        result = compile_slide_irs([ir], directory)
+        quality = Path(result["compile_info"]["quality"])
+        receipt = ROOT / json.loads(quality.read_text(encoding='utf-8'))["validation_receipt"]
+        assert receipt.is_file() and not receipt.is_relative_to(quality.parent)
+        with ZipFile(result["pptx"]) as package:
+            slide = ElementTree.fromstring(package.read("ppt/slides/slide1.xml"))
+    # Each side of the 2x2 grid can be declared on either adjacent cell.
+    grid_edges = set()
+    for row, table_row in enumerate(slide.findall(".//{*}tbl/{*}tr")):
+        for col, cell in enumerate(table_row.findall("{*}tc")):
+            for side, edge in {"lnT": ("h", row, col), "lnB": ("h", row+1, col),
+                               "lnL": ("v", row, col), "lnR": ("v", row, col+1)}.items():
+                line = cell.find(f"{{*}}tcPr/{{*}}{side}")
+                if line is not None and line.find("{*}solidFill/{*}srgbClr") is not None:
+                    assert line.get("w") == "38100"
+                    assert line.find("{*}solidFill/{*}srgbClr").get("val") == "FF0088"
+                    grid_edges.add(edge)
+    assert len(grid_edges) == 12
+
+
+def test_mixed_font_deck_normalizes_and_compiles_without_mutating_inputs(tmp_path):
+    import copy
+    import json
+    from product.native_synthesis.compiler_bridge import compile_slide_irs
+    from product.native_synthesis.emit.ir_normalize import normalize_presentation_fonts
+
+    source = tmp_path / 'source.png'
+    Image.new('RGB', (800, 600), 'white').save(source)
+    font = {'latin': 'Arial', 'ea': 'Arial', 'size_pt': 18}
+    text = {'id': 'heading', 'type': 'text', 'bbox': [40, 40, 680, 100], 'z': 1,
+            'evidence_ids': ['heading-evidence'], 'text': 'Mixed font heading',
+            'font': font, 'bold': False, 'color': '111111', 'align': 'left', 'wrap': False}
+    table = {'id': 'table', 'type': 'table', 'bbox': [40, 180, 600, 180], 'z': 1,
+             'evidence_ids': ['table-evidence'], 'rows': [['中文', '数字'], ['数据', '42']],
+             'font': {'latin': 'Calibri', 'ea': 'Microsoft YaHei', 'size_pt': 16}}
+    slides = []
+    paths = []
+    for index, node in enumerate([text, table]):
+        slide = {'schema_version': '0.1', 'source_image': source.name, 'source_sha256': digest(source),
+                 'canvas': {'source_px': [800, 600], 'target_px': [800, 600]},
+                 'background': {'color': 'FFFFFF'}, 'review_status': 'needs_review', 'review_notes': [],
+                 'nodes': [node], 'evidence': [{'id': node['evidence_ids'][0],
+                     'kind': 'text' if index == 0 else 'shape', 'bbox': node['bbox'],
+                     **({'text': node['text']} if index == 0 else {})}],
+                 'groups': [], 'assets': [], 'unresolved_evidence_ids': []}
+        slides.append(slide)
+        path = tmp_path / f'slide-{index}.json'
+        write(path, slide)
+        paths.append(path)
+    original = copy.deepcopy(slides)
+    original_bytes = [path.read_bytes() for path in paths]
+    normalized = normalize_presentation_fonts(slides)
+    assert slides == original
+    assert all(n['font']['latin'] == n['font']['ea'] == 'Microsoft YaHei'
+               for slide in normalized for n in slide['nodes'])
+    result = compile_slide_irs(paths, tmp_path / 'compiled')
+    assert [path.read_bytes() for path in paths] == original_bytes
+    with ZipFile(result['pptx']) as package:
+        for index in [1, 2]:
+            xml = ElementTree.fromstring(package.read(f'ppt/slides/slide{index}.xml'))
+            families = {node.get('typeface') for node in xml.iter()
+                        if node.tag.rsplit('}', 1)[-1] in ('latin', 'ea') and node.get('typeface')}
+            assert families == {'Microsoft YaHei'}
+
+
+def test_font_normalization_covers_nested_text_chart_and_cjk_fallback():
+    from product.native_synthesis.emit.ir_normalize import normalize_presentation_fonts
+    font = {'latin': 'Arial', 'ea': 'Arial', 'size_pt': 12}
+    nodes = [{'type': 'text', 'text': '中文', 'font': font,
+              'paragraphs': [{'text': '正文', 'font': font, 'runs': [{'text': '字', 'font': font}]}]},
+             {'type': 'chart', 'title': '图表', 'font': font}]
+    normalized = normalize_presentation_fonts([{'nodes': nodes}])[0]['nodes']
+    assert normalized[0]['font']['latin'] == 'Microsoft YaHei'
+    assert normalized[0]['paragraphs'][0]['runs'][0]['font']['ea'] == 'Microsoft YaHei'
+    assert normalized[1]['font']['latin'] == 'Microsoft YaHei'
+    assert font['latin'] == 'Arial'
+    latin = normalize_presentation_fonts([{'nodes': [
+        {'text': 'Long dominant Latin heading', 'font': {'latin': 'Calibri', 'ea': 'Calibri'}},
+        {'text': 'A', 'font': font}]}])[0]
+    assert all(node['font']['latin'] == node['font']['ea'] == 'Calibri' for node in latin['nodes'])
+    explicit_ea = normalize_presentation_fonts([{'nodes': [
+        {'text': '42', 'font': {'latin': 'Arial', 'ea': 'Noto Sans SC', 'size_pt': 12}}]}])[0]
+    assert explicit_ea['nodes'][0]['font']['latin'] == explicit_ea['nodes'][0]['font']['ea'] == 'Noto Sans SC'

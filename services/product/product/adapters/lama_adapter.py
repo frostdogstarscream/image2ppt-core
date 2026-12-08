@@ -1,6 +1,8 @@
 """Existing multipart Big LaMa service with durable, non-retrying reservations."""
 import json
 import math
+import os
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -11,6 +13,17 @@ from ..materialize import digest, write
 from ..artifact_store import key
 from ..resource_lease import lease
 from .background_adapter import RecoveryBlocked, _sha
+
+
+def _content_identity(record):
+    """Read both archived hashed identities and content-only reservation records."""
+    endpoint = record.get('endpoint_sha256')
+    if not endpoint:
+        url = record.get('endpoint') or record.get('url')
+        endpoint = key(url) if url else None
+    return {'source_sha256': record.get('source_pixels_sha256') or record.get('source_sha256'),
+            'mask_sha256': record.get('mask_sha256'), 'endpoint_sha256': endpoint,
+            'model_binding': record.get('model_binding')}
 
 
 class LamaClient:
@@ -41,24 +54,53 @@ class LamaClient:
             'source_pixels_sha256': _sha(source), 'mask_sha256': _sha(mask),
             'endpoint_sha256': key(self.url), 'model_binding': self.model_binding,
         }
+        content = _content_identity(identity)
+        content_id = key(content)
         request_id = key(identity)
         directory = self.cache / request_id
+        resource_root = Path(os.environ.get('IMAGE2PPT_RESOURCE_ROOT') or
+                             Path(tempfile.gettempdir()) / 'image2ppt-resource-locks')
+        barrier = resource_root / 'lama-content' / (content_id + '.json')
         self.cache.mkdir(parents=True, exist_ok=True)
-        with lease('r12-lama-' + request_id, timeout=self.timeout):
-            receipt_file = directory / 'request.json'
-            if directory.exists():
-                receipt = json.loads(receipt_file.read_text('utf8')) if receipt_file.exists() else {}
-                if receipt.get('status') != 'COMPLETED':
-                    raise RecoveryBlocked('INPAINT_RESPONSE_UNKNOWN', 'Identical unknown request will not be resent')
-                if receipt.get('identity') != identity or digest(directory / 'response.png') != receipt['response_sha256']:
+        with lease('lama-content-' + content_id, timeout=self.timeout):
+            if directory.exists() and not (directory / 'request.json').is_file():
+                raise RecoveryBlocked('INPAINT_RESPONSE_UNKNOWN', 'Existing reservation receipt is missing')
+            candidates = set(self.cache.rglob('request.json')) | set(resource_root.rglob('request.json'))
+            if barrier.exists():
+                index = json.loads(barrier.read_text(encoding='utf-8'))
+                candidates.add(Path(index['receipt_file']))
+            completed = []
+            for receipt_path in sorted(candidates):
+                if not receipt_path.is_file():
+                    raise RecoveryBlocked('INPAINT_RESPONSE_UNKNOWN', 'Indexed reservation is missing')
+                previous = json.loads(receipt_path.read_text(encoding='utf-8'))
+                recorded_identity = {**previous, **previous.get('identity', {})}
+                if _content_identity(recorded_identity) != content:
+                    continue
+                # Uncertainty dominates successful records, including implementation-hash migrations.
+                if previous.get('status') != 'COMPLETED':
+                    write(barrier, {'content': content, 'receipt_file': str(receipt_path.resolve())})
+                    raise RecoveryBlocked('INPAINT_RESPONSE_UNKNOWN', 'Matching prior reservation cannot be replayed')
+                artifact = receipt_path.parent / 'response.png'
+                if not artifact.is_file() or digest(artifact) != previous.get('response_sha256'):
                     raise RecoveryBlocked('INPAINT_CACHE_MISMATCH', 'Cached response binding changed')
+                completed.append((receipt_path, previous))
+            if completed:
+                receipt_file, receipt = completed[0]
+                directory = receipt_file.parent
+                request_id = receipt.get('request_id', directory.name)
+                write(barrier, {'content': content, 'receipt_file': str(receipt_file.resolve())})
             else:
-                if self.on_dispatch:self.on_dispatch(request_id)
-                directory.mkdir()
-                receipt = {'identity': identity, 'request_id': request_id, 'status': 'RESERVED',
+                directory.mkdir(exist_ok=True)
+                receipt_file = directory / 'request.json'
+                receipt = {'identity': identity, 'content_identity': content,
+                           'request_id': request_id, 'status': 'RESERVED',
                            'automatic_retry': False, 'quality': 'UNKNOWN'}
                 write(receipt_file, receipt)
+                write(barrier, {'content': content, 'receipt_file': str(receipt_file.resolve())})
                 try:
+                    if self.on_dispatch:
+                        self.on_dispatch(request_id)
                     response = remote_inpaint(source.copy(), mask.copy(), self.url, timeout=self.timeout)
                     if response.dtype != np.uint8 or response.shape != source.shape:
                         raise ValueError('Invalid Big LaMa response dimensions')

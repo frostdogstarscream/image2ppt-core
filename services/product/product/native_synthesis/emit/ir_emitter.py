@@ -1,6 +1,6 @@
 """Stage 6 SlideIR 0.1 DAG-topological emitter synchronized with `scripts/ir.mjs` & `scripts/pptx_xml.py`."""
 from __future__ import annotations
-from .ir_normalize import normalize_ir_inputs
+from .ir_normalize import normalize_ir_inputs, normalize_presentation_fonts
 from .ir_nodes import serialize_ir_nodes
 from .resource_staging import stage_ir_resources
 from . import group_order as _helpers_group_order
@@ -78,6 +78,7 @@ def synthesize_slide_ir(
             for field in ('bbox', 'column_tracks', 'row_heights', 'cell_styles'):
                 if field in calibrated:
                     node[field] = copy.deepcopy(calibrated[field])
+    ir = normalize_presentation_fonts([ir])[0]
     ir_path = Path(output_ir_path) if output_ir_path is not None else out_root / 'slideir.json'
     stage_ir_resources(ir, out_root, ir_path)
     write(ir_path, ir)

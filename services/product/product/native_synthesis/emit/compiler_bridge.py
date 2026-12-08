@@ -1,6 +1,7 @@
 """Bridge to compose SlideIRs via the fixed compiler and run 1-shot whole-slide Office render."""
 from __future__ import annotations
 
+import copy
 import json
 import math
 import signal
@@ -47,6 +48,9 @@ def compile_slide_irs(ir_paths: list[str | Path], output_dir: str | Path, *,
     out_root.mkdir(parents=True, exist_ok=True)
     _, node = compiler_runtime()
     resolved_irs = [str(Path(p).resolve()) for p in ir_paths]
+    from .ir_normalize import normalize_presentation_fonts
+    original_slides = [json.loads(Path(p).read_text('utf-8-sig')) for p in resolved_irs]
+    normalized_slides = normalize_presentation_fonts(original_slides)
 
     compile_timeout = timeout_s if timeout_s is not None else max(180, 90 * max(1, len(resolved_irs)))
     last_timeout = None
@@ -60,8 +64,8 @@ def compile_slide_irs(ir_paths: list[str | Path], output_dir: str | Path, *,
         try:
             compiler_irs = []
             for index, original in enumerate(resolved_irs):
-                ir = json.loads(Path(original).read_text('utf-8-sig'))
-                if any('is_svg_vector' in asset for asset in ir.get('assets', [])):
+                ir = copy.deepcopy(normalized_slides[index])
+                if ir != original_slides[index] or any('is_svg_vector' in asset for asset in ir.get('assets', [])):
                     # Product transport metadata is not part of the fixed SlideIR schema.
                     normalized_dir = compile_dir / f'normalized-{index}'
                     normalized_dir.mkdir()

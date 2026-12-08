@@ -102,7 +102,7 @@ if (-not $existingTunnel) {
 
 Write-Host "[4/4] Ensuring local PowerPoint office_bridge worker..."
 $workerRunning = Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match 'product\.runtime\.office_bridge' }
+    Where-Object { $_.CommandLine -match 'product\.office_queue' }
 $OfficeRoot = Join-Path $env:TEMP 'i2office'
 if (-not $workerRunning) {
     $workerLauncher = @"

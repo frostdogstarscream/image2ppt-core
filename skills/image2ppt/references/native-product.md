@@ -1,26 +1,37 @@
-# image2PPT: Native 2.5D Synthesis Engine
+# Working with the native synthesis product
 
-## Production architecture
+Use automatic reconstruction through `product.native_synthesis.reconstruct_deck_native`; use `reconstruct_page_native` for an individual page's first-pass state. Both are exported by `services/product/product/native_synthesis/__init__.py`. Never substitute a hand-authored deck and report automatic reconstruction success. `opencode` is a compatibility alias for the same engine.
 
-The sole automatic screenshot-to-editable-PPT mainline is `product.native_synthesis.reconstruct_deck_native`, `product.native_worker`, and `/api/v1/jobs` through `job_dispatch.py`. The default orchestrator is `native_synthesis`; `opencode` is a compatibility alias to the same engine. Do not hand-author production SlideIR or substitute manual decks for automatic reconstruction.
+## Find the correct implementation
 
-Gen 0–6 OpenCode SceneGraph/MCP, R12 recovery, parallel_r10 and ObjectClosure pipelines are retired under local Git tag `archive/pre-m7-legacy`. Never reintroduce them. Preserve live GPU services in `services/layerd`, `layout`, `matting`, `segmentation`, `windows` and `vision`. Keep originals, historical outputs, stable asset bytes, credentials, live services and unrelated edits intact.
+Paths here are relative to `services/product/product/`. Follow the stage flow under `native_synthesis/`:
 
-## Mandatory fidelity and layout invariants
+1. `perception/` builds source-bound OCR/layout/LayerD evidence, anchors and masks.
+2. `planning/` produces a validated blueprint and receipt from that evidence.
+3. `style_layout/` measures text, geometry, containment and table grids.
+4. `canvas/` reconstructs backgrounds without erasing unknown content.
+5. `assets/` extracts owned visual regions with alpha and provenance.
+6. `emit/` serializes SlideIR 0.1 and stages resources; `emit/grid_table.py` owns native table conversion. `emit/ir_normalize.py` selects a consistent presentation font, and the compile bridge enforces it across the deck.
+7. `calibration/` verifies typography against rendered Office evidence.
+8. `review/` checks regions, proposed corrections and delivery quality.
+9. `orchestration/` coordinates these dependencies and produces the final deck summary. The logical listing does not require canvas processing to precede all asset extraction.
 
-- Preserve source wording, numbers, hierarchy, proportions and layout. Zero duplicate overlaid text and zero unknown-pixel erasure. Preserve `LOGO_OR_INTRINSIC_TEXT` and `embedded_ui` without duplicate overlays; other source text becomes native editable text.
-- Isolate `upper_overlay_claimed` ownership without punching alpha=0 text holes into underlying containers. Ban >=94% transparent ghost PNGs and <14px container slivers. Solid asset interiors have alpha=255. Emit zero `noGrp="1"` locks. Font sizes use the compiler 0.5pt grid.
-- One native text block owns one column. Never join horizontally separated cells or captions using spaces. Split rows deterministically into aligned blocks or emit native `<a:tbl>` tables via `emit/grid_table.py`.
-- Stage state flows through typed `SlideState` and transitive `EntityLineage` in `core/state.py` and `core/lineage.py`. `emit/ir_emitter.py` stays below 250 lines and serializes SlideIR 0.1 without side effects.
-- All VLM HTTP uses thread-safe `ModelGateway` (`model_gateway.py`), with zero runtime environment mutation and full credential, URL, log and exception-chain redaction. All Node, Office and LibreOffice subprocesses use `OfficeHost` (`office_host.py`), dynamic executable discovery and process-tree termination on timeout. All `<asvg:svgBlip>` attachments use atomic, idempotent `svg_ooxml.py`.
-- Every Python module under `native_synthesis/` stays <=750 lines. No ad-hoc `sys.path.insert` outside `repo_bootstrap.py`, no personal machine paths, no secrets in source or logs. Preserve durable call reservations and do not replay unknown paid calls.
+Page and deck runners are `native_synthesis/orchestration/page_runner.py` and `native_synthesis/orchestration/deck_runner.py`; `native_synthesis/pipeline.py` remains the compatible facade. Preserve typed `SlideState` and `EntityLineage` in `native_synthesis/core/`. Shared infrastructure is `model_gateway.py`, `office_host.py`, `svg_ooxml.py`, `repo_bootstrap.py` and `adapters/`. Do not create parallel transport or compiler paths.
 
-## Compiler and acceptance
+## Invoke and inspect
 
-Keep SlideIR 0.1 (`scripts/ir.mjs`, `skills/image2ppt/references/slideir.md`), `scripts/capabilities.mjs` and `scripts/pptx_xml.py` synchronized, including native bullets, shapes, gradients and unlocked nested groups. Chart/table support obeys compiler capability flags. Compose packages authored IR; recognition belongs in the product.
+From the repository root, after configuring dependencies and credentials:
 
-Report SSIM, MAE and ΔE2000 p95 separately from editability, `quality_hard_gate`, exploded-view checks and actual Office move/delete/save/reopen verification. Automated PASS is not human or WPS acceptance. Synthetic fixtures prove tool behavior only.
+```powershell
+$env:PYTHONPATH = (Resolve-Path services/product).Path
+python -m product.native_synthesis doctor
+python scripts/run_native_synthesis.py --inputs path/to/source.png --output outputs/native-run
+```
 
-Run focused tests for product changes and all architecture gates. Compiler/protocol changes require `./image2ppt.ps1 test`, demo, `node scripts/check_demo.mjs` and retained actual-file previews. Bash uses `./image2ppt.sh`; preserve the PowerShell wrapper UTF-8 BOM.
+For queued work, start `python -m product.api_server --root outputs/jobs --port 8772` and submit via `/api/v1/jobs`. For the native worker, configure `IMAGE2PPT_WORKER_TOKEN` and mode/backend settings, then run `python services/product/run_native_worker.py` or `python -m product.native_worker`. The deployment wrapper is included in `scripts/sync_to_4090.py`; do not infer remote availability from a local manifest check.
 
-Maintain Codex skills in `skills/image2ppt/`; `.agents/skills/image2ppt/` is generated. Run `python exports/sync_codex_skill.py` then `--check`, and validate `exports/build_source_package.py` and `exports/package_skill_entries.py`. Documentation-only work requires reference/sync/package checks, not paid image calls. Claude's independent `skills/image2ppt-claude/` source must never be overwritten or derived from Codex wording.
+Inspect page `pass1/` snapshots, source hashes, asset receipts and `slideir.json` before changing behavior. A worker's `checkpoint-done.json` binds reuse to source hash and spec digest. Do not reuse degraded `FALLBACK_DETERMINISTIC` plans as valid cache. LaMa unknown receipts remain replay barriers across adapter relocations and cache changes; completed artifacts must verify before reuse.
+
+Read `hard_gate_summary` in the deck result along with render/backend and calibration evidence. Report failure and unavailable evidence explicitly; never convert review or audit exceptions to PASS. Keep fidelity metrics, editability and actual Office/WPS acceptance separate.
+
+For a product change, run focused regressions and architecture gates. Changes to compiler/protocol behavior additionally require the wrapper test, demo and preview checks specified in `AGENTS.md`. Maintain this Codex source, run `python exports/sync_codex_skill.py` and `--check`, and validate both export builders. Never overwrite the independent Claude skill source. See `services/product/NATIVE_SYNTHESIS.md` for the implementation's input/output contracts and operating details, and `references/slideir.md` for the fixed compiler schema.

@@ -1,5 +1,7 @@
 # Historical Codex manual reconstruction workflow
 
+> **Archive only:** Retired Gen 0–6 commands below, including `replay` and `python -m image2ppt probe`, require checking out the local Git tag `archive/pre-m7-legacy` in a separate checkout. They are not active commands in the current repository. For current automatic reconstruction, use the native product entrypoints described in `native-product.md`.
+
 This is an archived procedure, not the automatic product entrypoint. Use only for an explicitly requested historical reproduction, compiler fixture, or manual comparison. Do not use its hand-authored SlideIR, crop fallback, or approximate pixel threshold to replace or certify r10 automatic planning. Paths below are relative to this references directory; historical capability statements are not current product claims.
 
 # image2ppt

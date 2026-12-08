@@ -551,3 +551,40 @@ def test_round2_cli_only_layout_avoids_default_http(clean_config, monkeypatch, t
     with config_scope(clean_config):
         layout_evidence.detect({'path': 'source.png', 'source_sha256': 'other-hash'}, tmp_path / 'other-cache')
     assert calls[-1] == 'http://explicit-layout:1234'
+
+
+def test_audit_p1_config_object_and_services(clean_config, monkeypatch, tmp_path):
+    from product import layout_evidence, perception_io, matting, tolerance_config
+    from product.native_synthesis import pipeline
+    cfg = clean_config
+    cfg.services.pp_doclayout.url = 'http://layout.example:1234'
+    cfg.services.pp_doclayout.enabled = False
+    cfg.services.layerd.enabled = False
+    cfg.services.rmbg_matting.model_dir = 'configured-model'
+    cfg.services.rmbg_matting.python_bin = 'configured-python'
+    cfg.services.rmbg_matting.pythonpath = 'configured-path'
+    cfg.services.rmbg_matting.enabled = False
+    tolerance = tmp_path / 'tolerance.json'
+    tolerance.write_text(json.dumps({'profile': 'audit-custom'}))
+    cfg.synthesis.fidelity_tolerance_path = str(tolerance)
+    monkeypatch.setenv('IMAGE2PPT_MATTING_MODEL', 'ambient-model')
+    monkeypatch.setenv('IMAGE2PPT_CONFIG', str(tmp_path / 'missing.json'))
+    monkeypatch.setattr(pipeline, 'load_config', lambda *a: pytest.fail('Config object was reloaded'))
+    before = dict(os.environ)
+    def perception(*args, **kwargs):
+        assert current_config() is cfg
+        assert layout_evidence._config()['url'] == 'http://layout.example:1234'
+        assert not layout_evidence.available()
+        assert not matting.available()
+        assert matting._config()['model'] == 'configured-model'
+        assert matting._config()['python'] == 'configured-python'
+        assert matting._config()['python_path'] == 'configured-path'
+        assert tolerance_config.load_tolerance_config()['profile'] == 'audit-custom'
+        with pytest.raises(RuntimeError, match='layerd_disabled'):
+            perception_io.obtain_layers(tmp_path / 'source.png', tmp_path / 'layers')
+        raise RuntimeError('verified services')
+    monkeypatch.setattr(pipeline, '_prepare_page_perception', perception)
+    with pytest.raises(RuntimeError, match='verified services'):
+        pipeline.reconstruct_page_native(tmp_path / 'source.png', tmp_path, config=cfg)
+    assert dict(os.environ) == before
+    assert current_config() is not cfg

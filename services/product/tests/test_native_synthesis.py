@@ -2092,12 +2092,12 @@ def test_v8_scorecard_occlusion_short_recall_and_live_asset_monotonicity(tmp_pat
         'text_nodes': [
             {
                 'id': 't_hidden', 'bbox': [110.0, 150.0, 90.0, 34.0], 'text': '家庭游',
-                'font': {'latin': 'Microsoft YaHei', 'ea': 'Microsoft YaHei', 'size_pt': 16.0},
+                'font': {'latin': 'Arial', 'ea': 'Microsoft YaHei', 'size_pt': 16.0},
                 'bold': False, 'color': '1F2937', 'align': 'left', 'wrap': False,
             },
             {
                 'id': 't_chop', 'bbox': [300.0, 150.0, 120.0, 34.0], 'text': '旅运营',
-                'font': {'latin': 'Microsoft YaHei', 'ea': 'Microsoft YaHei', 'size_pt': 16.0},
+                'font': {'latin': 'Arial', 'ea': 'Microsoft YaHei', 'size_pt': 16.0},
                 'bold': False, 'color': '1F2937', 'align': 'left', 'wrap': False,
             },
         ],
