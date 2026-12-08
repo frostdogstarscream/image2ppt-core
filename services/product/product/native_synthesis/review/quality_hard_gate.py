@@ -36,6 +36,8 @@ def evaluate_delivery_hard_gate(measured=None, ir=None, bp_receipt=None, office_
                 layout = layout.get(index, layout.get(str(index)))
             results.append(dict(page=index, **evaluate_delivery_hard_gate(
                 page.get('measured', {}), page.get('ir', {}), page.get('blueprint_receipt', {}), layout)))
+        if not results:
+            return dict(status='FAIL', empty_deck=True, page_count=0, failed_pages=[], pages=[])
         return dict(status='PASS' if all(p['status'] == 'PASS' for p in results) else 'FAIL',
                     page_count=len(results), failed_pages=[p['page'] for p in results if p['status'] != 'PASS'],
                     pages=results)

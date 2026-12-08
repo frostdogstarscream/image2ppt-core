@@ -1,4 +1,5 @@
 """Shared compiler discovery, process ownership and Office render dispatch."""
+from contextvars import ContextVar
 import os
 import json
 import signal
@@ -9,6 +10,7 @@ from uuid import uuid4
 from .repo_bootstrap import bootstrap
 bootstrap()
 from image2ppt_vision.conversion import _final_json
+render_preference = ContextVar('native_worker_render_preference', default='auto')
 ROOT = Path(__file__).resolve().parents[3]
 
 def compiler_runtime():
@@ -62,19 +64,29 @@ def _terminate_process_tree(proc, *, platform=None, killpg=None):
         pass
 
 
-def run_process_tree(command, *, timeout, check=False, **options):
+def run_process_tree(command, *, timeout, check=False, capture_output=False, **options):
     """Run a contained child and clean its descendants on every interrupted wait."""
     options.setdefault('start_new_session', os.name != 'nt')
     options.setdefault('creationflags', subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+    if capture_output:
+        options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     process = subprocess.Popen(command, **options)
+    stdout = stderr = None
     try:
-        returncode = process.wait(timeout=timeout)
+        if capture_output:
+            stdout, stderr = process.communicate(timeout=timeout)
+            returncode = process.returncode
+        else:
+            returncode = process.wait(timeout=timeout)
     except BaseException:
         _terminate_process_tree(process)
+        if capture_output:
+            process.stdout.close()
+            process.stderr.close()
         raise
     if check and returncode:
-        raise subprocess.CalledProcessError(returncode, command)
-    return subprocess.CompletedProcess(command, returncode)
+        raise subprocess.CalledProcessError(returncode, command, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(command, returncode, stdout, stderr)
 
 
 def render_pptx_slides_once(
@@ -90,7 +102,6 @@ def render_pptx_slides_once(
     if out_root.exists():
         shutil.rmtree(out_root, ignore_errors=True)
     try:
-        from .native_worker.key_pool_adapter import render_preference
         backend = (backend_resolver or resolve_render_backend)(render_preference.get())
         if backend == 'libreoffice':
             import fitz
@@ -113,6 +124,10 @@ def render_pptx_slides_once(
                         rendered.append(destination)
             finally:
                 shutil.rmtree(profile, ignore_errors=True)
+            write(out_root / 'render-receipt.json', {
+                'backend': backend, 'status': 'PASS_LIBREOFFICE',
+                'pptx_sha256': digest(Path(pptx_path)), 'slide_count': len(rendered),
+            })
             return rendered
         if backend == 'preview':
             raise RuntimeError('Compiler preview rendering selected')

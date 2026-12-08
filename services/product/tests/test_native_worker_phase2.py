@@ -260,12 +260,12 @@ def test_empty_review_keys_skip_both_review_paths(tmp_path, monkeypatch):
         assert has_vision_model()
         assert not has_vision_model(role='review')
         patch, receipt = one_shot_review.request_one_shot_patch(source, source, measured, tmp_path / 'one-shot')
-        assert patch.verdict == 'PASS'
+        assert patch.verdict == 'SKIPPED'
         assert receipt['status'] == 'SKIPPED_NO_VISION_MODEL'
         patch, receipt = crop_review.request_crop_refinement_patches(
             pixels, pixels, measured,
             [FailingRegion(region_id='region-1', bbox=[10, 10, 50, 50])], None, tmp_path / 'crop')
-        assert patch.verdict == 'PASS'
+        assert patch.verdict == 'SKIPPED'
         assert receipt['status'] == 'SKIPPED_NO_VISION_MODEL'
     assert measured['text_nodes'] == []
 
@@ -402,6 +402,7 @@ def test_libreoffice_export_and_backend_resolution(tmp_path,monkeypatch):
     monkeypatch.setattr(bridge.shutil,'which',lambda name:'/usr/bin/soffice' if name=='soffice' else None)
     assert bridge.resolve_render_backend('libreoffice') == 'libreoffice'
     assert bridge.resolve_render_backend('preview') == 'preview'
+    (tmp_path / 'deck.pptx').write_bytes(b'fixture package')
     commands = []
     def run(command,**kwargs):
         commands.append(command)
@@ -409,7 +410,7 @@ def test_libreoffice_export_and_backend_resolution(tmp_path,monkeypatch):
         with fitz.open() as document:
             document.new_page(width=160,height=90)
             document.save(output/'deck.pdf')
-    monkeypatch.setattr(bridge.subprocess,'run',run)
+    monkeypatch.setattr('product.office_host.run_process_tree', run)
     token = render_preference.set('libreoffice')
     try:
         paths = bridge.render_pptx_slides_once(tmp_path/'deck.pptx',[tmp_path/'ir.json'],tmp_path/'render')

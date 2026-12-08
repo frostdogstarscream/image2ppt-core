@@ -121,7 +121,7 @@ def test_promotion_never_imports_com_or_launches_subprocess(monkeypatch):
         assert name.split('.')[0] not in ('win32com', 'pythoncom')
         return original_import(name, *args, **kwargs)
     monkeypatch.setattr(builtins, '__import__', guarded)
-    monkeypatch.setattr(data_graphics.subprocess, 'run', lambda *a, **k: pytest.fail('Emission launched subprocess'))
+    monkeypatch.setattr('product.office_host.run_process_tree', lambda *a, **k: pytest.fail('Emission launched subprocess'))
     data_graphics._compiler_data_types.cache_clear()
     ir, bp, _, layout = enterprise_table()
     promote_data_graphics(ir, bp, layout)

@@ -437,7 +437,8 @@ def evaluate_regional_gate(
                 if onm not in ev_info['occluded_text_names']:
                     ev_info['occluded_text_names'].append(onm)
         except Exception as exc:
-            ev_info['inspect_pptx_error'] = str(exc)
+            ev_info['inspect_pptx_error'] = str(exc) or type(exc).__name__
+            _emit_region([0, 0, w, h], ['inspect_pptx_audit_error'], [])
 
     layout = _legacy_ns._native_layout_conflicts(solved_measured, ir, office_text_lines)
     ev_info.update(layout)

@@ -21,6 +21,7 @@ from PIL import Image, ImageDraw, ImageFont
 from ...materialize import write
 
 from ...artifact_store import key
+from ...vlm_reservation import VlmReplayBlocked, cached_vlm_request
 
 import inspect
 
@@ -246,21 +247,19 @@ def render_crop_triptych(
 def _unwrap_crop_refinement_patch(raw) -> CropRefinementPatch:
     """Unwrap 1-element lists, fold multi-cluster patch lists via `merge_crop_patches`,
     and unwrap nested `{'patch': ...}` / `{'patches': [...]}` envelopes before validation."""
-    if isinstance(raw, CropRefinementPatch):
-        return raw
     if isinstance(raw, list):
         if not raw:
-            return CropRefinementPatch(verdict='PASS')
+            raise ValueError('Empty or unverified VLM review payload')
         if len(raw) == 1:
             return _unwrap_crop_refinement_patch(raw[0])
-        parts = [_unwrap_crop_refinement_patch(item) for item in raw if item]
-        return _legacy_ns.merge_crop_patches(*parts) if parts else CropRefinementPatch(verdict='PASS')
+        parts = [_unwrap_crop_refinement_patch(item) for item in raw]
+        return _legacy_ns.merge_crop_patches(*parts)
     if isinstance(raw, dict):
         if isinstance(raw.get('patch'), (dict, list)):
             return _unwrap_crop_refinement_patch(raw['patch'])
         if isinstance(raw.get('patches'), list):
             return _unwrap_crop_refinement_patch(raw['patches'])
-    return CropRefinementPatch.model_validate(raw)
+    return CropRefinementPatch.from_vlm(raw)
 
 def request_crop_refinement_patches(
     src_rgb: np.ndarray,
@@ -275,13 +274,10 @@ def request_crop_refinement_patches(
     """Phase 5B Step 2: Cluster remaining failing regions into `K <= 6` 1:1 unscaled crop triptychs
     and request `CropRefinementPatch` from the multimodal VLM."""
     if not failing_regions:
-        return CropRefinementPatch(verdict='PASS'), {'status': 'SKIPPED_NO_REGIONS', 'clusters': []}
+        return CropRefinementPatch(verdict='SKIPPED'), {'status': 'SKIPPED_NO_REGIONS', 'clusters': []}
 
     h, w = src_rgb.shape[:2]
     cache_root = Path(cache_dir)
-    crops_dir = cache_root / 'crops'
-    crops_dir.mkdir(parents=True, exist_ok=True)
-
     measured = pass1_state['measured'] if 'measured' in pass1_state and isinstance(pass1_state['measured'], dict) else pass1_state
     bp: NativeSlideBlueprint = measured['blueprint']
     styles: dict[str, dict] = measured.get('shape_styles') or {}
@@ -289,15 +285,11 @@ def request_crop_refinement_patches(
     bundle = normalize_asset_bundle(pass1_state.get('asset_bundle') or pass1_state.get('extracted_assets'), measured)
 
     clusters = cluster_failing_regions_to_crops(failing_regions, (w, h), max_clusters=6, min_w=320, min_h=240)
-    triptych_paths: list[str] = []
     cluster_contexts: list[dict] = []
 
     for cl in clusters:
         cid = cl['cluster_id']
         cb = [float(v) for v in cl['crop_bbox']]
-        rendered_files = render_crop_triptych(src_rgb, render_rgb, cb, pack, crops_dir, cid)
-        triptych_paths.append(str(rendered_files['triptych']))
-
         local_anchors = [
             {
                 'id': a.id,
@@ -343,7 +335,7 @@ def request_crop_refinement_patches(
         ]
         cluster_contexts.append({
             'cluster_id': cid,
-            'global_crop_bbox': rendered_files['crop_bbox'],
+            'global_crop_bbox': cl['crop_bbox'],
             'triggers': cl['triggers'],
             'flagged_object_ids': cl['object_ids'],
             'local_cv_anchors': local_anchors,
@@ -354,61 +346,81 @@ def request_crop_refinement_patches(
         })
 
     import hashlib
-    model_tag = (_legacy_ns.vision_actor(job, role='crop_review') if 'role' in inspect.signature(_legacy_ns.vision_actor).parameters else _legacy_ns.vision_actor(job)).model if has_vision_model(job, role='crop_review') else 'no_vision'
+    actor = None
+    actor_error = None
+    model_tag = 'no_vision'
+    try:
+        if has_vision_model(job, role='crop_review'):
+            factory = _legacy_ns.vision_actor
+            actor = factory(job, role='crop_review') if 'role' in inspect.signature(factory).parameters else factory(job)
+            model_tag = actor.model
+    except Exception as exc:
+        actor_error = format_vlm_error(exc)
     src_hash = str(pack.source_sha256 if (pack and pack.source_sha256) else hashlib.sha256(src_rgb.tobytes()).hexdigest()[:16])
     rnd_hash = hashlib.sha256(render_rgb.tobytes()).hexdigest()[:16]
-    ckey = key({
-        'version': 'crop-review/v2',
+    request_inputs = {
         'model': model_tag,
         'image_size': [w, h],
         'clusters': cluster_contexts,
         'src_digest': src_hash,
         'render_digest': rnd_hash,
-    })
-    receipt_file = cache_root / f'crop-review-{ckey[:16]}.json'
-    if receipt_file.is_file():
-        saved = json.loads(receipt_file.read_text('utf-8'))
-        if saved.get('status') == 'READY' and saved.get('patch'):
-            return _unwrap_crop_refinement_patch(saved['patch']), saved
-
-    if not has_vision_model(job, role='crop_review'):
-        rec = {'status': 'SKIPPED_NO_VISION_MODEL', 'clusters': [c['cluster_id'] for c in cluster_contexts]}
-        write(receipt_file, rec)
-        return CropRefinementPatch(verdict='PASS', notes=['crop_review_skipped:no_vision_model']), rec
-
-    if 'role' in inspect.signature(_legacy_ns.vision_actor).parameters:
-        actor = _legacy_ns.vision_actor(job, role='crop_review')
-    else:
-        actor = _legacy_ns.vision_actor(job)
-    ctx = {
-        'slide_size': [w, h],
-        'triptych_image_order': [c['cluster_id'] for c in cluster_contexts],
-        'failing_crop_clusters': cluster_contexts,
     }
-    try:
-        reply = actor.ask(CROP_REVIEW_SYSTEM_PROMPT, ctx, triptych_paths, CropRefinementPatch)
-        patch = _unwrap_crop_refinement_patch(reply)
-        # Drop any emoji-only added_texts immediately
-        clean_added_t = []
-        for at in (patch.added_texts or []):
-            at.explicit_text = strip_hallucinated_pictographs(at.explicit_text)
-            at.ocr_correction = strip_hallucinated_pictographs(at.ocr_correction)
-            if at.explicit_text or at.ocr_correction or at.ocr_ids:
-                clean_added_t.append(at)
-        patch.added_texts = clean_added_t
-        rec = {
-            'status': 'READY',
-            'model': actor.reported_model or actor.model,
-            'usage': actor.last_usage,
-            'clusters': [c['cluster_id'] for c in cluster_contexts],
-            'patch': patch.model_dump(),
-        }
-        write(receipt_file, rec)
-        return patch, rec
-    except Exception as exc:
-        err = format_vlm_error(exc)
-        rec = {'status': 'FAILED', 'error': err, 'clusters': [c['cluster_id'] for c in cluster_contexts]}
-        write(receipt_file, rec)
-        return CropRefinementPatch(verdict='PASS', notes=[f'crop_review_error:{err}']), rec
+    ckey = key({'version': 'crop-review/v3', **request_inputs})
+    reservation_key = key({'stage': 'crop-review', **request_inputs})
+    receipt_file = cache_root / f'crop-review-{ckey[:16]}.json'
+    with cached_vlm_request(receipt_file, reservation_key) as dispatch:
+        called = False
+        try:
+            if receipt_file.is_file():
+                saved = json.loads(receipt_file.read_text('utf-8'))
+                if saved.get('status') == 'READY':
+                    return _unwrap_crop_refinement_patch(saved['patch']), {**saved, 'vlm_called': False}
+
+            if actor_error is not None:
+                raise ValueError(actor_error)
+            if actor is None:
+                rec = {'status': 'SKIPPED_NO_VISION_MODEL', 'clusters': [c['cluster_id'] for c in cluster_contexts]}
+                write(receipt_file, rec)
+                return CropRefinementPatch(verdict='SKIPPED', notes=['crop_review_skipped:no_vision_model']), rec
+
+            crops_dir = cache_root / 'crops' / ckey[:16]
+            crops_dir.mkdir(parents=True, exist_ok=True)
+            triptych_paths = []
+            for cluster in cluster_contexts:
+                files = render_crop_triptych(src_rgb, render_rgb, cluster['global_crop_bbox'], pack,
+                                             crops_dir, cluster['cluster_id'])
+                cluster['global_crop_bbox'] = files['crop_bbox']
+                triptych_paths.append(str(files['triptych']))
+            ctx = {
+                'slide_size': [w, h],
+                'triptych_image_order': [c['cluster_id'] for c in cluster_contexts],
+                'failing_crop_clusters': cluster_contexts,
+            }
+            called = True
+            reply = dispatch(actor.ask, CROP_REVIEW_SYSTEM_PROMPT, ctx, triptych_paths, CropRefinementPatch)
+            patch = _unwrap_crop_refinement_patch(reply)
+            # Drop any emoji-only added_texts immediately
+            clean_added_t = []
+            for at in (patch.added_texts or []):
+                at.explicit_text = strip_hallucinated_pictographs(at.explicit_text)
+                at.ocr_correction = strip_hallucinated_pictographs(at.ocr_correction)
+                if at.explicit_text or at.ocr_correction or at.ocr_ids:
+                    clean_added_t.append(at)
+            patch.added_texts = clean_added_t
+            rec = {
+                'status': 'READY',
+                'model': actor.reported_model or actor.model,
+                'usage': actor.last_usage,
+                'clusters': [c['cluster_id'] for c in cluster_contexts],
+                'patch': patch.model_dump(),
+            }
+            write(receipt_file, rec)
+            return patch, rec
+        except Exception as exc:
+            err = format_vlm_error(exc)
+            rec = {'status': 'UNKNOWN_IN_FLIGHT' if getattr(exc, 'outcome_unknown', False) else 'FAILED',
+                   'vlm_called': called and not isinstance(exc, VlmReplayBlocked), 'error': err, 'clusters': [c['cluster_id'] for c in cluster_contexts]}
+            write(receipt_file, rec)
+            return CropRefinementPatch(verdict='UNAVAILABLE', notes=[f'crop_review_error:{err}']), rec
 
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_legacy_ns"]

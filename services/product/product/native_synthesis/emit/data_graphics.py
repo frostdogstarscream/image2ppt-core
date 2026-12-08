@@ -8,7 +8,6 @@ from statistics import median
 import json
 import math
 import re
-import subprocess
 import unicodedata
 import numpy as np
 from PIL import Image
@@ -17,7 +16,7 @@ from ...contracts import intersection
 
 @lru_cache(maxsize=1)
 def _compiler_data_types():
-    from ...office_host import ROOT, compiler_runtime
+    from ...office_host import ROOT, compiler_runtime, run_process_tree
 
     source = (ROOT / 'scripts/capabilities.mjs').read_text('utf-8')
     source = re.sub(r'/\*.*?\*/|//[^\n]*', '', source, flags=re.S)
@@ -29,7 +28,7 @@ def _compiler_data_types():
                              [kind for flag, kind in [('native_tables', 'table'), ('native_charts', 'chart')]
                               if flags[flag] == 'true'])
     _, node = compiler_runtime()
-    response = subprocess.run(
+    response = run_process_tree(
         [
             str(node),
             '--input-type=module',

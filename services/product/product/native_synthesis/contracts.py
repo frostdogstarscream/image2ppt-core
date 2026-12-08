@@ -490,13 +490,28 @@ class AssetPatch(BaseModel):
 class RefinementPatch(BaseModel):
     model_config = ConfigDict(extra='ignore')
 
-    verdict: Literal['PASS', 'REVISE'] = 'PASS'
+    verdict: Literal['PASS', 'REVISE', 'SKIPPED', 'UNAVAILABLE'] = 'PASS'
     shape_patches: list[ShapePatch] = Field(default_factory=list)
     text_patches: list[TextPatch] = Field(default_factory=list)
     added_shapes: list[NativeShapeSpec] = Field(default_factory=list)
     added_texts: list[TextBlockSpec] = Field(default_factory=list)
     dropped_ids: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+
+
+    @classmethod
+    def from_vlm(cls, payload):
+        if isinstance(payload, cls):
+            payload = payload.model_dump(exclude_unset=True)
+        if isinstance(payload, dict) and 'verdict' not in payload:
+            mutations = (field for field in cls.model_fields if field not in ('verdict', 'notes'))
+            if not any(payload.get(field) for field in mutations):
+                raise ValueError('Empty or unverified VLM review payload')
+            payload = {**payload, 'verdict': 'REVISE'}
+        patch = cls.model_validate(payload)
+        if patch.verdict not in ('PASS', 'REVISE'):
+            raise ValueError('Empty or unverified VLM review payload')
+        return patch
 
 
 class CropRefinementPatch(RefinementPatch):

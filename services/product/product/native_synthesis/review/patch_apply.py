@@ -93,7 +93,7 @@ def apply_refinement_patch(
     """Apply `RefinementPatch` / `CropRefinementPatch` without mutating input `measured`.
     Applies BOTH shape and text patches into `locked_fields` BEFORE Stage-2 constraint solving."""
     has_asset_edits = isinstance(patch, CropRefinementPatch) and bool(patch.asset_patches or patch.added_assets)
-    if patch.verdict == 'PASS' and not (
+    if patch.verdict in ('SKIPPED', 'UNAVAILABLE') or not (
         patch.shape_patches
         or patch.text_patches
         or patch.added_shapes

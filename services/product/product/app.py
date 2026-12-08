@@ -429,9 +429,7 @@ def create_app(root=None, token=None, run_worker=True):
                                      'agent_steps':agent_steps,'runtime_seconds':runtime_seconds,
                                      'tool_profile':tool_profile, **({'experiment_profile':experiment_profile} if experiment_profile else {}),
                                      **({'office_mode':office_mode} if office_mode else {}),
-                                     'agent_thinking':agent_thinking,
-                                     **({'adaptive_budget':{'region_candidates':min(2,candidate_limit),'complex_region_candidates':candidate_limit,
-                                         'model_calls':model_calls,'office_validations':office_validations,'max_seconds':runtime_seconds}} if orchestrator=='opencode' else {})})
+                                     'agent_thinking':agent_thinking})
             with queue.connect() as db:db.execute('INSERT INTO jobs VALUES(?,?,?)',(id,'QUEUED',time.time()))
         return {'id':id,'status':'QUEUED','max_model_calls':None}
     @app.get('/api/jobs',dependencies=[Depends(auth)])

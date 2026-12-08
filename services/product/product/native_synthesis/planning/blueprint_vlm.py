@@ -2,6 +2,7 @@
 from __future__ import annotations
 from ...materialize import digest, write
 from ...artifact_store import key
+from ...vlm_reservation import cached_vlm_request
 from ...vlm_provider import format_vlm_error
 from ..contracts import BackgroundSpec, CVAnchorPack, NativeShapeSpec, NativeSlideBlueprint, TextBlockSpec, VisualAssetSpec, _unwrap_blueprint_dict
 from ..core.geometry import clip_box_preserve_size as _clip_box
@@ -186,84 +187,82 @@ def extract_blueprint(
 
     slide_has_content = bool(raw_ocr_lines) or any(a.category_hint != 'scenery' for a in anchor_pack.anchors)
     pack_ctx = _compact_anchor_pack_context(anchor_pack)
-    guide_key = key({'src': src_sha, 'anchors': [a['id'] for a in pack_ctx['cv_anchors']], 'ocr': [x['id'] for x in pack_ctx['ocr_lines']]})
-    guide_path = cache_root / f'guide-{src_sha[:12]}-{guide_key[:8]}.png'
-    if not guide_path.is_file():
-        render_guide_image(src_rgb, raw_ocr_lines, layout_boxes, guide_path, anchor_pack=anchor_pack)
-
     from .. import blueprint as facade
     actor_factory = facade.vision_actor
     if 'role' in inspect.signature(actor_factory).parameters:
         actor = actor_factory(job, role='blueprint')
     else:
         actor = actor_factory(job)
-    cache_key = key({
-        'version': 'native-blueprint/v7',
+    request_inputs = {
         'model': actor.model,
         'source_sha256': src_sha,
         'anchor_pack_sha256': key(pack_ctx),
         'deck_style': deck_style or {},
-    })
-    receipt_file = cache_root / f'blueprint-{cache_key[:16]}.json'
-    if receipt_file.is_file():
-        saved = json.loads(receipt_file.read_text('utf-8'))
-        if saved.get('status') == 'READY' and saved.get('blueprint'):
-            raw_bp = NativeSlideBlueprint.model_validate(_unwrap_blueprint_payload(saved['blueprint']))
-            if not (slide_has_content and _is_empty_blueprint(raw_bp)):
-                return sanitize_blueprint(raw_bp, raw_ocr_lines, (w, h), src_rgb=src_rgb, anchor_pack=anchor_pack, masks=anchor_masks), saved
-
-    context = {
-        'image_size': [w, h],
-        'source_sha256': src_sha,
-        'image_order': ['1_source_slide', '2_coordinate_anchor_ocr_guide'],
-        **pack_ctx,
-        'deck_style_hint': deck_style or {},
     }
-    last_error: str | None = None
-    try:
-        try:
-            raw_reply = _ask_blueprint(actor, BLUEPRINT_SYSTEM_PROMPT, context, [str(src_p), str(guide_path)])
-            raw_bp = NativeSlideBlueprint.model_validate(_unwrap_blueprint_payload(raw_reply))
-        except Exception as exc:
-            last_error = format_vlm_error(exc)
-            raw_bp = NativeSlideBlueprint()
-        if slide_has_content and _is_empty_blueprint(raw_bp):
-            retry_prompt = (
-                BLUEPRINT_SYSTEM_PROMPT
-                + '\nCRITICAL: Output top-level JSON keys `background`, `shapes`, `visual_assets`, `text_blocks` '
-                'directly (non-empty); omit ALL null/default/empty fields, group multi-line cells/paragraphs into single text_blocks, and keep JSON concise so it completes well within token limits.'
-            )
-            try:
-                raw_reply = _ask_blueprint(actor, retry_prompt, context, [str(src_p), str(guide_path)])
-                raw_bp = NativeSlideBlueprint.model_validate(_unwrap_blueprint_payload(raw_reply))
-            except Exception as exc:
-                last_error = format_vlm_error(exc)
-                raw_bp = NativeSlideBlueprint()
+    cache_key = key({'version': 'native-blueprint/v7', **request_inputs})
+    reservation_key = key({'stage': 'blueprint', **request_inputs})
+    receipt_file = cache_root / f'blueprint-{cache_key[:16]}.json'
+    with cached_vlm_request(receipt_file, reservation_key) as dispatch:
+        if receipt_file.is_file():
+            saved = json.loads(receipt_file.read_text('utf-8'))
+            if saved.get('status') == 'READY' and saved.get('blueprint'):
+                raw_bp = NativeSlideBlueprint.model_validate(_unwrap_blueprint_payload(saved['blueprint']))
+                if not (slide_has_content and _is_empty_blueprint(raw_bp)):
+                    return sanitize_blueprint(raw_bp, raw_ocr_lines, (w, h), src_rgb=src_rgb, anchor_pack=anchor_pack, masks=anchor_masks), saved
 
-        if slide_has_content and _is_empty_blueprint(raw_bp):
-            fb_bp = _build_deterministic_fallback_blueprint(anchor_pack, w, h)
+        guide_path = cache_root / f'guide-{cache_key[:16]}.png'
+        render_guide_image(src_rgb, raw_ocr_lines, layout_boxes, guide_path, anchor_pack=anchor_pack)
+        context = {
+            'image_size': [w, h],
+            'source_sha256': src_sha,
+            'image_order': ['1_source_slide', '2_coordinate_anchor_ocr_guide'],
+            **pack_ctx,
+            'deck_style_hint': deck_style or {},
+        }
+        retry_prompt = (
+            BLUEPRINT_SYSTEM_PROMPT
+            + '\nCRITICAL: Output top-level JSON keys `background`, `shapes`, `visual_assets`, `text_blocks` '
+            'directly (non-empty); omit ALL null/default/empty fields, group multi-line cells/paragraphs into single text_blocks, and keep JSON concise so it completes well within token limits.'
+        )
+        last_error: str | None = None
+        try:
+            for prompt in (BLUEPRINT_SYSTEM_PROMPT, retry_prompt):
+                try:
+                    raw_reply = dispatch(_ask_blueprint, actor, prompt, context, [str(src_p), str(guide_path)])
+                    raw_bp = NativeSlideBlueprint.model_validate(_unwrap_blueprint_payload(raw_reply))
+                except Exception as exc:
+                    if getattr(exc, 'outcome_unknown', False) or not slide_has_content:
+                        raise
+                    last_error = format_vlm_error(exc)
+                    raw_bp = NativeSlideBlueprint()
+                if not slide_has_content or not _is_empty_blueprint(raw_bp):
+                    break
+
+            if slide_has_content and _is_empty_blueprint(raw_bp):
+                fb_bp = _build_deterministic_fallback_blueprint(anchor_pack, w, h)
+                record = {
+                    'status': 'FALLBACK_DETERMINISTIC',
+                    'model': actor.reported_model or actor.model,
+                    'usage': actor.last_usage,
+                    'source_sha256': src_sha,
+                    'blueprint': fb_bp.model_dump(),
+                }
+                if last_error:
+                    record['error'] = last_error
+                write(receipt_file, record)
+                return sanitize_blueprint(fb_bp, raw_ocr_lines, (w, h), src_rgb=src_rgb, anchor_pack=anchor_pack, masks=anchor_masks), record
+
             record = {
-                'status': 'FALLBACK_DETERMINISTIC',
+                'status': 'READY',
                 'model': actor.reported_model or actor.model,
                 'usage': actor.last_usage,
                 'source_sha256': src_sha,
-                'blueprint': fb_bp.model_dump(),
+                'blueprint': raw_bp.model_dump(),
             }
-            if last_error:
-                record['error'] = last_error
             write(receipt_file, record)
-            return sanitize_blueprint(fb_bp, raw_ocr_lines, (w, h), src_rgb=src_rgb, anchor_pack=anchor_pack, masks=anchor_masks), record
-
-        record = {
-            'status': 'READY',
-            'model': actor.reported_model or actor.model,
-            'usage': actor.last_usage,
-            'source_sha256': src_sha,
-            'blueprint': raw_bp.model_dump(),
-        }
-        write(receipt_file, record)
-        return sanitize_blueprint(raw_bp, raw_ocr_lines, (w, h), src_rgb=src_rgb, anchor_pack=anchor_pack, masks=anchor_masks), record
-    except Exception as exc:
-        err_msg = format_vlm_error(exc)
-        write(receipt_file, {'status': 'FAILED', 'error': err_msg, 'source_sha256': src_sha})
-        raise
+            return sanitize_blueprint(raw_bp, raw_ocr_lines, (w, h), src_rgb=src_rgb, anchor_pack=anchor_pack, masks=anchor_masks), record
+        except Exception as exc:
+            err_msg = format_vlm_error(exc)
+            status = 'UNKNOWN_IN_FLIGHT' if getattr(exc, 'outcome_unknown', False) else 'FAILED'
+            write(receipt_file, {'status': status, 'error': err_msg, 'source_sha256': src_sha})
+            raise

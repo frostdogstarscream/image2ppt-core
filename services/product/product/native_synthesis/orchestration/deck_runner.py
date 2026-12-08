@@ -24,9 +24,16 @@ def _render_deck_with_provenance(
     out_dir: str | Path,
     fallback_previews: list[Path] = (),
 ) -> tuple[list[Path], str]:
-    """Render deck once and return `(render_paths, render_backend)` (`'office_com'` vs `'preview_fallback'`)."""
+    """Identify the renderer from its receipt for this deck."""
     out_root = Path(out_dir)
     renders = _pipe_ns.render_pptx_slides_once(pptx_path, ir_paths, out_root, fallback_previews=fallback_previews)
+    receipt_path = out_root / 'render-receipt.json'
+    if receipt_path.is_file():
+        receipt = json.loads(receipt_path.read_text('utf-8'))
+        if (receipt.get('backend') == 'libreoffice' and receipt.get('status') == 'PASS_LIBREOFFICE'
+                and receipt.get('slide_count') == len(renders) == len(ir_paths)
+                and receipt.get('pptx_sha256') == _pipe_ns.digest(Path(pptx_path))):
+            return renders, 'libreoffice'
     report_file = out_root / 'report.json'
     if report_file.is_file():
         try:
@@ -35,10 +42,6 @@ def _render_deck_with_provenance(
                 return renders, 'office_com'
         except Exception:
             pass
-    # Also check if rendered sha256 differs from fallback preview (e.g. custom test stub)
-    if renders and fallback_previews and len(renders) == len(fallback_previews):
-        if all(r.is_file() and f.is_file() and _pipe_ns.digest(r) == _pipe_ns.digest(f) for r, f in zip(renders, fallback_previews)):
-            return renders, 'preview_fallback'
     return renders, 'preview_fallback'
 
 
@@ -243,6 +246,8 @@ def reconstruct_deck_native(
                     'failing_region_count': len(gate['failing_regions']),
                     'gate_checks': gate['checks'],
                     'vlm_called': False,
+                    'vlm_verdict': 'SKIPPED',
+                    'crop_review': {'status': 'SKIPPED_NO_REGIONS' if run_vlm_review else 'SKIPPED_DISABLED'},
                 }
                 if gate['verdict'] == 'PASS':
                     if res.get('text_free_surface') is not None:
@@ -274,7 +279,8 @@ def reconstruct_deck_native(
                         res['work_dir'] / 'cache',
                         job=job,
                     )
-                    page_rev['vlm_called'] = vlm_rec.get('status') in ('READY', 'FAILED')
+                    page_rev['vlm_verdict'] = vlm_patch.verdict
+                    page_rev['vlm_called'] = vlm_rec.get('vlm_called', vlm_rec.get('status') in ('READY', 'FAILED'))
                     page_rev['crop_review'] = {
                         k: v for k, v in vlm_rec.items() if k != 'patch'
                     }

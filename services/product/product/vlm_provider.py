@@ -9,7 +9,8 @@ import ssl
 import time
 
 import httpx
-from .model_gateway import gateway, retry_delay
+from .config.redact import active_pool
+from .model_gateway import AmbiguousTransportError, credential_scope, gateway, retry_delay
 
 GO_BASE_URL = 'https://opencode.ai/inference/go/openai/v1'
 DEFAULT_GO_MODEL = 'hy4-flash-free'
@@ -109,7 +110,6 @@ def all_secret_env_values() -> list[str]:
     if multi:
         candidates.extend(part.strip() for part in re.split(r'[,;\r\n]+', multi) if part.strip())
     from .config.redact import SECRET_ENV_VARS
-    from .native_worker.key_pool_adapter import active_pool
     for name in SECRET_ENV_VARS:
         candidates.extend(re.split(r'[,;\r\n]+', os.environ.get(name, '')))
     if active_config.get() is not None:
@@ -157,7 +157,6 @@ def _configured_actor(spec, session):
 
 def inspect_agent_spec(job=None) -> tuple[str, str, list[str], str]:
     """Resolve (provider, base_url, api_keys, model_id) without mutating os.environ."""
-    from .native_worker.key_pool_adapter import active_pool
     if active_pool.get() is not None:
         actor = active_pool.get().actor('vision')
         return actor.provider, actor.base_url, actor.keys, actor.model
@@ -308,10 +307,11 @@ class OpenAICompatReviewer:
             for idx, api_key in enumerate(self.keys):
                 has_next = idx + 1 < len(self.keys)
                 try:
-                    response = gateway.request(self.base_url, json=body,
-                        headers={'Authorization': 'Bearer ' + api_key, **headers_base},
-                        client_options={'verify': self._ssl_context,
-                                        'timeout': httpx.Timeout(self.timeout_s, connect=20)})
+                    with credential_scope({}, (*self.keys, *self.extra_headers.values())):
+                        response = gateway.request(self.base_url, json=body,
+                            headers={'Authorization': 'Bearer ' + api_key, **headers_base},
+                            client_options={'verify': self._ssl_context,
+                                            'timeout': httpx.Timeout(self.timeout_s, connect=20)})
                     if response.status_code != 200:
                         err = PipelineError(f'{self.provider}_http_{response.status_code}')
                         if response.status_code not in (429, 503):
@@ -334,6 +334,9 @@ class OpenAICompatReviewer:
                     return {'data': data, 'content': content, 'finish_reason': choice.get('finish_reason')}
                 except httpx.HTTPError as exc:
                     pass_transient = False
+                    if getattr(exc, 'outcome_unknown', False):
+                        last_error = AmbiguousTransportError(self._redact(str(exc))[:500])
+                        break
                     err = PipelineError(f'{self.provider}_{type(exc).__name__}')
                     err.transport_detail = self._redact(str(exc))[:500]
                     last_error = err
@@ -400,7 +403,6 @@ class OpenAICompatReviewer:
 
 def resolve_review_config(job=None, *, mutate_env: bool = False) -> tuple[str, str, list[str], str]:
     """Select independent reviewer (provider, base_url, api_keys, model) distinct from the builder Agent."""
-    from .native_worker.key_pool_adapter import active_pool
     if active_pool.get() is not None:
         actor = active_pool.get().actor('review')
         return actor.provider, actor.base_url, actor.keys, actor.model
@@ -479,7 +481,6 @@ def resolve_review_config(job=None, *, mutate_env: bool = False) -> tuple[str, s
 
 def has_independent_vlm_reviewer(job=None) -> bool:
     """Return True only when an independent multimodal VLM reviewer is actually configured."""
-    from .native_worker.key_pool_adapter import active_pool
     pool = active_pool.get()
     if pool is not None:
         return bool(pool.keys['review'] and pool.config.get('reviewModel') and
@@ -497,7 +498,6 @@ def has_independent_vlm_reviewer(job=None) -> bool:
 
 
 def review_actor(job, session: str):
-    from .native_worker.key_pool_adapter import active_pool
     pool = active_pool.get()
     if pool is not None:
         actor = pool.actor('review')
@@ -567,7 +567,6 @@ def resolve_vision_spec(job=None) -> tuple[str, str, list[str], str]:
 
 def has_vision_model(job=None, *, role: str = 'vision') -> bool:
     """Return True when a multimodal vision model is configured for image inspection."""
-    from .native_worker.key_pool_adapter import active_pool
     pool = active_pool.get()
     if pool is not None:
         return bool(pool.keys.get({'blueprint': 'vision', 'crop_review': 'review', 'agent': 'vision'}.get(role, role)))
@@ -583,7 +582,6 @@ def has_vision_model(job=None, *, role: str = 'vision') -> bool:
 
 def vision_actor(job=None, *, role='vision') -> OpenAICompatReviewer:
     """Return an OpenAICompatReviewer pinned to a multimodal-capable vision provider."""
-    from .native_worker.key_pool_adapter import active_pool
     pool = active_pool.get()
     if pool is not None:
         return pool.actor({'blueprint': 'vision', 'crop_review': 'review', 'agent': 'vision'}.get(role, role))
@@ -604,7 +602,6 @@ def vision_actor(job=None, *, role='vision') -> OpenAICompatReviewer:
 
 
 def planning_actor(job=None):
-    from .native_worker.key_pool_adapter import active_pool
     if active_pool.get() is not None:
         return active_pool.get().actor('vision')
     spec = _configured_spec('agent', job)

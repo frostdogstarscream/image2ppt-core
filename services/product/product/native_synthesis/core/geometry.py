@@ -57,11 +57,7 @@ def ioa(a: Sequence[float], b: Sequence[float]) -> float:
     return inter / min_a
 
 def clip_xywh(box: Sequence[float], w: int, h: int) -> list[float]:
-    x0 = max(0.0, min(float(max(0, w - 1)), float(box[0])))
-    y0 = max(0.0, min(float(max(0, h - 1)), float(box[1])))
-    x1 = min(float(w), max(x0 + 1.0, float(box[0]) + float(box[2])))
-    y1 = min(float(h), max(y0 + 1.0, float(box[1]) + float(box[3])))
-    return [round(x0, 2), round(y0, 2), round(max(1.0, x1 - x0), 2), round(max(1.0, y1 - y0), 2)]
+    return clip_box(box, w, h)
 
 def union_box(a: Sequence[float], b: Sequence[float] | None) -> list[float]:
     ax0, ay0, aw, ah = [float(v) for v in a[:4]]

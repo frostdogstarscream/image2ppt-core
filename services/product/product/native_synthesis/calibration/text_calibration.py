@@ -6,6 +6,7 @@ from copy import deepcopy
 
 import cv2
 import numpy as np
+from ..core.units import canvas_scale
 from .overflow_recovery import OverflowRecovery, recover_overflow
 
 
@@ -47,8 +48,9 @@ def _observed_rows(record):
 def _match_line(source, render, box, ink_color, frame, anchor, allow_scale):
     x, y, width, height = map(round, box)
     canvas_h, canvas_w = source.shape[:2]
-    pad = 22
-    if min(width, height) < 7 or width < 24 or height > 100:
+    pixel_scale = canvas_scale(canvas_w, canvas_h)
+    pad = max(1, round(22 * pixel_scale))
+    if min(width, height) < 7 * pixel_scale or width < 24 * pixel_scale or height > 100 * pixel_scale:
         return None
     left, top = max(0, x - pad), max(0, y - pad)
     right, bottom = min(canvas_w, x + width + pad), min(canvas_h, y + height + pad)
@@ -59,7 +61,8 @@ def _match_line(source, render, box, ink_color, frame, anchor, allow_scale):
     if abs(contrast) < 50:
         return None
     operation = cv2.MORPH_BLACKHAT if contrast > 0 else cv2.MORPH_TOPHAT
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    kernel_size = max(3, int(round(13 * pixel_scale)) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
     tx, ty = x - left, y - top
     template = cv2.morphologyEx(gray, operation, kernel)[ty : ty + height, tx : tx + width]
     strokes = np.count_nonzero(template > 35)

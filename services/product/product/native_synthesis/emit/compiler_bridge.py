@@ -24,13 +24,9 @@ def resolve_render_backend(*args, **kwargs):
 
 def _run_compose_once(cmd, compile_dir, compile_timeout):
     with (compile_dir / 'compiler.stdout').open('w', encoding='utf-8') as out_f, (compile_dir / 'compiler.stderr').open('w', encoding='utf-8') as err_f:
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out_f,
-                                stderr=err_f, start_new_session=os.name != 'nt', creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-        try:
-            returncode = proc.wait(timeout=compile_timeout)
-        except BaseException:
-            _terminate_process_tree(proc)
-            raise
+        result = office_host.run_process_tree(cmd, cwd=ROOT, stdin=subprocess.DEVNULL,
+                                             stdout=out_f, stderr=err_f, timeout=compile_timeout)
+        returncode = result.returncode
     if returncode != 0:
         err_txt = (compile_dir / 'compiler.stderr').read_text('utf-8', errors='replace')
         raise RuntimeError(f'compose_objects failed ({returncode}): {err_txt[-1200:]}')
@@ -118,14 +114,11 @@ def compile_slide_irs(ir_paths: list[str | Path], output_dir: str | Path, *,
 from ...svg_ooxml import attach_svg_blips_to_pptx, _default_xml
 
 from ...office_host import render_pptx_slides_once as _host_render_pptx_slides_once
-_original_subprocess_run = subprocess.run
 
 
 def render_pptx_slides_once(pptx_path, ir_paths, out_dir, fallback_previews=()):
-    # Retain the historical injected subprocess.run hook for renderer fixtures.
-    runner = subprocess.run if subprocess.run is not _original_subprocess_run else None
     return _host_render_pptx_slides_once(pptx_path, ir_paths, out_dir, fallback_previews,
-                                       backend_resolver=resolve_render_backend, command_runner=runner)
+                                       backend_resolver=resolve_render_backend)
 
 def _terminate_process_tree(proc):
     return _host_terminate_process_tree(proc, platform=os.name, killpg=getattr(os, "killpg", None))

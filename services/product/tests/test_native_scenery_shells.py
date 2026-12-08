@@ -191,7 +191,9 @@ def test_centered_pill_label_fits_actual_container():
     style_measure._fit_nonwrapping_single_line_texts(measured, (200, 80))
     assert label['bbox'][0] + label['bbox'][2] / 2 == 95
     estimate = style_measure.PX_PER_PT * label['font']['size_pt'] * style_measure._estimate_em(label['text'])
-    assert estimate + 8 <= label['bbox'][2] <= 138
+    scale = 80 / 1080
+    left, right = style_measure._container_usable_chord_x(plan.shapes[0], 24, 56, pad_x=6 * scale)
+    assert estimate + 8 * scale <= label['bbox'][2] <= round(right - left, 2)
 
 
 def test_suppressed_surface_groups_editable_children_without_emitting_shape(tmp_path):

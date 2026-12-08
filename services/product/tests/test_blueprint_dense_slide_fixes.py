@@ -73,7 +73,7 @@ def test_retry_and_receipt(tmp_path, monkeypatch):
         def ask(self, prompt, context, images, contract, *, max_tokens=None):
             assert max_tokens == 32768
             prompts.append(prompt)
-            raise RuntimeError('Model response incomplete')
+            raise ValueError('Model response incomplete')
     monkeypatch.setattr(blueprint, 'vision_actor', lambda job: Actor())
     path = tmp_path/'source.png'
     Image.new('RGB',(150,100),'white').save(path)

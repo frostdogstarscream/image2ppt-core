@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 from ..contracts import NativeShapeSpec, NativeSlideBlueprint
+from ..core.units import canvas_scale
 from ..core.color_lab import parse_hex as _parse_hex
 from ..core.geometry import center_in as _center_in
 from ..core.geometry import clip_box_preserve_extent as _clip_box
 from ..core.geometry import container_usable_chord_x as _container_usable_chord_x
 from ..core.geometry import inter_area as _inter
-from ..cv_anchors import delta_e_cie2000
-from ..cv_anchors import measure_boundary_de2000
-from ..cv_anchors import rgb_to_lab
+from ..cv_anchors import delta_e_cie2000, measure_boundary_de2000, rgb_to_lab
 import copy
+import math
 import cv2
 import numpy as np
 import re
@@ -236,7 +236,7 @@ def _strip_glued_cjk_icon_prefixes(
         char_px_est = max(14.0, PX_PER_PT * sz)
         if len(txt) <= 5 and float(src_bb[2]) > (len(txt) + 0.75) * char_px_est:
             continue
-        if tn.get('explicit_text') == txt and len(txt) <= 6 and ch0 not in ('小', '盘', '盒', '图', '圆', '口', '回', '田', '品', '器'):
+        if tn.get('explicit_text') == txt and len(txt) <= 6:
             continue
         char_w = float(src_bb[2]) / max(1, len(txt))
         first_box = [float(src_bb[0]), float(src_bb[1]), char_w * 1.15, float(src_bb[3])]
@@ -266,6 +266,7 @@ def _fit_nonwrapping_single_line_texts(
     locked_fields: dict[str, set[str]] | None = None,
 ) -> None:
     """Widen or gently scale single-line non-wrapping text inside `dropdown_box`/`subcard`."""
+    scale = canvas_scale(*slide_size)
     bp: NativeSlideBlueprint = measured['blueprint']
     parent_of: dict[str, str] = measured['parent_of']
     shape_by_id = {s.id: s for s in bp.shapes}
@@ -288,29 +289,30 @@ def _fit_nonwrapping_single_line_texts(
         if p_sh.role == 'circle_badge' and (min(p_sh.bbox[2:]) < 72 or
                 (len(txt) <= 2 and not any('\u4e00' <= c <= '\u9fff' for c in txt))):
             continue
-        est_w = PX_PER_PT * sz * _estimate_em(txt) + 8.0
+        est_w = PX_PER_PT * sz * _estimate_em(txt) + 8.0 * scale
         if (p_sh.bbox[2] <= 360 and tn.get('bold')
                 and any('\u4e00' <= char <= '\u9fff' for char in txt)
                 and (p_sh.role in ('subcard', 'header_pill', 'circle_badge', 'section_tag') or p_sh.geometry == 'ellipse')):
-            est_w = PX_PER_PT * sz * _estimate_em(txt) * 1.10 + 8.0
-        _, right_limit = _container_usable_chord_x(p_sh, tn['bbox'][1], tn['bbox'][1] + tn['bbox'][3], pad_x=6.0)
+            est_w = PX_PER_PT * sz * _estimate_em(txt) * 1.10 + 8.0 * scale
+        _, right_limit = _container_usable_chord_x(p_sh, tn['bbox'][1], tn['bbox'][1] + tn['bbox'][3], pad_x=6.0 * scale)
         right_icons = [
             ic for ic in extracted
             if ic.get('asset_kind') in ('icon', 'vector_icon')
             and (parent_of.get(ic['id']) == pid or _center_in(ic['bbox'], p_sh.bbox))
             and ic['bbox'][0] - tn['bbox'][0] >= .65 * (tn.get('source_text_bbox') or tn['bbox'])[2]
-            and (min(tn['bbox'][1] + tn['bbox'][3], ic['bbox'][1] + ic['bbox'][3]) - max(tn['bbox'][1], ic['bbox'][1])) >= 4.0
+            and (min(tn['bbox'][1] + tn['bbox'][3], ic['bbox'][1] + ic['bbox'][3]) - max(tn['bbox'][1], ic['bbox'][1])) >= 4.0 * scale
         ]
         if right_icons:
-            right_limit = min(right_limit, min(ic['bbox'][0] for ic in right_icons) - 4.0)
+            # The adjacent raster icon can occupy the entire boundary pixel.
+            right_limit = min(right_limit, min(ic['bbox'][0] for ic in right_icons) - math.ceil(4.0 * scale))
         if not _is_locked(locked_fields, tn['id'], 'bbox'):
-            if p_sh.role == 'dropdown_box' and est_w > (right_limit - tn['bbox'][0]) and tn['bbox'][0] > p_sh.bbox[0] + 16.0:
-                tn['bbox'][0] = round(max(p_sh.bbox[0] + 16.0, tn['bbox'][0] - 8.0, right_limit - est_w), 1)
-            max_box_w = round(max(24.0, right_limit - tn['bbox'][0]), 1)
+            if p_sh.role == 'dropdown_box' and est_w > (right_limit - tn['bbox'][0]) and tn['bbox'][0] > p_sh.bbox[0] + 16.0 * scale:
+                tn['bbox'][0] = round(max(p_sh.bbox[0] + 16.0 * scale, tn['bbox'][0] - 8.0 * scale, right_limit - est_w), 1)
+            max_box_w = round(max(24.0 * scale, right_limit - tn['bbox'][0]), 1)
             if tn.get('align') == 'center' and (p_sh.role in ('header_pill', 'banner', 'section_tag', 'circle_badge', 'subcard') or p_sh.geometry == 'ellipse'):
                 # Preserve exact horizontal center on centered pills/tags!
                 left_limit, _ = _container_usable_chord_x(
-                    p_sh, tn['bbox'][1], tn['bbox'][1] + tn['bbox'][3], pad_x=6.0
+                    p_sh, tn['bbox'][1], tn['bbox'][1] + tn['bbox'][3], pad_x=6.0 * scale
                 )
                 center, left_limit, right_limit = _text_row_center_bounds(tn, measured.get('text_nodes', []), parent_of, p_sh, left_limit, right_limit)
                 available = max(1.0, 2 * min(center - left_limit, right_limit - center))

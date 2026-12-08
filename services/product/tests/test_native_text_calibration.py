@@ -110,7 +110,7 @@ def test_single_line_height_and_advance_are_fitted_separately_only_for_owned_rea
 
 
 def picture(rows, size=28):
-    canvas = Image.new('RGB', (560, 200), 'white')
+    canvas = Image.new('RGB', (1920, 1080), 'white')
     draw = ImageDraw.Draw(canvas)
     face = ImageFont.load_default(size=size)
     for x, y, text in rows:

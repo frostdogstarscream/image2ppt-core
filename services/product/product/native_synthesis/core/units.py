@@ -11,6 +11,10 @@ def px_to_pt(px: float) -> float:
     return px * PT_PER_PX
 
 
+def canvas_scale(w: int, h: int) -> float:
+    return min(w, h) / 1080.0
+
+
 def scale_1080(px_at_1080: float, w: int, h: int) -> float:
     return px_at_1080 * min(w / 1920.0, h / 1080.0)
 

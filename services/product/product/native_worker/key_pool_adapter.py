@@ -1,16 +1,16 @@
 """Job-local credentials and incremental usage without process environment mutation."""
 from contextlib import contextmanager
-from contextvars import ContextVar
 from copy import deepcopy
 from threading import RLock
 import json
 import time
 import httpx
-from ..model_gateway import gateway, retry_delay
+from ..model_gateway import AmbiguousTransportError, credential_scope, gateway, retry_delay
 from ..config import redact_secrets
 
-active_pool = ContextVar('native_worker_key_pool', default=None)
-render_preference = ContextVar('native_worker_render_preference', default='auto')
+from ..config.redact import active_pool
+from ..office_host import render_preference
+from ..model_protocol import PipelineError
 
 
 class KeyPool:
@@ -54,6 +54,7 @@ class KeyPool:
                 time.sleep(retry_delay(attempt // len(entries) - 1, (0.5, 1.0, 2.0, 4.0)))
             status = None
             success = False
+            ambiguous_error = None
             tokens = 0
             error = None
             try:
@@ -62,7 +63,8 @@ class KeyPool:
                 request['enable_thinking'] = bool(self.config.get('thinkingEnabled', False))
                 kwargs = dict(json=request, headers={'Authorization': 'Bearer ' + entry['apiKey']},
                               timeout=float(self.config.get('visionTimeoutSec', 300)))
-                response = gateway.request(base, client=self.client, **kwargs)
+                with credential_scope({}, self.secrets):
+                    response = gateway.request(base, client=self.client, **kwargs)
                 status = response.status_code
                 if status != 200:
                     raise ValueError(f'Model HTTP {status}')
@@ -75,6 +77,8 @@ class KeyPool:
                 success = True
             except (httpx.HTTPError, ValueError, KeyError) as exc:
                 error = self.redact(str(exc))[:500]
+                if getattr(exc, 'outcome_unknown', False):
+                    ambiguous_error = AmbiguousTransportError(error)
             finally:
                 with self.lock:
                     metric = self.metrics.setdefault(entry['keyId'], dict(
@@ -87,13 +91,15 @@ class KeyPool:
                     metric['authFailed'] += int(status in (401, 402, 403))
                     metric['tokens'] += tokens
                     metric['lastError'] = error
+            if ambiguous_error is not None:
+                raise ambiguous_error
             if success:
                 return data
             if attempt >= len(entries) - 1 and status not in (429, 503):
                 break
             if status is not None and status not in (401, 402, 403, 429) and status < 500:
                 break
-        raise RuntimeError(error or 'No model credentials available') from None
+        raise PipelineError(error or 'No model credentials available') from None
 
     def actor(self, role):
         from ..vlm_provider import OpenAICompatReviewer

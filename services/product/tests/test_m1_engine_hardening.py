@@ -50,7 +50,8 @@ def test_fallback_disk_cache_retries_vision(tmp_path, monkeypatch):
     calls = []
     def fail(*args):
         calls.append(True)
-        raise RuntimeError('transient')
+        from product.model_gateway import PreSendTransportError
+        raise PreSendTransportError('transient')
     monkeypatch.setattr(blueprint_vlm, '_ask_blueprint', fail)
     pack = CVAnchorPack(image_size=(100, 100), anchors=[CVAnchor(id='a', source_bbox=[10, 10, 30, 30], category_hint='container')])
     for _ in range(2):
@@ -92,7 +93,8 @@ def test_review_failure_is_visible_in_notes_and_receipt(tmp_path, monkeypatch):
     source = tmp_path / 'source.png'
     source.write_bytes(b'fixture')
     def fail(*args):
-        raise RuntimeError('review unavailable')
+        from product.model_gateway import PreSendTransportError
+        raise PreSendTransportError('review unavailable')
     monkeypatch.setattr(patch_request, 'has_vision_model', lambda *a, **k: True)
     monkeypatch.setattr(one_shot_review, 'vision_actor', lambda job: SimpleNamespace(ask=fail))
     patch, receipt = patch_request.request_one_shot_patch(source, source,

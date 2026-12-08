@@ -13,6 +13,7 @@ import re
 from ...materialize import digest, write
 
 from ...artifact_store import key
+from ...vlm_reservation import VlmReplayBlocked, cached_vlm_request
 
 from ...vlm_provider import vision_actor, format_vlm_error, has_vision_model
 
@@ -54,11 +55,11 @@ def _unwrap_refinement_patch(raw) -> RefinementPatch:
     cur = raw
     while isinstance(cur, list):
         if not cur:
-            return RefinementPatch(verdict='PASS')
+            raise ValueError('Empty or unverified VLM review payload')
         cur = cur[0]
-    if isinstance(cur, dict) and isinstance(cur.get('patch'), dict):
-        cur = cur['patch']
-    return RefinementPatch.model_validate(cur)
+    if isinstance(cur, dict) and isinstance(cur.get('patch'), (dict, list)):
+        return _unwrap_refinement_patch(cur['patch'])
+    return RefinementPatch.from_vlm(cur)
 
 def request_one_shot_patch(
     source_path: str | Path,
@@ -104,45 +105,50 @@ def request_one_shot_patch(
         ],
     }
 
-    rkey = key({
-        'version': 'native-review/v6',
+    request_inputs = {
         'source_sha256': digest(src_p),
         'render_sha256': digest(rnd_p),
         'summary_sha256': key(summary),
-    })
-    receipt = cache_root / f'review-{rkey[:16]}.json'
-    if receipt.is_file():
-        saved = json.loads(receipt.read_text('utf-8'))
-        if saved.get('status') == 'READY' and saved.get('patch'):
-            return _unwrap_refinement_patch(saved['patch']), saved
-
-    if not has_vision_model(job, role='crop_review'):
-        rec = {'status': 'SKIPPED_NO_VISION_MODEL'}
-        write(receipt, rec)
-        return RefinementPatch(verdict='PASS', notes=['review_skipped:no_vision_model']), rec
-
-    if 'role' in inspect.signature(_osr_ns.vision_actor).parameters:
-        actor = _osr_ns.vision_actor(job, role='crop_review')
-    else:
-        actor = _osr_ns.vision_actor(job)
-    ctx = {
-        'image_order': ['1_source_slide', '2_rendered_native_pptx'],
-        'current_layout': summary,
     }
-    try:
-        reply = actor.ask(REVIEW_SYSTEM_PROMPT, ctx, [str(src_p), str(rnd_p)], RefinementPatch)
-        patch = _unwrap_refinement_patch(reply)
-        rec = {
-            'status': 'READY',
-            'model': actor.reported_model or actor.model,
-            'usage': actor.last_usage,
-            'patch': patch.model_dump(),
-        }
-        write(receipt, rec)
-        return patch, rec
-    except Exception as exc:
-        rec = {'status': 'FAILED', 'error': format_vlm_error(exc)}
-        write(receipt, rec)
-        return RefinementPatch(verdict='PASS', notes=[f'crop_review_error:{rec["error"]}']), rec
+    rkey = key({'version': 'native-review/v7', **request_inputs})
+    reservation_key = key({'stage': 'review', **request_inputs})
+    receipt = cache_root / f'review-{rkey[:16]}.json'
+    with cached_vlm_request(receipt, reservation_key) as dispatch:
+        called = False
+        try:
+            if receipt.is_file():
+                saved = json.loads(receipt.read_text('utf-8'))
+                if saved.get('status') == 'READY':
+                    return _unwrap_refinement_patch(saved['patch']), {**saved, 'vlm_called': False}
+
+            if not has_vision_model(job, role='crop_review'):
+                rec = {'status': 'SKIPPED_NO_VISION_MODEL'}
+                write(receipt, rec)
+                return RefinementPatch(verdict='SKIPPED', notes=['review_skipped:no_vision_model']), rec
+
+            if 'role' in inspect.signature(_osr_ns.vision_actor).parameters:
+                actor = _osr_ns.vision_actor(job, role='crop_review')
+            else:
+                actor = _osr_ns.vision_actor(job)
+            ctx = {
+                'image_order': ['1_source_slide', '2_rendered_native_pptx'],
+                'current_layout': summary,
+            }
+            called = True
+            reply = dispatch(actor.ask, REVIEW_SYSTEM_PROMPT, ctx, [str(src_p), str(rnd_p)], RefinementPatch)
+            patch = _unwrap_refinement_patch(reply)
+            rec = {
+                'status': 'READY',
+                'model': actor.reported_model or actor.model,
+                'usage': actor.last_usage,
+                'patch': patch.model_dump(),
+            }
+            write(receipt, rec)
+            return patch, rec
+        except Exception as exc:
+            rec = {'status': 'UNKNOWN_IN_FLIGHT' if getattr(exc, 'outcome_unknown', False) else 'FAILED',
+                   'vlm_called': called and not isinstance(exc, VlmReplayBlocked), 'error': format_vlm_error(exc)}
+            write(receipt, rec)
+            return RefinementPatch(verdict='UNAVAILABLE', notes=[f'crop_review_error:{rec["error"]}']), rec
 
 __all__ = [name for name in globals() if not name.startswith("__") and name != "_osr_ns"]

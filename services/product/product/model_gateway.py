@@ -103,6 +103,22 @@ def completion_url(base_url):
                        parsed.query, parsed.fragment))
 
 
+class PreSendTransportError(httpx.TransportError):
+    outcome_unknown = False
+
+
+class AmbiguousTransportError(httpx.TransportError):
+    outcome_unknown = True
+
+
+def _transport_failure(error, *, dispatched):
+    pre_send = (PreSendTransportError, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
+                httpx.UnsupportedProtocol, httpx.InvalidURL)
+    kind = AmbiguousTransportError if dispatched and not isinstance(error, pre_send) else PreSendTransportError
+    message = re.sub(r'''(?i)https?://[^\s'"<>]+''', '[redacted URL]', redact_transport(error))
+    return kind(message)
+
+
 class ModelGateway:
     def __init__(self):
         self.lock = RLock()
@@ -112,17 +128,21 @@ class ModelGateway:
     def request(self, base_url, *, json, headers, client=None, client_options=None, **kwargs):
         """Own a short-lived client unless a caller supplies its existing transport."""
         with credential_scope(headers):
+            dispatched = False
             try:
                 if client is not None:
                     return self.post(client, base_url, json=json, headers=headers, **kwargs)
                 options = {'trust_env': False, 'follow_redirects': False,
                            'timeout': httpx.Timeout(300, connect=20), **(client_options or {})}
                 with httpx.Client(**options) as transport:
+                    dispatched = True
                     return self.post(transport, base_url, json=json, headers=headers, **kwargs)
+            except (PreSendTransportError, AmbiguousTransportError):
+                raise
             except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
-                message = redact_transport(error)
+                failure = _transport_failure(error, dispatched=dispatched)
             # Raising in the handler would retain the raw error in __context__.
-            raise httpx.TransportError(message)
+            raise failure
 
     def post(self, client, base_url, *, json, headers, **kwargs):
         with self.lock:
@@ -146,14 +166,18 @@ class ModelGateway:
                     outgoing_headers = {key: value for key, value in outgoing_headers.items() if key.lower() != 'authorization'}
                     outgoing_headers['Authorization'] = 'Basic ' + basic_token
                 with credential_scope(outgoing_headers, url_secrets):
+                    url = completion_url(base_url)
                     try:
-                        response = client.post(completion_url(base_url), json=json, headers=outgoing_headers, **kwargs)
-                    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
-                        failure = redact_transport(error)
+                        response = client.post(url, json=json, headers=outgoing_headers, **kwargs)
+                    except httpx.HTTPStatusError as error:
+                        # A caller-supplied client hook may already have checked the response.
+                        response = error.response
+                    except Exception as error:
+                        failure = _transport_failure(error, dispatched=True)
             except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
-                failure = redact_transport(error)
+                failure = _transport_failure(error, dispatched=False)
         if failure is not None:
-            raise httpx.TransportError(failure)
+            raise failure
         with self.lock:
             if response.status_code == 200:
                 try:

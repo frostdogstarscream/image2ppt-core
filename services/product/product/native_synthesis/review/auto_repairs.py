@@ -116,6 +116,11 @@ def merge_crop_patches(*patches: CropRefinementPatch | RefinementPatch | None) -
     for p in patches:
         if p is None:
             continue
+        for n in (p.notes or []):
+            if n not in notes:
+                notes.append(n)
+        if p.verdict in ('SKIPPED', 'UNAVAILABLE'):
+            continue
         for sp in (p.shape_patches or []):
             if sp.id in shape_p:
                 merged_d = {**shape_p[sp.id].model_dump(exclude_none=True), **sp.model_dump(exclude_none=True)}
@@ -135,9 +140,6 @@ def merge_crop_patches(*patches: CropRefinementPatch | RefinementPatch | None) -
         for d in (p.dropped_ids or []):
             if d not in dropped:
                 dropped.append(d)
-        for n in (p.notes or []):
-            if n not in notes:
-                notes.append(n)
         if isinstance(p, CropRefinementPatch):
             for ap in (p.asset_patches or []):
                 if ap.id in asset_p:
@@ -149,8 +151,10 @@ def merge_crop_patches(*patches: CropRefinementPatch | RefinementPatch | None) -
                 added_a[aa.id] = aa.model_copy(deep=True)
 
     any_edits = bool(shape_p or text_p or asset_p or added_s or added_t or added_a or dropped)
+    verdicts = {p.verdict for p in patches if p is not None}
+    verdict = next((v for v in ('UNAVAILABLE', 'SKIPPED', 'REVISE') if v in verdicts), 'PASS')
     return CropRefinementPatch(
-        verdict='REVISE' if any_edits else 'PASS',
+        verdict='REVISE' if any_edits else verdict,
         shape_patches=list(shape_p.values()),
         text_patches=list(text_p.values()),
         asset_patches=list(asset_p.values()),

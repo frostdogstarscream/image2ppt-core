@@ -544,7 +544,7 @@ def test_circle_badge_size_and_ellipse_center_are_preserved():
     sm._enforce_ellipse_chord_bounds([text], plan, measured['parent_of'], (300, 300))
     sm._fit_nonwrapping_single_line_texts(measured, (300, 300))
     assert abs(text['bbox'][0] + text['bbox'][2]/2 - 100) < .01
-    left, right = sm._container_usable_chord_x(plan.shapes[0], 75, 105, pad_x=6)
+    left, right = sm._container_usable_chord_x(plan.shapes[0], 75, 105, pad_x=6 * 300 / 1080)
     assert text['bbox'][0] >= left and sum(text['bbox'][::2]) <= right + .01
     assert sm.PX_PER_PT * text['font']['size_pt'] * sm._estimate_em(text['text']) * 1.10 <= text['bbox'][2]
 

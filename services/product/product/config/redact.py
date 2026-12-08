@@ -1,9 +1,12 @@
 """Central credential redaction for configuration and runtime errors."""
+from contextvars import ContextVar
 import hashlib
 import json
 import os
 import re
 from typing import Iterable
+
+active_pool = ContextVar('native_worker_key_pool', default=None)
 
 SECRET_ENV_VARS = tuple(prefix + suffix for prefix in (
     'MOMA', 'DEEPSEEK', 'OPENCODE_GO', 'OPENAI', 'DASHSCOPE', 'OPENROUTER', 'GEMINI', 'CUSTOM_VLM')
@@ -19,7 +22,6 @@ def secret_fingerprint(secret: str) -> str:
 
 def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
     from .loader import active_config
-    from ..native_worker.key_pool_adapter import active_pool
     secrets = list(extra_secrets)
     cfg, pool = active_config.get(), active_pool.get()
     if cfg is not None:

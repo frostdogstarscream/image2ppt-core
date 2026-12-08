@@ -299,15 +299,15 @@ def test_real_deck_calibration_fallback(tmp_path, monkeypatch, phase, error_kind
 @pytest.mark.parametrize('platform', ['nt', 'posix'])
 @pytest.mark.parametrize('error', [KeyboardInterrupt(), OSError('wait failed')])
 def test_interrupt_terminates_process(tmp_path, monkeypatch, error, platform):
+    from product import office_host
     process = Mock()
-    monkeypatch.setattr(bridge, 'os', SimpleNamespace(name=platform, killpg=Mock()))
-    monkeypatch.setattr(bridge, 'signal', SimpleNamespace(SIGKILL=9))
+    monkeypatch.setattr(office_host, 'os', SimpleNamespace(name=platform, killpg=Mock()))
     monkeypatch.setattr(bridge.subprocess, 'run', Mock())
     process.poll.return_value = None
     process.wait.side_effect = [error, 0]
     monkeypatch.setattr(bridge.subprocess, 'Popen', Mock(return_value=process))
-    cleanup = Mock(wraps=bridge._terminate_process_tree)
-    monkeypatch.setattr(bridge, '_terminate_process_tree', cleanup)
+    cleanup = Mock(wraps=office_host._terminate_process_tree)
+    monkeypatch.setattr(office_host, '_terminate_process_tree', cleanup)
     with pytest.raises(type(error)):
         bridge._run_compose_once(['node'], tmp_path, 180)
     cleanup.assert_called_once_with(process)
