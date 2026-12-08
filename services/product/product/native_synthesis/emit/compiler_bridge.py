@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import io
 import json
 import math
 import signal
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 from uuid import uuid4
 
+from PIL import Image
+
+from ...materialize import digest
 from ...office_host import ROOT, _final_json, compiler_runtime
 
 
@@ -30,6 +36,21 @@ def _run_compose_once(cmd, compile_dir, compile_timeout):
     if returncode != 0:
         err_txt = (compile_dir / 'compiler.stderr').read_text('utf-8', errors='replace')
         raise RuntimeError(f'compose_objects failed ({returncode}): {err_txt[-1200:]}')
+
+
+def preview_png_sha256(blob: bytes) -> str:
+    """Hash the exact PNG after checking its chunks and decoding its pixels."""
+    try:
+        with Image.open(io.BytesIO(blob), formats=('PNG',)) as image:
+            image.verify()
+        # Pillow's verify() stops before reading the final IEND checksum.
+        if not blob.endswith(b'\x00\x00\x00\x00IEND\xaeB\x60\x82'):
+            raise ValueError('Incomplete PNG end chunk')
+        with Image.open(io.BytesIO(blob), formats=('PNG',)) as image:
+            image.load()
+    except (OSError, SyntaxError, ValueError, EOFError, struct.error, Image.DecompressionBombError) as exc:
+        raise ValueError('Invalid delivery preview PNG') from exc
+    return hashlib.sha256(blob).hexdigest()
 
 
 def compile_slide_irs(ir_paths: list[str | Path], output_dir: str | Path, *,
@@ -87,21 +108,26 @@ def compile_slide_irs(ir_paths: list[str | Path], output_dir: str | Path, *,
             payload = _final_json((compile_dir / 'compiler.stdout').read_bytes())
             pptx_src = Path(payload['pptx'])
             preview_dir = Path(payload['preview']) if payload.get('preview') else None
-            previews_src = sorted(preview_dir.glob('page-*.png')) if preview_dir and preview_dir.is_dir() else []
+            previews_src = (sorted(preview_dir.glob('page-*.png'), key=lambda p: int(p.stem.removeprefix('page-')))
+                            if preview_dir and preview_dir.is_dir() else [])
+            previews_dst: list[Path] = []
+            preview_sha256s = []
+            for idx, preview in enumerate(previews_src, 1):
+                blob = preview.read_bytes()
+                preview_sha256s.append(preview_png_sha256(blob))
+                destination = out_root / f'preview-{idx:02d}.png'
+                destination.write_bytes(blob)
+                previews_dst.append(destination)
 
             pptx_dst = out_root / 'result.pptx'
             shutil.copy2(pptx_src, pptx_dst)
             attach_svg_blips_to_pptx(pptx_dst, resolved_irs)
-            previews_dst: list[Path] = []
-            for idx, pp in enumerate(previews_src, 1):
-                if pp.is_file():
-                    dst_p = out_root / f'preview-{idx:02d}.png'
-                    shutil.copy2(pp, dst_p)
-                    previews_dst.append(dst_p)
             return {
                 'pptx': pptx_dst,
                 'previews': previews_dst,
                 'compile_info': payload,
+                'pptx_sha256': digest(pptx_dst),
+                'preview_sha256s': preview_sha256s,
             }
         except subprocess.TimeoutExpired as error:
             last_timeout = error

@@ -1,5 +1,6 @@
 """Page isolation, portable reuse and durable completion receipts."""
 import hashlib
+import io
 import json
 import os
 import re
@@ -15,8 +16,10 @@ import httpx
 from .bundle import digest, pack_page_bundle, unpack_page_bundle
 from .key_pool_adapter import KeyPool, render_preference
 from ..vlm_reservation import job_reservation_directory, vlm_reservation_scope
-from ..office_host import verified_receipt_backend, verified_render_backend
-from ..native_synthesis.compiler_bridge import compile_slide_irs, render_pptx_slides_once, resolve_render_backend
+from ..office_host import pptx_slide_count, verified_receipt_backend, verified_render_backend
+from ..native_synthesis.compiler_bridge import (
+    compile_slide_irs, preview_png_sha256, render_pptx_slides_once, resolve_render_backend,
+)
 
 _ATOMIC_REPLACE_LOCK = threading.RLock()
 
@@ -55,6 +58,10 @@ def validate_spec(spec):
         raise ValueError('Invalid page numbers')
 
 
+def _json_digest(value):
+    return digest(json.dumps(value, sort_keys=True, separators=(',', ':')).encode())
+
+
 def _verified_result(root, spec_digest, spec_pages):
     """A completion retry may describe only the files that were successfully uploaded."""
     try:
@@ -65,22 +72,24 @@ def _verified_result(root, spec_digest, spec_pages):
         if [p['originalPage'] for p in pages] != [p['originalPage'] for p in spec_pages]:
             return None
         included = [page for page in pages if page['finalIncluded']]
-        if result['outputUploaded'] is False and not included:
-            return result
-        if result['outputUploaded'] is not True or not included:
+        backend = result['renderBackend']
+        attestation = json.loads((root / 'delivery-attestation.json').read_text('utf-8'))
+        if (attestation['specDigest'] != spec_digest or attestation['renderBackend'] != backend
+                or result['outputUploaded'] is not bool(included)
+                or attestation['outputUploaded'] is not result['outputUploaded']
+                or attestation['includedOriginalPages'] != [p['originalPage'] for p in included]
+                or attestation['pagesDigest'] != _json_digest(pages)):
             return None
+        if not included:
+            return result
         if any(page['outputPage'] != i or page['previewUploaded'] is not True
                for i, page in enumerate(included, 1)):
             return None
-        backend = result['renderBackend']
-        attestation = json.loads((root / 'delivery-attestation.json').read_text('utf-8'))
-        if attestation['specDigest'] != spec_digest or attestation['renderBackend'] != backend:
-            return None
         pptx = (root / 'delivered.pptx').read_bytes()
-        if digest(pptx) != attestation['pptxSha256']:
+        if digest(pptx) != attestation['pptxSha256'] or pptx_slide_count(io.BytesIO(pptx)) != len(included):
             return None
         numbers = range(1, len(included) + 1)
-        hashes = [digest((root / 'delivered-previews' / f'page-{i:02d}.png').read_bytes()) for i in numbers]
+        hashes = [preview_png_sha256((root / 'delivered-previews' / f'page-{i:02d}.png').read_bytes()) for i in numbers]
         if hashes != attestation['pageSha256s']:
             return None
         if backend != 'preview':
@@ -246,13 +255,17 @@ class Runner:
             finally:
                 render_preference.reset(render_token)
         preview_blobs = [Path(path).read_bytes() for path in previews]
-        preview_hashes = [digest(blob) for blob in preview_blobs]
-        if len(preview_blobs) != len(irs):
-            raise RuntimeError('Missing delivery previews')
-        if backend != 'preview' and verified_render_backend(
-                pptx_bytes, irs, root / 'render', previews, snapshot_hashes=preview_hashes) != backend:
+        if not (pptx_slide_count(io.BytesIO(pptx_bytes)) == len(irs) == len(preview_blobs)):
+            raise RuntimeError('PPTX slide count or delivery preview count differs from the requested pages')
+        preview_hashes = [preview_png_sha256(blob) for blob in preview_blobs]
+        pptx_hash = digest(pptx_bytes)
+        if backend == 'preview':
+            if ('pptx_sha256' in compiled and pptx_hash != compiled['pptx_sha256']
+                    or 'preview_sha256s' in compiled and preview_hashes != compiled['preview_sha256s']):
+                raise RuntimeError('Compiler digests do not match this PPTX and its previews')
+        elif verified_render_backend(pptx_bytes, irs, root / 'render', previews, snapshot_hashes=preview_hashes) != backend:
             raise RuntimeError('Native render receipt does not verify this PPTX and its previews')
-        attestation = dict(specDigest=spec_digest, renderBackend=backend, pptxSha256=digest(pptx_bytes),
+        attestation = dict(specDigest=spec_digest, renderBackend=backend, pptxSha256=pptx_hash,
                            pageSha256s=preview_hashes)
         return pptx_bytes, preview_blobs, attestation
 
@@ -265,7 +278,7 @@ class Runner:
         root.mkdir(parents=True, exist_ok=True)
         execution_spec = {k: v for k, v in spec.items() if k not in ('leaseId', 'leaseExpiresAt', 'maxAttempts')}
         execution_spec['configuredRenderBackend'] = self.config.render_backend
-        spec_digest = hashlib.sha256(json.dumps(execution_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        spec_digest = _json_digest(execution_spec)
         spec_pages = sorted(spec['pages'], key=lambda item: item['originalPage'])
         result_path = root / 'result.json'
         if result_path.is_file():
@@ -375,7 +388,12 @@ class Runner:
             atomic_bytes(root / 'delivered.pptx', pptx_bytes)
             for i, blob in enumerate(preview_blobs, 1):
                 atomic_bytes(root / 'delivered-previews' / f'page-{i:02d}.png', blob)
-            atomic_json(root / 'delivery-attestation.json', attestation)
+        else:
+            attestation = dict(specDigest=spec_digest, renderBackend=render_backend)
+        included_original_pages = [r['originalPage'] for r in pages if r['finalIncluded']]
+        attestation.update(outputUploaded=delivery is not None, includedOriginalPages=included_original_pages,
+                           pagesDigest=_json_digest(pages))
+        atomic_json(root / 'delivery-attestation.json', attestation)
         result = dict(specDigest=spec_digest, workerId=self.config.worker_id, leaseId=spec.get('leaseId'), renderBackend=render_backend,
                       outputUploaded=delivery is not None, pages=pages, keyMetrics=pool.peek())
         atomic_json(result_path, result)

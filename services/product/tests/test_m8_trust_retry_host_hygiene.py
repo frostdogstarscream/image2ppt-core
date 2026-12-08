@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 import httpx
 import numpy as np
-from PIL import Image
+from PIL import Image, PngImagePlugin
 import pytest
 from test_scorecard import build_pptx
 
@@ -1495,11 +1495,14 @@ def test_publishing_another_render_after_first_preview_put_keeps_the_entire_snap
     assert [(case.root / 'delivered-previews' / f'page-{i:02d}.png').read_bytes() for i in (1, 2)] == case.observed[0]
     assert json.loads((case.root / 'delivery-attestation.json').read_text()) == dict(
         specDigest=result['specDigest'], renderBackend='libreoffice', pptxSha256=office_host.digest(case.pptx),
+        outputUploaded=True, includedOriginalPages=[1, 2],
+        pagesDigest=sha256(json.dumps(result['pages'], sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
         pageSha256s=[sha256(blob).hexdigest() for blob in case.observed[0]])
 
 
 @pytest.mark.parametrize('damage', ['legacy', 'malformed_result', 'bad_spec', 'bad_backend', 'delivered_pptx',
-                                    'delivered_page_2', 'missing_page_2', 'render_pptx', 'render_page_2', 'short_attestation'])
+                                    'delivered_page_2', 'missing_page_2', 'render_pptx', 'render_page_2', 'short_attestation',
+                                    'bad_original_pages', 'changed_bundle_status', 'bad_output_uploaded'])
 def test_invalid_delivery_reuploads_then_verified_retry_only_completes(native_delivery, damage):
     case = native_delivery
     job, root = case.job, case.root
@@ -1520,8 +1523,14 @@ def test_invalid_delivery_reuploads_then_verified_retry_only_completes(native_de
             path.unlink()
     elif damage == 'malformed_result':
         (root / 'result.json').write_text('{')
-    elif damage in ('bad_spec', 'bad_backend', 'short_attestation'):
+    elif damage == 'changed_bundle_status':
+        result_path = root / 'result.json'
+        result = json.loads(result_path.read_text())
+        result['pages'][0]['bundleUploaded'] = False
+        result_path.write_text(json.dumps(result))
+    elif damage in ('bad_spec', 'bad_backend', 'short_attestation', 'bad_original_pages', 'bad_output_uploaded'):
         proof.update({'bad_spec': {'specDigest': 'other'}, 'bad_backend': {'renderBackend': 'preview'},
+                      'bad_original_pages': {'includedOriginalPages': [2, 1]}, 'bad_output_uploaded': {'outputUploaded': False},
                       'short_attestation': {'pageSha256s': proof['pageSha256s'][:1]}}[damage])
         attestation.write_text(json.dumps(proof))
     elif damage == 'delivered_pptx':
@@ -1555,3 +1564,147 @@ def test_invalid_delivery_reuploads_then_verified_retry_only_completes(native_de
     job['leaseId'] = 'retry-after-ack-loss'
     assert case.runner.run(job) == dict(result, leaseId=job['leaseId'])
     assert case.calls == [f"/ppt/internal/worker/jobs/{job['jobKey']}/complete"]
+
+
+@pytest.fixture
+def preview_delivery(tmp_path):
+    from test_native_worker_phase2 import Config, Runner, backend, fixture_ir, spec
+    job = spec(count=2)
+    client, calls, uploads, _ = backend(tmp_path, job)
+    config = Config(token='test-worker-secret', backend_url='http://backend.invalid',
+                    work_root=tmp_path / 'jobs', render_backend='preview')
+
+    def reconstruct(source, directory, job):
+        ir = fixture_ir(directory / 'fresh')
+        if directory.name == 'page-02':
+            slide = json.loads(ir.read_text())
+            slide['nodes'][0]['bbox'][0] = 75
+            ir.write_text(json.dumps(slide))
+        return ir
+
+    with client:
+        yield SimpleNamespace(job=job, root=config.work_root / job['jobKey'], client=client, calls=calls,
+                              uploads=uploads, runner=Runner(config, client, reconstruct))
+
+
+@pytest.mark.parametrize('damage', ['corrupt_png', 'swapped_png', 'pptx_digest', 'stub_truncated_png', 'stub_slide_count'])
+def test_preview_compiler_handoff_aborts_before_any_put_or_complete(preview_delivery, monkeypatch, damage):
+    from product.native_worker import runner as worker
+    case = preview_delivery
+    def tamper(irs, out):
+        compiled = compiler_bridge.compile_slide_irs(irs, out)
+        first, second = compiled['previews']
+        assert first.read_bytes() != second.read_bytes()
+        assert compiled['preview_sha256s'] == [office_host.digest(first), office_host.digest(second)]
+        assert compiled['pptx_sha256'] == office_host.digest(compiled['pptx'])
+        if damage.startswith('stub_'):
+            del compiled['preview_sha256s'], compiled['pptx_sha256']
+        if damage == 'corrupt_png':
+            # Preserve PNG structure and valid checksums. Only full pixel decoding fails.
+            original = second.read_bytes()
+            with second.open('wb') as stream:
+                stream.write(original[:original.index(b'IDAT') - 4])
+                PngImagePlugin.putchunk(stream, b'IDAT', b'invalid compressed pixels')
+                PngImagePlugin.putchunk(stream, b'IEND')
+            with Image.open(second) as image:
+                image.verify()
+        elif damage == 'stub_truncated_png':
+            second.write_bytes(second.read_bytes()[:-3])
+        elif damage == 'swapped_png':
+            second.write_bytes(first.read_bytes())
+        elif damage == 'pptx_digest':
+            with ZipFile(compiled['pptx'], 'a') as archive:
+                archive.comment = b'different readable package'
+        else:
+            build_pptx(compiled['pptx'], (160, 90), [], {})
+        return compiled
+    requests = []
+    case.client.event_hooks['request'].append(lambda req: requests.append((req.method, req.url.path)))
+    monkeypatch.setattr(worker, 'compile_slide_irs', tamper)
+    with pytest.raises((RuntimeError, ValueError), match='preview PNG|Compiler digests|slide count'):
+        case.runner.run(case.job)
+    assert requests and all(method != 'PUT' and not path.endswith('/complete') for method, path in requests)
+    assert not case.uploads and not (case.root / 'result.json').exists()
+
+
+@pytest.mark.parametrize('archived_lease', ['R3-original', 'R5-original'])
+def test_partial_checkpoint_reuploads_original_page_one_after_mismatched_result(preview_delivery, archived_lease):
+    case = preview_delivery
+    job = case.job
+    first, second = job['pages']
+    completes = []
+    def receive(request):
+        if request.method == 'PUT' and request.url.path == second['uploadBundleUrl']:
+            raise httpx.WriteError('bundle unavailable on page 2')
+        if request.url.path.endswith('/complete'):
+            completes.append(json.loads(request.content))
+    case.client.event_hooks['request'].append(receive)
+    delivered = case.runner.run(job)
+    original_preview = case.uploads[first['uploadPreviewUrl']]
+    # R3 and R5 serialized the same page rows for this opposite partial delivery.
+    stale = dict(delivered, leaseId=archived_lease, pages=[
+        dict(originalPage=1, regenerated=True, attemptStatus='FAILED', finalIncluded=False, outputPage=None,
+             failureReason='bundle unavailable on page 1', previewUploaded=False, bundleUploaded=False),
+        dict(originalPage=2, regenerated=True, attemptStatus='SUCCESS', finalIncluded=True, outputPage=1,
+             failureReason=None, previewUploaded=True, bundleUploaded=True),
+    ])
+    (case.root / 'result.json').write_text(json.dumps(stale))
+    case.calls.clear()
+    case.uploads.clear()
+    completes.clear()
+    job['leaseId'] = 'recovery'
+    recovered = case.runner.run(job)
+    assert completes == [recovered]
+    assert [(p['originalPage'], p['outputPage']) for p in recovered['pages'] if p['finalIncluded']] == [(1, 1)]
+    assert set(case.uploads) == {first['uploadBundleUrl'], first['uploadPreviewUrl'], job['uploadOutputUrl']}
+    assert case.uploads[first['uploadPreviewUrl']] == original_preview
+    assert office_host.pptx_slide_count(io.BytesIO(case.uploads[job['uploadOutputUrl']])) == 1
+    # The matching historical result can reuse this attested delivery on a new lease.
+    (case.root / 'result.json').write_text(json.dumps(delivered))
+    case.calls.clear()
+    case.uploads.clear()
+    completes.clear()
+    job['leaseId'] = 'ack-only'
+    assert case.runner.run(job) == dict(delivered, leaseId='ack-only')
+    assert case.calls == [f"/ppt/internal/worker/jobs/{job['jobKey']}/complete"]
+    assert completes == [dict(delivered, leaseId='ack-only')] and not case.uploads
+
+
+def test_empty_delivery_needs_attestation_to_replay(preview_delivery):
+    case = preview_delivery
+    reconstruct = case.runner.reconstruct
+    case.runner.reconstruct = Mock(side_effect=RuntimeError('temporary reconstruction failure'))
+    result = case.runner.run(case.job)
+    attestation = case.root / 'delivery-attestation.json'
+    proof = json.loads(attestation.read_text())
+    assert result['outputUploaded'] is proof['outputUploaded'] is False and proof['includedOriginalPages'] == []
+    assert proof['pagesDigest'] == sha256(json.dumps(result['pages'], sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    case.calls.clear()
+    case.runner.reconstruct = reconstruct
+    assert case.runner.run(case.job) == result
+    assert case.calls == [f"/ppt/internal/worker/jobs/{case.job['jobKey']}/complete"] and not case.uploads
+    attestation.unlink()
+    assert case.runner.run(case.job)['outputUploaded']
+    assert len(case.uploads) == 5
+
+
+@pytest.mark.parametrize('damage', ['unreadable_preview', 'wrong_slide_count'])
+def test_preview_replay_checks_artifacts_even_when_their_digests_match(preview_delivery, damage):
+    case = preview_delivery
+    case.runner.run(case.job)
+    attestation = case.root / 'delivery-attestation.json'
+    proof = json.loads(attestation.read_text())
+    if damage == 'unreadable_preview':
+        second = case.root / 'delivered-previews/page-02.png'
+        second.write_bytes(second.read_bytes()[:-3])
+        proof['pageSha256s'][1] = office_host.digest(second)
+    else:
+        pptx = case.root / 'delivered.pptx'
+        build_pptx(pptx, (160, 90), [], {})
+        proof['pptxSha256'] = office_host.digest(pptx)
+    attestation.write_text(json.dumps(proof))
+    case.uploads.clear()
+    case.calls.clear()
+    result = case.runner.run(case.job)
+    assert result['outputUploaded'] and len(case.uploads) == 5
+    assert case.calls[-1].endswith('/complete') and sum(url.endswith('/complete') for url in case.calls) == 1

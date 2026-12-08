@@ -2,12 +2,14 @@
 import copy
 from types import SimpleNamespace
 from unittest.mock import Mock
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 
 import numpy as np
+from PIL import Image
 import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from product.native_synthesis.emit import compiler_bridge as bridge
@@ -25,6 +27,8 @@ def test_compose_attempts(tmp_path, monkeypatch, scratch, outcomes, slides):
     sentinel.write_text('keep')
     ir = root / 'input.json'
     ir.write_text('{}')
+    preview_bytes = io.BytesIO()
+    Image.new('RGB', (2, 2), 'blue').save(preview_bytes, 'PNG')
     monkeypatch.setattr(bridge, 'ROOT', root)
     monkeypatch.setattr(bridge, 'compiler_runtime', lambda: (None, 'node'))
     monkeypatch.setattr(bridge, 'attach_svg_blips_to_pptx', lambda *args: None)
@@ -55,7 +59,7 @@ def test_compose_attempts(tmp_path, monkeypatch, scratch, outcomes, slides):
             pptx.write_bytes(b'pptx')
             preview = self.directory / 'preview'
             preview.mkdir()
-            (preview / 'page-01.png').write_bytes(b'png')
+            (preview / 'page-01.png').write_bytes(preview_bytes.getvalue())
             self.out.write(json.dumps({'pptx': str(pptx), 'preview': str(preview)}))
             return self.outcome
 
@@ -79,7 +83,7 @@ def test_compose_attempts(tmp_path, monkeypatch, scratch, outcomes, slides):
     else:
         result = bridge.compile_slide_irs([ir] * slides, output)
         assert result['pptx'].read_bytes() == b'pptx'
-        assert result['previews'][0].read_bytes() == b'png'
+        assert result['previews'][0].read_bytes() == preview_bytes.getvalue()
     assert sentinel.read_text() == 'keep'
     assert len(processes) == len(outcomes)
     assert len(kills) == outcomes.count('timeout')
