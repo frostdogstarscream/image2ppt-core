@@ -478,6 +478,41 @@ def test_facade_repeat_push_remembers_existing_divergence(monkeypatch):
     assert not facade.__patch_history__
 
 
+@pytest.mark.parametrize('early_load', [True, False], ids=['early', 'late'])
+def test_facade_restores_tracked_consumer_while_registry_is_masked(monkeypatch, early_load):
+    from types import ModuleType
+    from product.facade import install_facade
+
+    facade = ModuleType('masked_facade')
+    consumer = ModuleType('masked_consumer')
+    substitute = ModuleType(consumer.__name__)
+    original, outer, inner, child = (object() for _ in range(4))
+    facade.hook = original
+    monkeypatch.setitem(sys.modules, facade.__name__, facade)
+    install_facade(facade.__name__, (), [consumer.__name__])
+    if early_load:
+        consumer.hook = facade.hook
+        monkeypatch.setitem(sys.modules, consumer.__name__, consumer)
+    with monkeypatch.context() as outer_scope:
+        outer_scope.setattr(facade, 'hook', outer)
+        if not early_load:
+            consumer.hook = facade.hook
+            monkeypatch.setitem(sys.modules, consumer.__name__, consumer)
+        with monkeypatch.context() as inner_scope:
+            inner_scope.setattr(facade, 'hook', inner)
+            substitute.hook = facade.hook
+            inner_scope.setitem(sys.modules, consumer.__name__, substitute)
+            with monkeypatch.context() as child_scope:
+                child_scope.setattr(facade, 'hook', child)
+                assert consumer.hook is substitute.hook is child
+            assert consumer.hook is substitute.hook is inner
+        assert sys.modules[consumer.__name__] is consumer
+        assert consumer.hook is outer
+        assert substitute.hook is inner
+    assert consumer.hook is (original if early_load else outer)
+    assert facade.hook is original and not facade.__patch_history__
+
+
 def test_pipeline_module_hooks_drive_all_four_stage_adapters(tmp_path, monkeypatch):
     from product.native_synthesis import pipeline
     from product.native_synthesis.contracts import AssetBundle, NativeSlideBlueprint

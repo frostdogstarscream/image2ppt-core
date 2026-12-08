@@ -27,7 +27,16 @@ def lazy_exports(namespace, symbols, *, aliases=None, modules=None):
 
 def install_facade(module_name, modules, consumer_names=()):
     independent_bindings: dict[str, set[ModuleType]] = {}
-    all_targets = lambda: (*modules, *(sys.modules.get(key) for key in consumer_names))
+
+    def targets(stack, extra=()):
+        # A patched consumer can be absent from sys.modules until after attribute undo.
+        tracked = (target for _, modified in stack for target in modified)
+        visible = (sys.modules.get(key) for key in consumer_names)
+        seen_ids: set[int] = set()
+        for target in (*extra, *tracked, *modules, *visible):
+            if target is not None and id(target) not in seen_ids:
+                seen_ids.add(id(target))
+                yield target
 
     class Facade(ModuleType):
         def __setattr__(self, name, value):
@@ -58,8 +67,8 @@ def install_facade(module_name, modules, consumer_names=()):
             if mode == "pop":
                 previous, modified = stack.pop()
                 modified_set = set(modified)
-                for target in all_targets():
-                    if target is None or target in independent or name not in vars(target):
+                for target in targets(stack, modified):
+                    if target in independent or name not in vars(target):
                         continue
                     if vars(target)[name] is not original:
                         independent.add(target)
@@ -72,15 +81,14 @@ def install_facade(module_name, modules, consumer_names=()):
                     del independent_bindings[name]
                     del self.__patch_history__[name]
             elif unchanged:
-                for target in all_targets():
-                    if (target is not None and target not in independent
-                            and name in vars(target) and vars(target)[name] is not original):
+                for target in targets(stack):
+                    if target not in independent and name in vars(target) and vars(target)[name] is not original:
                         independent.add(target)
                 stack.append((original, []))
             else:
                 modified = []
-                for target in all_targets():
-                    if target is None or target in independent or name not in vars(target):
+                for target in targets(stack):
+                    if target in independent or name not in vars(target):
                         continue
                     if vars(target)[name] is original:
                         setattr(target, name, value)
