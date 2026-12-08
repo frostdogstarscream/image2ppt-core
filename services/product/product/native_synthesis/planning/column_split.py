@@ -4,6 +4,18 @@ import re
 from ..core.geometry import union_boxes
 
 
+def _inline_link(left, right):
+    left, right = left.strip(), right.strip()
+    operators = {'+', '-', '/', '~', '→', '&', 'vs', '|'}
+    return (left.endswith((':', '：')) or left.lower() in operators or right.lower() in operators
+            or left.endswith(('+', '-', '/', '~', '→', '&', '|'))
+            or right.startswith(('+', '-', '/', '~', '→', '&', '|')))
+
+
+def _standard_prefix(text):
+    return bool(re.match(r'^(?:GB(?:/T)?|AQ(?:/T)?|ISO|JGJ)\s*\d', text.strip(), re.I))
+
+
 def split_columns(blocks, ocr, width, height):
     result = []
     scale = min(width, height) / 1080
@@ -40,12 +52,27 @@ def split_columns(blocks, ocr, width, height):
                 corroborated = gap > max(1.65 * em, 26 * scale) and any(
                     ident != block.id and abs(x - line.clean_bbox[0]) <= .65 * em
                     and abs(y - line.clean_bbox[1]) <= 12 * em for x, y, ident in column_starts)
-                if not groups or gap > threshold or corroborated:
+                linked = bool(groups and _inline_link(groups[-1][-1].text, line.text))
+                if not groups or ((gap > threshold or corroborated) and not linked):
                     groups.append([])
                 groups[-1].append(line)
             return groups
         parts = [segments(row, max(1.75 * em, 28 * scale)) for row in rows]
+        first_row = sorted(rows[0], key=lambda v: v.clean_bbox[0])
+        marker = re.fullmatch(r'(?:\d+[.)、]|\(\d+\)|[①-⑳•●▪-])', first_row[0].text.strip())
+        if marker and len(first_row) >= 2 and len(rows) >= 2:
+            body_x = first_row[1].clean_bbox[0]
+            if all(len(parts[index]) == 1 and abs(min(v.clean_bbox[0] for v in row) - body_x) <= max(1.5 * em, 28 * scale)
+                   for index, row in enumerate(rows[1:], 1)):
+                result.append(block)
+                continue
         count = len(parts[0])
+        if len(rows) == 1 and count == 2:
+            left, right = parts[0]
+            gap = min(v.clean_bbox[0] for v in right) - max(v.clean_bbox[0] + v.clean_bbox[2] for v in left)
+            if gap <= max(4 * em, 80 * scale) or _standard_prefix(' '.join(v.text for v in left)):
+                result.append(block)
+                continue
         aligned = count >= 2 and all(len(row) == count for row in parts)
         if aligned:
             tracks = [[line for row in parts for line in row[col]] for col in range(count)]

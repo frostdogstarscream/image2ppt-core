@@ -261,7 +261,7 @@ def apply_refinement_patch(
             continue
         from ..planning.container_envelope import is_empty_container
         candidate = target.model_copy(deep=True)
-        for key in ("bbox", "fill_color", "stroke_width_pt"):
+        for key in ("bbox", "fill_color", "stroke_width_pt", "stroke_color", "geometry"):
             if getattr(sp, key, None) is not None:
                 setattr(candidate, key, getattr(sp, key))
         if is_empty_container(candidate, bp, src_lab):

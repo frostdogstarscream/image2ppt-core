@@ -48,7 +48,7 @@ def test_uniform_surface_preserves_numbers(text):
 def test_colored_prefix_is_detached_with_bbox_advance():
     image=np.full((100,300,3),250,np.uint8); image[20:40,20:40]=[10,80,220]
     item=line('t','44 \u5b89\u5168\u4f5c\u4e1a',[20,20,180,20])
-    strip_surface_prefixes([item],image)
+    strip_surface_prefixes([item],image,[[20,20,20,20]])
     assert item.text=='\u5b89\u5168\u4f5c\u4e1a' and item.clean_bbox[0]>=40
 
 
@@ -135,3 +135,107 @@ def test_solver_preserves_ocr_width_with_interior_icons():
     result=solve_style_and_layout(np.full((300,1000,3),250,np.uint8),pack,bp,[],{})
     node=next(t for t in result['text_nodes'] if t['id']=='text')
     assert node['bbox'][2]>=.65*670
+
+
+@pytest.mark.parametrize('role', ['card', 'subcard', 'dropdown_box'])
+@pytest.mark.parametrize('scale', [.5, 1, 2])
+def test_r2_small_mistaken_parent_cannot_expand(role, scale):
+    box = [value * scale for value in [100, 100, 40, 40]]
+    child = [value * scale for value in [135, 105, 600, 25]]
+    parent = NativeShapeSpec(id='p', role=role, bbox=box)
+    bp = NativeSlideBlueprint(shapes=[parent], text_blocks=[TextBlockSpec(id='t', parent_id='p', bbox=child, ocr_ids=['l'])])
+    enforce_envelopes(bp, {'l': line('l', 'Paragraph', child)}, int(1920*scale), int(1080*scale))
+    assert parent.bbox == box
+
+
+def test_r2_envelope_growth_cap_and_substantial_containment():
+    for child, expands in [([135,105,600,25], False), ([80,105,260,25], True), ([295,105,300,25], False)]:
+        parent = NativeShapeSpec(id='p', role='card', bbox=[100,100,200,60])
+        bp = NativeSlideBlueprint(shapes=[parent], text_blocks=[TextBlockSpec(id='t', parent_id='p', bbox=child, ocr_ids=['l'])])
+        enforce_envelopes(bp, {'l': line('l', 'Paragraph', child)}, 1920,1080)
+        assert (parent.bbox != [100,100,200,60]) == expands
+
+
+@pytest.mark.parametrize('text', ['01 核心优势', '02 方案架构', '1 Core', '44 核心优势'])
+def test_r2_numbered_heading_needs_more_than_surface_jump(text):
+    image = np.full((80,400,3),255,np.uint8)
+    image[20:45,10:40] = [10,80,220]
+    item = line('heading',text,[10,20,240,25])
+    strip_surface_prefixes([item],image)
+    assert item.text == text and not item.stripped_prefix
+
+
+def test_r2_two_clean_digit_components_are_not_icon_clutter():
+    image = np.full((80,400,3),255,np.uint8)
+    image[20:45,10:40] = [10,80,220]
+    image[25:40,16:19] = 255
+    image[25:40,25:28] = 255
+    item = line('heading','44 核心优势',[10,20,100,25])
+    strip_surface_prefixes([item],image)
+    assert item.text == '44 核心优势' and not item.stripped_prefix
+
+
+@pytest.mark.parametrize('background', ['white', 'blue', 'gradient'])
+@pytest.mark.parametrize('text', ['01 核心优势','100%','15% -> 5%','2024-05-20','3.5%','44 万','v2.1','01 编号标题'])
+def test_r2_number_controls(background, text):
+    image = np.full((80,400,3),255,np.uint8)
+    if background == 'blue':
+        image[:] = [10,80,220]
+    elif background == 'gradient':
+        image[:] = np.linspace([10,80,220],[230,240,255],400).astype(np.uint8)[None,:,:]
+    item = line('l',text,[10,20,300,25])
+    strip_surface_prefixes([item],image,[[0,0,400,80]])
+    assert item.text == text and not item.suspect_icon_ocr
+
+
+@pytest.mark.parametrize('words,boxes', [
+    (['GB 30871-2022','化学品生产单位特殊作业安全规范'], [[20,20,150,20],[210,20,400,20]]),
+    (['ISO 9001','Quality management'], [[20,20,150,20],[400,20,300,20]]),
+    (['作业时间：','2024-05-20 09:00~15:00'], [[20,20,110,20],[170,20,260,20]]),
+    (['Label:','Value'], [[20,20,110,20],[400,20,260,20]]),
+    (['JHA','+','LEC'], [[20,20,40,20],[100,20,12,20],[152,20,40,20]]),
+    (['Alpha','Beta'], [[20,20,60,20],[120,20,60,20]]),
+    (['1.','Paragraph text','continued'], [[20,20,15,20],[85,20,250,20],[85,50,150,20]]),
+])
+def test_r2_inline_and_hanging_text_remains_one_block(words, boxes):
+    ocr = {str(i): line(str(i),text,box) for i,(text,box) in enumerate(zip(words,boxes))}
+    block = TextBlockSpec(id='phrase',bbox=[20,20,700,70],ocr_ids=list(ocr))
+    assert split_columns([block],ocr,1920,1080) == [block]
+
+
+@pytest.mark.parametrize('operator', ['+', '-', '/', '~', '→', '&', 'vs', '|'])
+def test_r2_operators_link_adjacent_tokens(operator):
+    ocr = {str(i): line(str(i),text,[20+i*100,20,30,20]) for i,text in enumerate(['A',operator,'B'])}
+    assert len(split_columns([TextBlockSpec(id='formula',bbox=[20,20,230,20],ocr_ids=list(ocr))],ocr,1920,1080)) == 1
+
+
+@pytest.mark.parametrize('marker', ['1.', '(1)', '①', '•', '-'])
+def test_r2_hanging_markers(marker):
+    ocr = {str(i): line(str(i),text,box) for i,(text,box) in enumerate(zip([marker,'Body','Continued'],[[20,20,15,20],[85,20,250,20],[85,50,150,20]]))}
+    assert len(split_columns([TextBlockSpec(id='paragraph',bbox=[20,20,315,50],ocr_ids=list(ocr))],ocr,1920,1080)) == 1
+
+
+def test_r2_two_true_columns_still_split():
+    ocr = {'a':line('a','Alpha',[20,20,60,20]),'b':line('b','Beta',[250,20,60,20])}
+    assert len(split_columns([TextBlockSpec(id='columns',bbox=[20,20,290,20],ocr_ids=list(ocr))],ocr,1920,1080)) == 2
+
+
+@pytest.mark.parametrize('box', [[20,80,600,40],[20,160,300,8],[20,200,20,20],[20,20,100,60]])
+def test_r2_declared_controls_and_strokes_survive_without_pixels(box):
+    parent = NativeShapeSpec(id='p',bbox=[0,0,800,600],fill_color='FFFFFF')
+    child = NativeShapeSpec(id='c',role='subcard',parent_id='p',bbox=box,fill_color='F0F0F0',stroke_color='777777',stroke_width_pt=1)
+    assert not is_empty_container(child,NativeSlideBlueprint(shapes=[parent,child]))
+
+
+@pytest.mark.parametrize('visible', [False, True])
+def test_r2_real_border_overrides_invented_stroke(visible):
+    from product.native_synthesis.core.color_lab import rgb_to_lab
+    image = np.full((1080,1920,3),250,np.uint8)
+    if visible:
+        image[100:104,100:300] = 80
+        image[196:200,100:300] = 80
+        image[100:200,100:104] = 80
+        image[100:200,296:300] = 80
+    parent = NativeShapeSpec(id='p',bbox=[50,50,600,400],fill_color='FAFAFA')
+    child = NativeShapeSpec(id='c',role='subcard',parent_id='p',bbox=[100,100,200,100],fill_color='F4F7FC',stroke_color='777777',stroke_width_pt=1)
+    assert is_empty_container(child,NativeSlideBlueprint(shapes=[parent,child]),rgb_to_lab(image)) == (not visible)
