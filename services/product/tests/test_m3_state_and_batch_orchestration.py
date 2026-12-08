@@ -126,6 +126,107 @@ def test_four_groups_have_two_hybrid_verification_renders(tmp_path):
     assert page['restored']
 
 
+@pytest.mark.parametrize('page_count', [2, 3])
+@pytest.mark.parametrize('backend_name', ['office_com', 'preview_fallback'])
+def test_mixed_hybrid_winners_keep_whole_deck_office_receipts(tmp_path, page_count, backend_name):
+    """Synthetic renderer receipts exercise the real package reader and calibration entry."""
+    import copy
+    import json
+    from product.materialize import digest, write
+    from product.native_synthesis import pipeline
+
+    pages, candidates = [], {}
+    for index in range(1, page_count + 1):
+        directory = tmp_path / f'page-{index}'
+        baseline_ir = {'nodes': [], 'revision': 'pass1'}
+        baseline_path = directory / 'pass1.json'
+        write(baseline_path, baseline_ir)
+        pages.append(dict(work_dir=directory, image_size=(32, 24), ir=copy.deepcopy(baseline_ir),
+                          ir_path=baseline_path, source_rgb=np.full((24, 32, 3), 255, np.uint8),
+                          measured={}, pass1_state={'ir': baseline_ir, 'ir_path': baseline_path}))
+
+    compilations, render_calls, pictures_by_stage = [], [], {}
+
+    def compile_deck(paths, directory):
+        directory.mkdir()
+        pptx = directory / 'result.pptx'
+        # Distinct package bytes require new receipts even when a page's pixels are unchanged.
+        pptx.write_text(json.dumps([json.loads(path.read_text()) for path in paths]) + directory.name)
+        compilations.append(directory.name)
+        return {'pptx': pptx, 'previews': []}
+
+    def render_deck(pptx, paths, directory, *, fallback_previews):
+        directory.mkdir()
+        pictures = []
+        for index in range(1, len(paths) + 1):
+            picture = directory / f'page-{index:02d}-before.png'
+            Image.new('RGB', (32, 24), 'white').save(picture)
+            write(directory / f'page-{index:02d}-text.json', {
+                'pptx_sha256': digest(pptx), 'png_sha256': digest(picture),
+                'slide': index, 'source_px': [32, 24], 'objects': {},
+            })
+            pictures.append(picture)
+        write(directory / 'report.json', {'pptx_sha256': digest(pptx)})
+        render_calls.append(directory.name)
+        pictures_by_stage[directory.name] = pictures
+        return pictures, backend_name
+
+    draft = compile_deck([page['ir_path'] for page in pages], tmp_path / 'draft_compile')
+    draft_renders, _ = render_deck(draft['pptx'], [page['ir_path'] for page in pages],
+                                   tmp_path / 'draft_render', fallback_previews=[])
+    for index in (1, 2):
+        page = pages[index - 1]
+        page['ir'] = {'nodes': [], 'revision': 'hybrid'}
+        page['ir_path'] = page['work_dir'] / 'hybrid.json'
+        write(page['ir_path'], page['ir'])
+        groups = [{'group_id': f'{index}-{part}', 'reject_reasons': []} for part in range(2)]
+        candidates[index] = dict(hybrid=True, kept_groups=groups, pass1_render_rgb=page['source_rgb'],
+                                 review_entry={'patch_groups': copy.deepcopy(groups)})
+
+    def verify(*args, slide, **kwargs):
+        remaining = args[5]
+        if slide == 1:
+            return {'any_rejected': False}
+        return dict(any_rejected=True, accepted_groups=remaining[1:], rejected_groups=remaining[:1],
+                    merged_state={'ir': {'nodes': [], 'revision': 'verified_subset'}})
+
+    def stage_subset(page, state, iteration):
+        page['ir'] = state['ir']
+        write(page['ir_path'], page['ir'])
+
+    def restore(page):
+        page.update(ir=copy.deepcopy(page['pass1_state']['ir']), ir_path=page['pass1_state']['ir_path'])
+
+    pipe = SimpleNamespace(compile_slide_irs=compile_deck, _office_text_layouts=pipeline._office_text_layouts,
+                           verify_and_merge_patch_groups=verify, _stage_verified_subset=stage_subset,
+                           _restore_first_pass=restore)
+    package, pictures, backend, revised = verify_hybrid_deck(
+        pipe, pages, candidates, tmp_path, draft, draft_renders, backend_name, render_deck)
+    assert revised and candidates[1]['kept_groups'] and not candidates[2]['kept_groups']
+    assert pages[0]['ir']['revision'] == 'hybrid' and pages[1]['ir']['revision'] == 'pass1'
+    assert candidates[2]['review_entry']['reverted_to_verified_pass1']
+    assert compilations == ['draft_compile', 'final_compile', 'final_verified_1_compile', 'final_winners_compile']
+    if backend_name == 'office_com':
+        # Do not mock read_package or receipt validation: stale mixed receipts must fail here.
+        calibrated, rendered, method, changes = pipeline._calibrate_office_text(
+            pages, package, pictures, backend, tmp_path / 'calibration', render_budget=0, eligible_pages=set())
+        assert calibrated is package and rendered is pictures and method == 'office_com' and changes == {}
+        assert set(pipeline._office_text_layouts(pictures, backend, package['pptx'], pages, require_png=True)) == set(range(1, page_count + 1))
+        assert render_calls == ['draft_render', 'final_render', 'final_verified_1_render', 'final_winners_render']
+        assert all(picture.parent.name == 'final_winners_render' for picture in pictures)
+        report = json.loads((pictures[0].parent / 'report.json').read_text())
+        assert report['pptx_sha256'] == digest(package['pptx'])
+        stale = list(pictures_by_stage['final_verified_1_render'])
+        stale[1] = draft_renders[1]
+        with pytest.raises(pipeline.CalibrationVerificationError, match='Incomplete or mismatched whole-deck Office receipts'):
+            pipeline._calibrate_office_text(pages, package, stale, backend, tmp_path / 'stale',
+                                            render_budget=0, eligible_pages=set())
+    else:
+        assert backend == 'preview_fallback'
+        assert render_calls == ['draft_render', 'final_render', 'final_verified_1_render']
+        assert pictures[1] == draft_renders[1]
+
+
 def test_custom_ir_path_does_not_touch_main(tmp_path):
     from product.native_synthesis.emit.ir_emitter import synthesize_slide_ir
     from product.native_synthesis.contracts import NativeSlideBlueprint

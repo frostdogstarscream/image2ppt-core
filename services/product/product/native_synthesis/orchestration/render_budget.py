@@ -62,9 +62,14 @@ def verify_hybrid_deck(_pipe_ns, page_results, candidates_by_page, out_root,
             break
 
         if iteration == 1:
-            # Package verified page winners without another Office render.
-            final_comp = _pipe_ns.compile_slide_irs(
-                [page['ir_path'] for page in page_results], out_root / 'final_winners_compile')
+            winner_paths = [page['ir_path'] for page in page_results]
+            final_comp = _pipe_ns.compile_slide_irs(winner_paths, out_root / 'final_winners_compile')
+            if final_render_backend == 'office_com':
+                # Calibration receipts must bind every page to this exact final package.
+                final_renders, final_render_backend = render(
+                    final_comp['pptx'], winner_paths, out_root / 'final_winners_render',
+                    fallback_previews=final_comp['previews'],
+                )
     return final_comp, final_renders, final_render_backend, revised_any
 
 
