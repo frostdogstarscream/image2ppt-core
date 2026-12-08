@@ -645,10 +645,15 @@ def _calibrate_text_block(
         if t_align == 'center':
             new_x = max(0, new_x + (bw - new_w) / 2)
         new_h, v_anchor = bh, 'top'
-    if graphical_list and not bbox_locked:
+    gutter_icons = [b for b in gutter_icons if b[0] + b[2] <= bx + min(1.8 * b[2] + 24 * min(w_img, h_img) / 1080, .35 * bw)]
+    if graphical_list and gutter_icons and not bbox_locked:
         start = max(new_x, max(b[0] + b[2] for b in gutter_icons) + 8)
         new_w = max(12, new_w - (start - new_x))
         new_x = start
+    if lines and not bbox_locked and new_w < .65 * ink_box[2]:
+        new_x, new_w = bx, bw
+    if re.search(r'__c[0-9]+$', tb.id) and not bbox_locked:
+        new_x, new_w = bx, bw
     single_wrap = (
         len(raw_lines_txt) > 1
         or has_bullets

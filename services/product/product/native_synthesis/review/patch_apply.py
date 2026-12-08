@@ -259,6 +259,14 @@ def apply_refinement_patch(
         target = sp_by_id.get(sp.id)
         if target is None:
             continue
+        from ..planning.container_envelope import is_empty_container
+        candidate = target.model_copy(deep=True)
+        for key in ("bbox", "fill_color", "stroke_width_pt"):
+            if getattr(sp, key, None) is not None:
+                setattr(candidate, key, getattr(sp, key))
+        if is_empty_container(candidate, bp, src_lab):
+            rejected_patch_items.append(f"shape_patch:{sp.id}:empty_inner_container")
+            continue
         ef = enforced_shapes.setdefault(sp.id, {})
         cand_bbox = list(sp.bbox) if sp.bbox is not None else None
         matched_anc = None

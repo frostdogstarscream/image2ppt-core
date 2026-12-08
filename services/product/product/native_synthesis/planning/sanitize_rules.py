@@ -147,12 +147,13 @@ def _trim_text_bbox_against_obstacles(
         same_row = ov_y >= 0.52 * min(cur[3], ib[3]) and abs(ic_cy - cur_cy) <= 0.55 * max(cur[3], ib[3])
         if (
             same_row
+            and ib[0] + ib[2] <= tb_bbox[0] + min(1.8 * ib[2] + 24 * min(w, h) / 1080, .35 * tb_bbox[2])
             and ic_cx < cur[0] + cur[2] * 0.58
             and _inter_area(ib, cur) >= 0.25 * max(1.0, min(ib[2] * ib[3], cur[2] * cur[3]))
             and (cur[0] + cur[2]) > (ib[0] + ib[2] + 12.0)
         ):
             nx0 = min(cur[0] + cur[2] - 14.0, ib[0] + ib[2] + 4.0)
-            if nx0 > cur[0]:
+            if nx0 > cur[0] and cur[0] + cur[2] - nx0 >= .65 * tb_bbox[2]:
                 cur = _clip_box([nx0, cur[1], (cur[0] + cur[2]) - nx0, cur[3]], w, h)
 
     for bb in bar_boxes:
@@ -169,7 +170,7 @@ def _trim_text_bbox_against_obstacles(
             gap = 4.0 if bb[2] <= 4.0 else 8.0
             nx0 = bb[0] + bb[2] + gap
             rem_w = (cur[0] + cur[2]) - nx0
-            if nx0 > cur[0] and rem_w >= max(28.0, cur[2] * 0.45):
+            if nx0 > cur[0] and rem_w >= max(28.0, tb_bbox[2] * 0.65):
                 cur = _clip_box([nx0, cur[1], rem_w, cur[3]], w, h)
     return cur
 

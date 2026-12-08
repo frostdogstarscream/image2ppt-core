@@ -298,7 +298,7 @@ def _fit_nonwrapping_single_line_texts(
             ic for ic in extracted
             if ic.get('asset_kind') in ('icon', 'vector_icon')
             and (parent_of.get(ic['id']) == pid or _center_in(ic['bbox'], p_sh.bbox))
-            and ic['bbox'][0] > tn['bbox'][0]
+            and ic['bbox'][0] - tn['bbox'][0] >= .65 * (tn.get('source_text_bbox') or tn['bbox'])[2]
             and (min(tn['bbox'][1] + tn['bbox'][3], ic['bbox'][1] + ic['bbox'][3]) - max(tn['bbox'][1], ic['bbox'][1])) >= 4.0
         ]
         if right_icons:
@@ -606,7 +606,8 @@ def _finalize_layout(
     measured['host_of'] = host_of
     text_nodes: list[dict] = measured['text_nodes']
     shape_styles: dict[str, dict] = measured.get('shape_styles', {})
-    lf = locked_fields if locked_fields is not None else measured.get('_locked_fields')
+    from ..planning.column_split import column_layout_locks
+    lf = column_layout_locks(text_nodes, bp, locked_fields if locked_fields is not None else measured.get('_locked_fields'))
     for text_node in text_nodes:
         source_box = text_node.get('source_text_bbox', text_node['bbox'])
         area = max(1.0, source_box[2] * source_box[3])

@@ -103,6 +103,9 @@ def solve_style_and_layout(
             local_masks.update(built_inks)
             local_masks['fg_ink_union'] = fg_u
 
+    from ..perception.ocr_hygiene import strip_surface_prefixes
+    strip_surface_prefixes(pack.ocr_lines, src_rgb, [a.bbox for a in bp.visual_assets if a.asset_kind == "icon"])
+
     # Build unified clean OCR lookup table (`CleanedOCRLine.clean_bbox` preferred over raw glued boxes)
     ocr_by_id: dict[str, dict] = {}
     for d_o in raw_ocr_dicts:
@@ -573,6 +576,10 @@ def solve_style_and_layout(
                 decorations[shape.id]['local_bool_mask'] = np.empty((0, 0), dtype=bool)
                 decorations[shape.id]['roi_bbox'] = (0, 0, 0, 0)
                 decorations[shape.id]['digest'] = hashlib.sha256(b'').hexdigest()
+
+    from ..planning.container_envelope import enforce_envelopes, prune_empty_containers
+    enforce_envelopes(bp, ocr_by_id, w_img, h_img, lf)
+    prune_empty_containers(bp, src_lab)
 
     # 5. Unified containment DAG (`parent_of` + `host_of`) & joint obstacle typography calibration
     shape_by_id = {s.id: s for s in bp.shapes}

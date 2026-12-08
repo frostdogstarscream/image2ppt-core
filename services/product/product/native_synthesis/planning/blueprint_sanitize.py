@@ -100,6 +100,22 @@ def sanitize_blueprint(
                     suspect_icon_ocr=bool(raw_ln.get('suspect_icon_ocr', False)),
                 ))
 
+    from ..perception.ocr_hygiene import strip_surface_prefixes
+    badge_anchors = [a for a in (anchor_pack.anchors if anchor_pack else []) if a.category_hint == "circle_or_pad" and a.surface_polarity == "vivid"]
+    strip_surface_prefixes(local_ocr_list, src_rgb, [a.source_bbox for a in badge_anchors] + [a.bbox for a in bp.visual_assets if a.asset_kind == "icon"] + [s.bbox for s in bp.shapes if s.role in ("circle_badge", "icon_pad")])
+    for line in local_ocr_list:
+        if not line.suspect_icon_ocr:
+            continue
+        anchor = next((a for a in badge_anchors if a.id == line.host_anchor_id), None)
+        if anchor is not None and not any(_center_in(line.clean_bbox, a.bbox) for a in bp.visual_assets):
+            bp.visual_assets.append(VisualAssetSpec(id=f"badge_{anchor.id}", asset_kind="icon", bbox=list(anchor.source_bbox), anchor_id=anchor.id))
+            bp.shapes = [s for s in bp.shapes if s.anchor_id != anchor.id]
+    for text in bp.text_blocks:
+        owned = [line for line in local_ocr_list if line.id in text.ocr_ids]
+        if any(line.suspect_icon_ocr or line.stripped_prefix for line in owned):
+            text.ocr_ids = [line.id for line in owned if not line.suspect_icon_ocr]
+            text.explicit_text = "\n".join(line.text for line in owned if not line.suspect_icon_ocr) or None
+
     ocr_by_id: dict[str, CleanedOCRLine] = {ln.id: ln for ln in local_ocr_list}
     # Map base parent ID `l001` -> `['l001__s1', 'l001__s2']` in case VLM referenced pre-split OCR ID
     split_children_by_base: dict[str, list[str]] = {}
@@ -304,6 +320,9 @@ def sanitize_blueprint(
             item_r.parent_id = id_remap[item_r.parent_id]  # type: ignore[index]
         if getattr(item_r, 'host_id', None) in id_remap:
             item_r.host_id = id_remap[item_r.host_id]  # type: ignore[index]
+
+    from .column_split import split_columns
+    bp.text_blocks = split_columns(bp.text_blocks, ocr_by_id, w, h)
 
     # 3. Rescue misclassified small `embedded_ui` (`<= 6` OCR lines on clean card surface) BEFORE protected purge
     _blocked_by_ui_or_logo, _in_protected_ui_header, claimed_ocr_ids, logo_only_boxes, suppressed_tb_ids, ui_logo_boxes, ui_only_boxes = _rescue_visual_surfaces(_uniq, anchor_by_id, bp, fg_ink_mask, h, local_ocr_list, logo_ocr_ids, ocr_by_id, src_lab, src_rgb, w)
@@ -645,4 +664,7 @@ def sanitize_blueprint(
                     keep_bbs.append(_clip_box(lbb_k, w, h))
         ph.intrinsic_keep_bboxes = keep_bbs
 
+    from .container_envelope import enforce_envelopes, prune_empty_containers
+    enforce_envelopes(bp, ocr_by_id, w, h)
+    prune_empty_containers(bp, src_lab)
     return bp

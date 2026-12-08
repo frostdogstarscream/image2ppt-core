@@ -139,6 +139,7 @@ def _build_deterministic_fallback_blueprint(anchor_pack: CVAnchorPack, w: int, h
     )
 
 def _ask_blueprint(actor, prompt, context, images):
+    prompt += "\nNever merge horizontally separated columns, table cells, KPI columns or multi-icon captions into one space-separated text_block. Emit one block per column or cell; wrap only within that column."
     if 'max_tokens' in inspect.signature(actor.ask).parameters:
         return actor.ask(prompt, context, images, NativeSlideBlueprint, max_tokens=32768)
     return actor.ask(prompt, context, images, NativeSlideBlueprint)

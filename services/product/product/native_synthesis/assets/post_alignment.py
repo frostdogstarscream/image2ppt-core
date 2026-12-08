@@ -237,7 +237,12 @@ def lock_post_asset_alignment(
             for tn in text_nodes:
                 if parent_of.get(tn['id']) == p_sh.id:
                     tx = max(tn['bbox'][0], ic['bbox'][0] + ic['bbox'][2] + 8.0)
+                    source_box = tn.get('source_text_bbox') or tn['bbox']
+                    if ic['bbox'][0] + ic['bbox'][2] > source_box[0] + min(1.8 * ic['bbox'][2] + 24 * min(slide_size) / 1080, .35 * source_box[2]):
+                        continue
                     tw = max(20.0, psx + psw - 8.0 - tx)
+                    if tw < .65 * source_box[2]:
+                        continue
                     tn['bbox'] = [round(tx, 1), round(psy + 1.0, 1), round(tw, 1), round(max(14.0, psh - 2.0), 1)]
                     tn['align'] = 'left'
                     for p in tn.get('paragraphs', []):
