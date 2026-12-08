@@ -36,17 +36,21 @@ def install_facade(module_name, modules, consumer_names=()):
             if name in vars(self) and value is original:
                 return
             stack = self.__patch_history__.setdefault(name, [])
+            # An independent binding may match an outer patch only by coincidence.
+            independent = independent_bindings.setdefault(name, set())
             if stack and value is stack[-1][0]:
                 _, modified = stack.pop()
                 for target in modified:
+                    if target in independent:
+                        continue
                     if name in vars(target) and vars(target)[name] is original:
                         setattr(target, name, value)
+                    else:
+                        independent.add(target)
                 if not stack:
                     del independent_bindings[name]
                     del self.__patch_history__[name]
             else:
-                # An independent binding may match an outer patch only by coincidence.
-                independent = independent_bindings.setdefault(name, set())
                 modified = []
                 for target in (*modules, *(sys.modules.get(key) for key in consumer_names)):
                     if target is None or target in independent or name not in vars(target):

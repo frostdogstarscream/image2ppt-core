@@ -328,6 +328,44 @@ def test_facade_patch_keeps_distinct_geometry_clipping_policy(monkeypatch, order
     check_bindings(geometry.clip_box)
 
 
+@pytest.mark.parametrize(('native_first', 'expected_width'), [
+    pytest.param(True, 20, id='native-first'),
+    pytest.param(False, 18, id='native-second'),
+])
+def test_facade_undo_preserves_consumers_choice_of_outer_function(monkeypatch, native_first, expected_width):
+    from product.native_synthesis import cv_anchors
+    from product.native_synthesis.core import geometry
+    from product.native_synthesis.perception import cv_discovery
+
+    def cap_width(box, w, h):
+        clipped = geometry.clip_box_preserve_size(box, w, h)
+        clipped[2] = min(18, clipped[2])
+        return clipped
+
+    native = geometry.clip_box_preserve_size
+    outer_fn, inner_fn = (native, cap_width) if native_first else (cap_width, native)
+    # Restore the consumer's independent assignment at test teardown.
+    monkeypatch.setattr(cv_discovery, '_clip_box', geometry.clip_box)
+    with monkeypatch.context() as outer:
+        outer.setattr(cv_anchors, '_clip_box', outer_fn)
+        with monkeypatch.context() as inner:
+            inner.setattr(cv_anchors, '_clip_box', inner_fn)
+            assert cv_discovery._clip_box is inner_fn
+            cv_discovery._clip_box = outer_fn
+        assert cv_discovery._clip_box is outer_fn
+
+    box = [-5, 2, 20, 10]
+    pixels = np.full((80, 100, 3), 255, np.uint8)
+    pixels[2:12, :20] = 0
+    pack, _ = cv_discovery.build_cv_anchor_pack(
+        pixels, [], layout_data={'regions': [{'bbox': box, 'label': 'picture'}]})
+    anchor = next(anchor for anchor in pack.anchors if anchor.source_kind == 'doclayout')
+    assert anchor.source_bbox[2] == expected_width
+    assert cv_discovery._clip_box is outer_fn
+    assert cv_anchors._clip_box is geometry.clip_box
+    assert geometry.union_boxes([box], 100, 80)[2] == 20
+
+
 def test_nested_facade_patch_recognizes_newly_loaded_consumers(monkeypatch):
     from types import ModuleType
     from product.facade import install_facade
