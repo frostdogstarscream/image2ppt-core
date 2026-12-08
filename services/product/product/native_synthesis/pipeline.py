@@ -22,11 +22,7 @@ from ..scorecard import read_office_text_layout
 from ..perception_io import layer_evidence, local_ocr, snapshot
 from ..repo_paths import ROOT
 from ..adapters.lama_adapter import LamaClient
-import product.native_synthesis.asset_cutout as _asset_cutout_mod
-import product.native_synthesis.clean_canvas as _clean_canvas_mod
 from .layerd_surface import build_text_free_plate, DeckIconVectorPool
-import product.native_synthesis.style_measure as _style_measure_mod
-import product.native_synthesis.synthesizer as _synthesizer_mod
 from .blueprint import extract_blueprint
 from .deck_harmonizer import run_pipelined_perception_and_blueprints, harmonize_deck_blueprints
 from .compiler_bridge import compile_slide_irs, render_pptx_slides_once
@@ -49,6 +45,7 @@ from .calibration.office_loop import (
     _sync_calibrated_ir_to_measured,
 )
 from .orchestration.stage_adapters import (
+    _style_measure_mod, _clean_canvas_mod, _asset_cutout_mod, _synthesizer_mod,
     _normalize_canvas, _probe_lama_endpoint, _default_lama_client, _default_ocr_manifest,
     _run_stage2_solver, _extracted_source_boxes, _run_stage3_clean_canvas,
     _run_stage4_extract_assets, _run_stage6_synthesize_ir, _decode_zip_name, unpack_slide_zip,

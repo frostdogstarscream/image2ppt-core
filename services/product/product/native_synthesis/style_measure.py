@@ -1,8 +1,6 @@
 """Backward-compatible facade for the focused style/layout implementation."""
 
 import product.native_synthesis.style_layout as _layout
-from .style_layout import *  # noqa: F403 -- includes historical underscore helpers
-from .style_layout import __all__
 
 from .style_layout import (
     badge_composites as _badge_composites, containment_dag as _containment_dag,
@@ -16,6 +14,8 @@ from .style_layout import (
     typography_fit as _typography_fit, typography_primitives as _typography_primitives,
 )
 from ..facade import install_facade as _install_facade
+__all__ = _layout.__all__
+globals().update({name: getattr(_layout, name) for name in __all__})
 _modules = (
     _layout,
     _badge_composites, _containment_dag, _decorations, _display_backings, _font_metrics,

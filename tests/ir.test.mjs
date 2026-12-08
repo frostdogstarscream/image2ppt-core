@@ -104,6 +104,7 @@ test('skill copies stay byte-identical to their maintained sources',async()=>{
     ['../skills/image2ppt/SKILL.md','../.agents/skills/image2ppt/SKILL.md'],
     ['../skills/image2ppt/references/slideir.md','../.agents/skills/image2ppt/references/slideir.md'],
     ['../skills/image2ppt/references/core.md','../.agents/skills/image2ppt/references/core.md'],
+    ['../skills/image2ppt/references/native-product.md','../.agents/skills/image2ppt/references/native-product.md'],
     ['../skills/image2ppt/agents/openai.yaml','../.agents/skills/image2ppt/agents/openai.yaml'],
   ];
   for(const [left,right] of pairs){
@@ -111,6 +112,7 @@ test('skill copies stay byte-identical to their maintained sources',async()=>{
     const b=await fs.readFile(fileURLToPath(new URL(right,import.meta.url)));
     assert.ok(a.equals(b),`${left} 与 ${right} 不再逐字节一致；改完维护源后请同步镜像`);
   }
+  await fs.access(new URL('../scripts/fidelity_gate.py',import.meta.url));
 });
 
 test('independent skill references describe the same SlideIR example', async () => {

@@ -1,6 +1,5 @@
 """Backward-compatible entry point for focused asset extraction stages."""
-from .assets import *  # noqa: F403 -- includes historical underscore helpers
-from .assets import __all__
+from . import assets as _assets
 from collections.abc import Sequence
 import math
 import shutil
@@ -37,8 +36,10 @@ from .assets import (
     widget_selector as _widget_selector, widget_solid_core as _widget_solid_core,
 )
 from ..facade import install_facade as _install_facade
+__all__ = _assets.__all__
+globals().update({name: getattr(_assets, name) for name in __all__})
 _modules = (
-    _alpha_unmix, _extraction_context, _extraction_delivery, _extraction_preparation, _extractor,
+    _assets, _alpha_unmix, _extraction_context, _extraction_delivery, _extraction_preparation, _extractor,
     _extractor_helpers, _icon_cutout, _icon_vector_pool, _media_extraction, _photo_clean,
     _post_alignment, _sphere_disc_icons, _text_fence, _widget_backing,
     _widget_fallback, _widget_selector, _widget_solid_core,

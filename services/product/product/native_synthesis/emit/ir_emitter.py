@@ -4,10 +4,17 @@ from __future__ import annotations
 import copy
 from functools import partial
 from pathlib import Path
-from ...materialize import write
-from ..contracts import AssetBundle
+import numpy as np
+from ...materialize import digest, write
+from ..contracts import AssetBundle, NativeShapeSpec, NativeSlideBlueprint
+from ..core.geometry import (
+    center_in as _center_in, clamp_canvas_bbox as _clamp_canvas_bbox,
+    inter_area as _inter_area, square_canvas_bbox as _square_canvas_bbox,
+)
+from ..core.suppression import _is_text_in_asset_cavity
+from . import group_order as _helpers_group_order
 from .data_graphics import promote_data_graphics
-from .group_order import _stage_source
+from .group_order import _resolve_staged_source_name, _stage_source
 from .ir_normalize import normalize_ir_inputs, normalize_presentation_fonts
 from .ir_nodes import serialize_ir_nodes
 from .resource_staging import stage_card_resources, stage_ir_resources
@@ -31,16 +38,30 @@ def build_slide_ir_document(
     promote_graphics=None,
 ) -> dict:
     """Build the document without writing resources or changing measured inputs."""
+    name = source_image_name or _resolve_staged_source_name(source_path, source_sha256, out_dir)
+    return _build_document(
+        source_path, source_sha256, image_size, target_size, measured, bg_result, extracted_assets,
+        ocr_lines, asset_bundle, layout_data, name, source_image, promote_graphics,
+    )
+
+
+def _build_document(source_path, source_sha256, image_size, target_size, measured, bg_result,
+                    extracted_assets, ocr_lines, asset_bundle, layout_data, source_image_name,
+                    source_image, promote_graphics, *, stage_cards_at=None):
     cw, ch = int(image_size[0]), int(image_size[1])
     normalized = normalize_ir_inputs(measured, asset_bundle, extracted_assets, cw, ch)
     measured = normalized['measured']
     bp = normalized['bp']
     shape_by_id = normalized['shape_by_id']
-    ir_nodes, ir_evidence, ir_assets, verified_groups = serialize_ir_nodes(normalized, bg_result, cw, ch)
+    if stage_cards_at is None:
+        serialized = serialize_ir_nodes(normalized, bg_result, cw, ch)
+    else:
+        serialized = serialize_ir_nodes(normalized, bg_result, stage_cards_at, cw, ch)
+    ir_nodes, ir_evidence, ir_assets, verified_groups = serialized
     bg_color = str(bg_result.get('color') or 'FFFFFF').lstrip('#').upper()
     ir = {
         'schema_version': '0.1',
-        'source_image': source_image_name or Path(source_path).name,
+        'source_image': source_image_name,
         'source_sha256': source_sha256,
         'canvas': {
             'source_px': [cw, ch],
@@ -102,12 +123,10 @@ def synthesize_slide_ir(
     promote = None
     if promotion_report is not None:
         promote = partial(promote_data_graphics, promotion_report=promotions)
-    ir = build_slide_ir_document(
+    ir = _build_document(
         source_path, source_sha256, image_size, target_size, measured, bg_result, extracted_assets,
-        ocr_lines, out_root, asset_bundle, layout_data, source_image_name=staged.name,
-        source_image=staged, promote_graphics=promote,
+        ocr_lines, asset_bundle, layout_data, staged.name, staged, promote, stage_cards_at=out_root,
     )
-    stage_card_resources(ir, measured, out_root)
     ir_path = Path(output_ir_path) if output_ir_path is not None else out_root / 'slideir.json'
     stage_ir_resources(ir, out_root, ir_path)
     write(ir_path, ir)
@@ -116,4 +135,10 @@ def synthesize_slide_ir(
     return ir, ir_path
 
 
-__all__ = ['build_slide_ir_document', 'synthesize_slide_ir']
+__all__ = [
+    'build_slide_ir_document', 'synthesize_slide_ir', 'normalize_ir_inputs',
+    'normalize_presentation_fonts', 'serialize_ir_nodes', 'stage_ir_resources',
+    'annotations', 'copy', 'np', 'Path', 'digest', 'write', 'AssetBundle', 'NativeShapeSpec',
+    'NativeSlideBlueprint', '_helpers_group_order', '_clamp_canvas_bbox', '_square_canvas_bbox',
+    '_inter_area', '_center_in', '_is_text_in_asset_cavity', '_build_document',
+]

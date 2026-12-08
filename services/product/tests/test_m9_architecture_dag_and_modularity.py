@@ -5,11 +5,16 @@ import copy
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import re
 import runpy
 import shutil
+import subprocess
+import sys
+from types import SimpleNamespace
+from zipfile import ZipFile
 
 import numpy as np
 import pytest
@@ -35,20 +40,37 @@ def sources():
     return modules
 
 
-@pytest.fixture(scope='module')
-def edges(sources):
+def import_graph(sources, *, include_base=True, local=True, prefixes=False, parents=False):
     result = {}
     for name, (path, _, tree) in sources.items():
         package = name if path.name == '__init__.py' else name.rpartition('.')[0]
         targets = set()
-        for statement in ast.walk(tree):
+        pending = [tree]
+        while pending:
+            statement = pending.pop()
+            if not local and isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            pending.extend(ast.iter_child_nodes(statement))
             if isinstance(statement, ast.Import):
                 targets.update(alias.name for alias in statement.names)
             elif isinstance(statement, ast.ImportFrom):
                 base = importlib.util.resolve_name('.' * statement.level + (statement.module or ''), package)
-                targets.add(base)
-                targets.update(base + '.' + alias.name for alias in statement.names)
-        result[name] = targets.intersection(sources)
+                if include_base:
+                    targets.add(base)
+                for alias in statement.names:
+                    child = base + '.' + alias.name
+                    targets.add(child if child in sources else base)
+        targets.intersection_update(sources)
+        if prefixes:
+            for target in targets.copy():
+                while '.' in target:
+                    target = target.rpartition('.')[0]
+                    if not name.startswith(target + '.') and target in sources:
+                        targets.add(target)
+        parent = name.rpartition('.')[0]
+        if parents and parent in sources:
+            targets.add(parent)
+        result[name] = targets - {name}
     return result
 
 
@@ -86,12 +108,23 @@ def strongly_connected_components(graph):
     return components
 
 
-def test_product_import_graph_is_acyclic(edges):
+@pytest.mark.parametrize('rules', [
+    pytest.param(dict(include_base=False), id='concrete'),
+    pytest.param(dict(include_base=False, local=False), id='concrete-module-scope'),
+    pytest.param({}, id='base-and-child'),
+    pytest.param(dict(prefixes=True), id='target-ancestors'),
+    pytest.param(dict(parents=True), id='parent-initializers'),
+    pytest.param(dict(parents=True, local=False), id='parent-initializers-module-scope'),
+    pytest.param(dict(prefixes=True, parents=True), id='target-ancestors-and-parent-initializers'),
+])
+def test_product_import_graph_is_acyclic(sources, rules):
+    edges = import_graph(sources, **rules)
     cycles = [group for group in strongly_connected_components(edges) if len(group) > 1]
     assert cycles == []
 
 
-def test_implementation_imports_point_downward(edges):
+def test_implementation_imports_point_downward(sources):
+    edges = import_graph(sources)
     violations = []
     for name, targets in edges.items():
         layer = name.removeprefix(NATIVE).split('.')[0]
@@ -100,9 +133,44 @@ def test_implementation_imports_point_downward(edges):
                 violations.append((name, target))
             if name.startswith(NATIVE + 'core.') and target.startswith(NATIVE + 'assets'):
                 violations.append((name, target))
+            if name.startswith(NATIVE + 'perception.') and target.startswith((NATIVE + 'canvas', NATIVE + 'assets')):
+                violations.append((name, target))
             if (name == 'product.office_host' or name.startswith('product.config')) and target.startswith('product.native_worker'):
                 violations.append((name, target))
     assert violations == []
+
+
+def test_cold_geometry_import_loads_at_most_fifteen_product_modules():
+    result = subprocess.run(
+        [sys.executable, '-c', "import json, sys; import product.native_synthesis.core.geometry; "
+         "print(json.dumps(sorted(m for m in sys.modules if m.startswith('product.'))))"],
+        cwd=PRODUCT.parent, capture_output=True, text=True, check=True,
+    )
+    modules = json.loads(result.stdout)
+    assert NATIVE + 'core.geometry' in modules
+    assert len(modules) <= 15, modules
+
+
+def test_package_exports_are_discoverable_before_loading_implementations():
+    script = """
+import importlib
+import sys
+
+packages = ['product.config', 'product.native_synthesis'] + [
+    'product.native_synthesis.' + layer
+    for layer in ('style_layout', 'assets', 'core', 'perception', 'planning', 'emit', 'review')
+]
+for package in packages:
+    module = importlib.import_module(package)
+    assert set(module.__all__) <= set(dir(module))
+children = {name for name in sys.modules if any(name.startswith(package + '.') for package in packages)}
+assert not children.difference(packages), children
+for package in packages:
+    module = sys.modules[package]
+    for name in module.__all__:
+        assert getattr(module, name) is vars(module)[name], (package, name)
+"""
+    subprocess.run([sys.executable, '-c', script], cwd=PRODUCT.parent, check=True)
 
 
 def test_module_and_function_line_budgets(sources):
@@ -197,5 +265,178 @@ def test_active_skill_contracts():
 def test_sync_manifest_covers_product_tree(sources):
     manifest = set(runpy.run_path(str(ROOT / 'scripts/sync_to_4090.py'))['SYNC_FILES'])
     expected = {path.relative_to(ROOT).as_posix() for path, _, _ in sources.values()}
+    expected.add('docs/archive/legacy-manual-workflow.md')
     assert expected <= manifest
     assert all((ROOT / relative).is_file() for relative in manifest)
+
+
+def test_archived_workflow_reference_links_resolve_and_sync():
+    archive = ROOT / 'docs/archive/legacy-manual-workflow.md'
+    links = re.findall(r'\[[^\]]+\]\(([^)]+)\)', archive.read_text('utf-8'))
+    manifest = runpy.run_path(str(ROOT / 'scripts/sync_to_4090.py'))['STATIC_SYNC_FILES']
+    targets = {(archive.parent / link).resolve() for link in links}
+    for filename in ('slideir.md', 'core.md', 'native-product.md'):
+        target = ROOT / 'skills/image2ppt/references' / filename
+        assert target.is_file()
+        assert target in targets
+        assert target.relative_to(ROOT).as_posix() in manifest
+
+
+def test_standalone_source_archive_runs_its_own_tests(tmp_path):
+    result = subprocess.run(
+        [sys.executable, str(ROOT / 'exports/build_source_package.py'), '--output-dir', str(tmp_path)],
+        capture_output=True, check=True, encoding='utf-8',
+    )
+    archive = Path(json.loads(result.stdout)['archive'])
+    with ZipFile(archive) as bundle:
+        bundle.extractall(tmp_path / 'unpacked')
+    package = tmp_path / 'unpacked/image2ppt'
+    assert (package / 'scripts/fidelity_gate.py').read_bytes() == (ROOT / 'scripts/fidelity_gate.py').read_bytes()
+    for source in (ROOT / 'skills/image2ppt').rglob('*'):
+        if source.is_file():
+            installed = package / '.agents/skills/image2ppt' / source.relative_to(ROOT / 'skills/image2ppt')
+            assert source.read_bytes() == installed.read_bytes()
+    command = (['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'image2ppt.ps1', 'test']
+               if os.name == 'nt' else ['bash', 'image2ppt.sh', 'test'])
+    subprocess.run(command, cwd=package, check=True)
+
+
+def test_facade_patch_keeps_distinct_geometry_clipping_policy(monkeypatch):
+    from product.native_synthesis import cv_anchors
+    from product.native_synthesis.core import geometry
+
+    original = geometry._clip_box
+    box = [[-5, 2, 20, 10]]
+    assert geometry.union_boxes(box, 100, 100)[2] == 20
+    with monkeypatch.context() as patch:
+        patch.setattr(cv_anchors, '_clip_box', object())
+        assert geometry._clip_box is original
+        assert geometry.union_boxes(box, 100, 100)[2] == 20
+    assert geometry._clip_box is original
+    assert geometry.union_boxes(box, 100, 100)[2] == 20
+
+
+def test_pipeline_module_hooks_drive_all_four_stage_adapters(tmp_path, monkeypatch):
+    from product.native_synthesis import pipeline
+    from product.native_synthesis.contracts import AssetBundle, NativeSlideBlueprint
+    from product.native_synthesis.orchestration import stage_adapters
+
+    blueprint = NativeSlideBlueprint()
+    measured = dict(blueprint=blueprint, shape_styles={}, parent_of={})
+    rgb = np.zeros((20, 20, 3), np.uint8)
+    calls = []
+
+    def hook(name, result):
+        def invoke(*args, **kwargs):
+            calls.append(name)
+            return result
+        return SimpleNamespace(**{name: invoke})
+
+    hooks = {
+        '_style_measure_mod': hook('solve_style_and_layout', {}),
+        '_clean_canvas_mod': hook('build_clean_background', {}),
+        '_asset_cutout_mod': hook('extract_visual_assets', ([], {})),
+        '_synthesizer_mod': hook('synthesize_slide_ir', ({}, tmp_path / 'slideir.json')),
+    }
+    with monkeypatch.context() as patch:
+        for name, replacement in hooks.items():
+            patch.setattr(pipeline, name, replacement)
+            assert getattr(stage_adapters, name) is replacement
+        pipeline._run_stage2_solver(rgb, None, blueprint, [], {})
+        pipeline._run_stage3_clean_canvas(rgb, measured, [], tmp_path, rel_out_path='bg.png')
+        pipeline._run_stage4_extract_assets(rgb, measured, [], tmp_path, assets_subdir='assets')
+        pipeline._run_stage6_synthesize_ir(
+            source_path=tmp_path / 'source.png', source_sha256='a' * 64, image_size=(20, 20),
+            measured=measured, bg_result={}, asset_bundle=AssetBundle(), ocr_lines=[], out_dir=tmp_path,
+        )
+    assert calls == ['solve_style_and_layout', 'build_clean_background', 'extract_visual_assets', 'synthesize_slide_ir']
+    for name, replacement in hooks.items():
+        assert getattr(stage_adapters, name) is getattr(pipeline, name)
+        assert getattr(pipeline, name) is not replacement
+
+
+@pytest.fixture
+def card_slide(tmp_path):
+    from PIL import Image
+    from product.native_synthesis.contracts import NativeSlideBlueprint
+
+    source = tmp_path / 'input.png'
+    Image.new('RGB', (64, 48), 'white').save(source)
+    bbox = [2, 3, 35, 23]
+    rgba = np.random.default_rng(195).integers(0, 256, (23, 35, 4), dtype=np.uint8)
+    rgba[:, :, 3] = 255
+    measured = dict(
+        blueprint=NativeSlideBlueprint(shapes=[dict(id='glow', role='card', bbox=bbox)]),
+        decorations={'glow': dict(card_rgba=rgba, card_bbox=bbox)},
+    )
+    return source, hashlib.sha256(source.read_bytes()).hexdigest(), (64, 48), (64, 48), measured, {}
+
+
+def test_historical_serializer_exports_calls_and_patch_forwarding(card_slide, tmp_path, monkeypatch):
+    from product.native_synthesis import synthesizer
+    from product.native_synthesis.emit import ir_emitter, ir_nodes, ir_normalize, resource_staging
+    from product.native_synthesis.synthesizer import (
+        normalize_ir_inputs, normalize_presentation_fonts, serialize_ir_nodes, stage_ir_resources,
+    )
+
+    assert normalize_presentation_fonts([]) == []
+    normalized = normalize_ir_inputs(card_slide[4], None, [], 64, 48)
+    in_memory = serialize_ir_nodes(normalized, {}, 64, 48)
+    assert in_memory == serialize_ir_nodes(normalized, {}, cw=64, ch=48)
+    destination = tmp_path / 'old-caller'
+    staged = serialize_ir_nodes(normalized, {}, destination, 64, 48)
+    assert in_memory == staged
+    card = staged[2][0]
+    assert hashlib.sha256((destination / card['path']).read_bytes()).hexdigest() == card['sha256']
+    for fn, implementation in [
+        (normalize_ir_inputs, ir_normalize), (normalize_presentation_fonts, ir_normalize),
+        (serialize_ir_nodes, ir_nodes), (stage_ir_resources, resource_staging),
+    ]:
+        name = fn.__name__
+        assert name in ir_emitter.__all__ and name in synthesizer.__all__
+        with monkeypatch.context() as patch:
+            replacement = object()
+            patch.setattr(synthesizer, name, replacement)
+            assert getattr(implementation, name) is getattr(ir_emitter, name) is replacement
+        assert getattr(implementation, name) is getattr(ir_emitter, name) is fn
+
+
+def test_source_name_collision_matches_pure_and_staged_ir(card_slide, tmp_path):
+    from product.native_synthesis.emit.ir_emitter import build_slide_ir_document, synthesize_slide_ir
+
+    destination = tmp_path / 'reused'
+    destination.mkdir()
+    occupied = destination / 'input.png'
+    occupied.write_bytes(b'previous slide')
+    ir = build_slide_ir_document(*card_slide, out_dir=destination)
+    assert list(destination.iterdir()) == [occupied]
+    assert ir['source_image'] == f'source-{card_slide[1][:12]}.png'
+    staged, saved = synthesize_slide_ir(*card_slide, out_dir=destination)
+    assert staged == ir == json.loads(saved.read_text('utf-8'))
+    assert (destination / ir['source_image']).read_bytes() == card_slide[0].read_bytes()
+    assert occupied.read_bytes() == b'previous slide'
+
+
+def test_card_png_encodes_once_then_reuses_exact_bytes(card_slide, tmp_path, monkeypatch):
+    from PIL import Image
+    from product.native_synthesis.emit.ir_emitter import synthesize_slide_ir
+
+    # Distinct pixels keep the first emit cold regardless of other tests' ordering.
+    card_slide[4]['decorations']['glow']['card_rgba'][0, 0, 0] ^= 1
+    save = Image.Image.save
+    encodes = []
+
+    def count(image, *args, **kwargs):
+        if image.mode == 'RGBA' and kwargs.get('format') == 'PNG':
+            encodes.append(image.size)
+        return save(image, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, 'save', count)
+    destination = tmp_path / 'cards'
+    for iteration in range(2):
+        ir, path = synthesize_slide_ir(*card_slide, out_dir=destination)
+        assert encodes == ([(35, 23)] if iteration == 0 else [])
+        encodes.clear()
+        assert json.loads(path.read_text('utf-8')) == ir
+        card = ir['assets'][0]
+        assert hashlib.sha256((destination / card['path']).read_bytes()).hexdigest() == card['sha256']

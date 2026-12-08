@@ -1,10 +1,13 @@
 """Keep alternate IR destinations self-contained under the compiler's path policy."""
 import hashlib
+from collections import OrderedDict
 from io import BytesIO
 from pathlib import Path
 import shutil
 import os
 from tempfile import NamedTemporaryFile
+from threading import Lock
+import numpy as np
 from PIL import Image
 
 
@@ -38,11 +41,42 @@ def stage_ir_resources(ir: dict, out_root: Path, ir_path: Path) -> None:
         asset['path'] = stage(asset['path'])
 
 
+_card_cache = OrderedDict()
+_card_cache_lock = Lock()
+_CARD_CACHE_SIZE = 16
+
+
 def encode_card_resource(rgba):
-    key = hashlib.sha256(rgba.tobytes() + str(rgba.shape).encode()).hexdigest()
+    pixels = np.ascontiguousarray(rgba)
+    key = (pixels.shape, pixels.dtype.str, hashlib.blake2b(pixels).digest())
+    with _card_cache_lock:
+        if key in _card_cache:
+            _card_cache.move_to_end(key)
+            return _card_cache[key]
+    # Keep the original filename and PNG bytes used by existing SlideIR documents.
+    filename_hash = hashlib.sha256(pixels)
+    filename_hash.update(str(pixels.shape).encode())
     with BytesIO() as stream:
-        Image.fromarray(rgba).save(stream, format='PNG')
-        return f'assets/card-{key}.png', stream.getvalue()
+        Image.fromarray(pixels).save(stream, format='PNG')
+        resource = (f'assets/card-{filename_hash.hexdigest()}.png', stream.getvalue())
+    with _card_cache_lock:
+        _card_cache[key] = resource
+        if len(_card_cache) > _CARD_CACHE_SIZE:
+            _card_cache.popitem(last=False)
+    return resource
+
+
+def stage_card_bytes(path, payload, expected_sha):
+    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == expected_sha:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, prefix='.card-', delete=False) as handle:
+        staged = Path(handle.name)
+    try:
+        staged.write_bytes(payload)
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def stage_card_resources(ir, measured, out_root):
@@ -57,14 +91,4 @@ def stage_card_resources(ir, measured, out_root):
         relative, payload = encode_card_resource(rgba)
         if relative != asset['path']:
             continue
-        path = out_root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == asset['sha256']:
-            continue
-        with NamedTemporaryFile(dir=path.parent, prefix='.card-', delete=False) as handle:
-            staged = Path(handle.name)
-        try:
-            staged.write_bytes(payload)
-            os.replace(staged, path)
-        finally:
-            staged.unlink(missing_ok=True)
+        stage_card_bytes(out_root / relative, payload, asset['sha256'])

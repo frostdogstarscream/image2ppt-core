@@ -15,6 +15,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 
 STATIC_SYNC_FILES = [
+    'docs/archive/legacy-manual-workflow.md',
     'services/resource_lease.py',
     'services/product/run_native_worker.py',
     'configs/fidelity_tolerance.json',
@@ -35,6 +36,7 @@ STATIC_SYNC_FILES = [
     'AGENTS.md',
     'README.md',
     'skills/image2ppt/SKILL.md',
+    'skills/image2ppt/references/core.md',
     'skills/image2ppt/references/native-product.md',
     'skills/image2ppt/references/slideir.md',
     '.agents/skills/image2ppt/SKILL.md',

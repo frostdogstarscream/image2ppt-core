@@ -2,7 +2,7 @@
 from __future__ import annotations
 from ..core.suppression import _is_text_in_asset_cavity
 from .ir_normalize import normalize_ir_groups
-from .resource_staging import encode_card_resource
+from .resource_staging import encode_card_resource, stage_card_bytes
 import product.native_synthesis.emit.group_order as _helpers_group_order
 from ..core.geometry import clamp_canvas_bbox as _clamp_canvas_bbox
 from ..core.geometry import square_canvas_bbox as _square_canvas_bbox
@@ -39,7 +39,14 @@ def serialize_font(font):
             'size_pt': snap_half_pt(size, floor=1., ceiling=ceiling)}
 
 
-def serialize_ir_nodes(normalized, bg_result, cw, ch):
+def serialize_ir_nodes(normalized, bg_result, out_root=None, cw=None, ch=None):
+    """Four positional arguments build in memory. A supplied output root also stages cards."""
+    if ch is None:
+        out_root, cw, ch = None, out_root, cw
+    elif cw is None:
+        out_root, cw = None, out_root
+    if cw is None or ch is None:
+        raise TypeError('serialize_ir_nodes requires both cw and ch')
     measured = normalized['measured']
     bp = normalized['bp']
     assets_list = normalized['assets_list']
@@ -95,12 +102,15 @@ def serialize_ir_nodes(normalized, bg_result, cw, ch):
                     and (alpha >= 200).sum() / max(1, (alpha > 0).sum()) >= 0.35
                 ):
                     relative_path, payload = encode_card_resource(rgba)
+                    png_sha = hashlib.sha256(payload).hexdigest()
+                    if out_root is not None:
+                        stage_card_bytes(Path(out_root) / relative_path, payload, png_sha)
                     ir_assets.append(
                         {
                             'id': f'ast-card-{s.id}',
                             'path': relative_path,
                             'purpose': 'module',
-                            'sha256': hashlib.sha256(payload).hexdigest(),
+                            'sha256': png_sha,
                             'contains_evidence_ids': [],
                             'description': 'Text-free card with integral glow',
                         }

@@ -4,17 +4,16 @@ from ...adapters.lama_adapter import LamaClient
 from ...config.loader import current_config
 from ...materialize import digest
 from ...repo_paths import ROOT
-from ..assets.extractor import extract_visual_assets
-from ..canvas.builder import build_clean_background
+from ..assets import extractor as _asset_cutout_mod
+from ..canvas import builder as _clean_canvas_mod
 from ..contracts import AssetBundle
 from ..contracts import CVAnchorPack
 from ..contracts import NativeSlideBlueprint
 from ..core.geometry import union_box as _union_box
 from ..core.state import clone_measured_state
 from ..core.state import normalize_asset_bundle
-from ..emit.ir_emitter import synthesize_slide_ir
-from ..style_layout.solver import refine_and_measure
-from ..style_layout.solver import solve_style_and_layout
+from ..emit import ir_emitter as _synthesizer_mod
+from ..style_layout import solver as _style_measure_mod
 from .defaults import _SLIDE_IMG_EXTS
 from ..core.suppression import resolve_effective_suppressed_text_ids
 
@@ -158,7 +157,7 @@ def _run_stage2_solver(
     locked_fields: dict[str, set[str]] | None = None,
 ) -> dict:
     bp_in = blueprint.model_copy(deep=True)
-    solve_fn = solve_style_and_layout
+    solve_fn = getattr(_style_measure_mod, 'solve_style_and_layout', None)
     if callable(solve_fn):
         res = _compatible_stage(solve_fn)(
             src_rgb,
@@ -174,7 +173,7 @@ def _run_stage2_solver(
             previous_decorations=previous_decorations,
         )
     else:
-        res = _compatible_stage(refine_and_measure)(
+        res = _compatible_stage(_style_measure_mod.refine_and_measure)(
             src_rgb,
             bp_in,
             ocr_lines,
@@ -232,7 +231,7 @@ def _run_stage3_clean_canvas(
     mirror_root_copy: bool = False,
     asset_bundle: AssetBundle | None = None,
 ) -> dict:
-    fn = build_clean_background
+    fn = _clean_canvas_mod.build_clean_background
     sig = _override_signature(fn)
     supports_out_filename = (
         sig is None or 'out_filename' in sig.parameters
@@ -346,7 +345,7 @@ def _run_stage4_extract_assets(
     icon_vector_pool=None,
 ) -> tuple[list[dict], AssetBundle]:
     """Run Stage 4 asset extraction without mutating caller `measured`, normalizing relative POSIX paths."""
-    fn = extract_visual_assets
+    fn = _asset_cutout_mod.extract_visual_assets
     sig = _override_signature(fn)
     supports_subdir = (
         sig is None or 'assets_subdir' in sig.parameters
@@ -436,7 +435,7 @@ def _run_stage6_synthesize_ir(
     ir_filename: str = 'slideir.json',
     layout_data: dict | None = None,
 ) -> tuple[dict, Path]:
-    fn = synthesize_slide_ir
+    fn = _synthesizer_mod.synthesize_slide_ir
     working_bundle = normalize_asset_bundle(asset_bundle)
     working_bundle.suppressed_text_ids = sorted(resolve_effective_suppressed_text_ids(measured, working_bundle))
     m_for_ir = clone_measured_state(measured)

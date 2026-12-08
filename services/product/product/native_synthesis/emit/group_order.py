@@ -286,6 +286,15 @@ def _unpack_asset_bundle(
     return assets_list, suppressed_shapes, suppressed_texts, dividers
 
 
+def _resolve_staged_source_name(source_path, source_sha256, out_root=None):
+    source = Path(source_path)
+    if out_root is not None:
+        preferred = Path(out_root) / source.name
+        if preferred.is_file() and digest(preferred) != source_sha256:
+            return f'source-{source_sha256[:12]}{source.suffix}'
+    return source.name
+
+
 def _stage_source(source: Path, expected_sha: str, directory: Path) -> Path:
     """Keep earlier IRs' source references intact when two inputs share a filename."""
     preferred = directory / source.name
@@ -293,19 +302,17 @@ def _stage_source(source: Path, expected_sha: str, directory: Path) -> Path:
         source = preferred
     if digest(source) != expected_sha:
         raise ValueError('source image does not match its declared SHA-256')
-    if source.resolve() == preferred.resolve():
-        return preferred
-    candidates = (preferred, directory / f'source-{expected_sha}{source.suffix}')
-    for candidate in candidates:
-        if candidate.is_file() and digest(candidate) == expected_sha:
-            return candidate
+    candidate = directory / _resolve_staged_source_name(source, expected_sha, directory)
+    if candidate.is_file() and digest(candidate) == expected_sha:
+        return candidate
     with NamedTemporaryFile(dir=directory, prefix='.source-', delete=False) as handle:
         staged = Path(handle.name)
     try:
         shutil.copyfile(source, staged)
         if digest(staged) != expected_sha:
             raise ValueError('source image changed while copying')
-        for candidate in candidates:
+        # A concurrent publisher may claim the basename before our atomic publish.
+        for _ in range(2):
             try:
                 # Publish complete bytes atomically without replacing an older binding.
                 if os.name == 'nt':
@@ -316,6 +323,7 @@ def _stage_source(source: Path, expected_sha: str, directory: Path) -> Path:
             except FileExistsError:
                 if digest(candidate) == expected_sha:
                     return candidate
+                candidate = directory / _resolve_staged_source_name(source, expected_sha, directory)
         raise ValueError('bundled source already exists with a different SHA-256')
     finally:
         staged.unlink(missing_ok=True)

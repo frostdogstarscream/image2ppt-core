@@ -8,6 +8,7 @@ from .emit import ir_normalize as _ir_normalize, ir_nodes as _ir_nodes
 
 from .emit import resource_staging as _resource_staging
 from ..facade import install_facade as _install_facade
+__all__ = list(dict.fromkeys([*_group_order.__all__, *_ir_emitter.__all__]))
 _modules = (
     _group_order, _ir_emitter, _ir_normalize, _ir_nodes, _resource_staging,
 )

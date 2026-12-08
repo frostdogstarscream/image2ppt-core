@@ -1,4 +1,4 @@
-"""Export only project-owned sources and a Claude Code skill entry."""
+"""Export project-owned sources with the Codex and Claude skill entries."""
 import argparse
 import hashlib
 import json
@@ -15,7 +15,7 @@ OWN_SOURCES = [
     "scripts/slide.mjs", "scripts/compose.mjs", "scripts/capabilities.mjs",
     "scripts/render.mjs", "scripts/export_batched.mjs", "scripts/merge_native_batches.py",
     "scripts/main.mjs", "scripts/prepare.py", "scripts/pptx_xml.py",
-    "scripts/check_demo.mjs", "scripts/check_pixels.py",
+    "scripts/check_demo.mjs", "scripts/check_pixels.py", "scripts/fidelity_gate.py",
     "tests/ir.test.mjs",
     "examples/synthetic/slideir.json", "examples/synthetic/source/page.png",
     "examples/synthetic/assets/visual.png",
@@ -31,7 +31,7 @@ Automatic reconstruction requires the complete repository and its Native 2.5D Sy
 
 Use image2ppt.ps1 on Windows (retain UTF-8 BOM) or image2ppt.sh in bash. Compile authored SlideIR using compile; assemble ordered pages using compose. Configure existing Node/Python/runtime dependencies via the documented environment variables or runtime.local.json. No proprietary libraries are redistributed.
 
-The Claude skill is independently maintained in skills/image2ppt-claude and exported to .claude/skills/image2ppt. Codex source is skills/image2ppt. Synthetic fixtures establish compiler behavior, not customer-slide fidelity or Office acceptance.
+The Claude skill is maintained in skills/image2ppt-claude and exported to .claude/skills/image2ppt. The Codex skill is maintained in skills/image2ppt and exported to .agents/skills/image2ppt. Synthetic fixtures exercise compiler behavior.
 """
 
 
@@ -51,15 +51,12 @@ def main():
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(source.read_bytes())
 
-    # The Claude Code entry has its own maintained source. Do not derive it from
-    # the Codex skill by string substitution: that drifts silently whenever the
-    # Codex wording moves, and it cannot express Claude-Code-specific guidance.
-    claude_source = ROOT / "skills/image2ppt-claude"
-    claude = package / ".claude/skills/image2ppt"
-    for name in skill_files(claude_source):
-        target = claude / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes((claude_source / name).read_bytes())
+    for flavor, installed in (("image2ppt", ".agents"), ("image2ppt-claude", ".claude")):
+        skill = package / "skills" / flavor
+        for name in skill_files(skill):
+            target = package / installed / "skills/image2ppt" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((skill / name).read_bytes())
     (package / "README.md").write_text(README, encoding="utf-8", newline="\n")
     example = {"node_modules": "C:/path/to/existing/node_modules",
                "python": "C:/path/to/python.exe",

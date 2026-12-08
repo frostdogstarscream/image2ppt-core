@@ -1,26 +1,10 @@
 """Pure-native slide reconstruction pipeline (`native_synthesis`)."""
-from .contracts import (
-    BackgroundSpec,
-    NativeShapeSpec,
-    NativeSlideBlueprint,
-    RefinementPatch,
-    ShapePatch,
-    TextBlockSpec,
-    TextPatch,
-    VisualAssetSpec,
-)
-from .pipeline import reconstruct_deck_native, reconstruct_page_native, unpack_slide_zip
+from ..facade import lazy_exports as _lazy_exports
 
-__all__ = [
-    'BackgroundSpec',
-    'NativeShapeSpec',
-    'NativeSlideBlueprint',
-    'RefinementPatch',
-    'ShapePatch',
-    'TextBlockSpec',
-    'TextPatch',
-    'VisualAssetSpec',
-    'reconstruct_deck_native',
-    'reconstruct_page_native',
-    'unpack_slide_zip',
-]
+__all__, __getattr__, __dir__ = _lazy_exports(globals(), {
+    '.contracts': (
+        'BackgroundSpec', 'NativeShapeSpec', 'NativeSlideBlueprint', 'RefinementPatch', 'ShapePatch',
+        'TextBlockSpec', 'TextPatch', 'VisualAssetSpec',
+    ),
+    '.pipeline': ('reconstruct_deck_native', 'reconstruct_page_native', 'unpack_slide_zip'),
+})
