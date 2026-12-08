@@ -1,4 +1,4 @@
-﻿import json
+import json
 import sys
 import zipfile
 from pathlib import Path
@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from product.native_synthesis import svg_vectorizer as v
-from product.recovery import unlimited_svg_adapter as adapter
+from product.adapters import unlimited_svg_adapter as adapter
 from product.native_synthesis.compiler_bridge import compile_slide_irs, attach_svg_blips_to_pptx
 
 SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><defs><linearGradient id="g"><stop stop-color="red"/></linearGradient></defs><g id="background"><rect width="100" height="100" fill="white"/></g><g id="badge"><rect x="10" y="10" width="80" height="80" fill="red"/></g><g id="stacked-layers"><rect x="12" y="12" width="10" height="10" fill="url(#g)"/></g><g id="lettering"><path d="M40 40h10v10H40z"/></g></svg>'
@@ -80,7 +80,6 @@ def test_compile_dual_embed(tmp_path):
             target = svg_rels[blip.get('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed')]
             assert 'ppt/' + target.removeprefix('../') in archive.namelist()
     assert attach_svg_blips_to_pptx(output,[ir_path])==0
-
 
 
 def test_missing_fitz_retains_png(monkeypatch, tmp_path):
@@ -185,4 +184,3 @@ def test_token_cache_and_legacy(tmp_path,monkeypatch):
     assert (tmp_path / (key + '_1024.svg')).exists()
     client.generate_svg(Image.new('RGB',(16,16)),max_new_tokens=4000)
     assert calls[-1]['max_new_tokens'] == 3072
-

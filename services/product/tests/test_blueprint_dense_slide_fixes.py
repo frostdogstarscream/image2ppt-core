@@ -99,7 +99,7 @@ def test_doclayout_text_labels(tmp_path):
 
 
 def test_provider_token_body():
-    from product.runtime.provider import OpenAICompatReviewer
+    from product.vlm_provider import OpenAICompatReviewer
     from product.native_synthesis.contracts import NativeSlideBlueprint
     actor = object.__new__(OpenAICompatReviewer)
     actor.model = 'test'

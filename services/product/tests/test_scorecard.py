@@ -207,40 +207,6 @@ def test_overlapping_pictures_only_hide_text_where_they_are_opaque(tmp_path):
     assert covered['fully_covered_text_names'] == ['label']
 
 
-def test_delivery_rejects_wrong_label_and_equal_brightness_color_change(tmp_path):
-    from product.materialize import digest
-    from product.runtime.independent_review import audit_is_current, run_delivery_audit
-    from product.runtime.service import RuntimeService
-    from product.runtime.state import RuntimeState
-
-    inputs = tmp_path / 'inputs'
-    inputs.mkdir()
-    source = inputs / 'source.png'
-    Image.new('RGB', (200, 100), (255, 0, 0)).save(source)
-    Image.new('RGB', (200, 100), (0, 130, 0)).save(tmp_path / 'page-01-before.png')
-    deck = tmp_path / 'result.pptx'
-    build_pptx(deck, (200, 100), [_sp('status', 4, 8, 80, 20, 'AXYZ')], {})
-    (tmp_path / 'request.json').write_text(json.dumps({'sources': [source.name]}))
-    ocr = tmp_path / 'ocr.json'
-    # With 75 misses in 1,100 lines, recomputing the rate from 50 saved examples
-    # would incorrectly put it above the 95% delivery threshold.
-    lines = [{'text': text, 'bbox': [4, 8, 80, 20]} for text in ['ABCD'] * 75 + ['AXYZ'] * 1025]
-    ocr.write_text(json.dumps({'lines': lines}))
-    current = {'pages': [{'snapshot': {'path': str(source), 'source_sha256': digest(source)}}],
-               'ocr': {'1': str(ocr)}, 'composition': {'artifacts': {'pptx': str(deck)},
-               'files': {str(deck): digest(deck)}, 'office': {'office_directory': str(tmp_path)}}}
-    audit = run_delivery_audit(RuntimeService(tmp_path.parent), RuntimeState(tmp_path), current,
-                               tmp_path / 'audit', use_vlm=False)
-    assert not audit['deterministic_passed']
-    assert audit_is_current(audit, current['composition'])
-    assert not audit_is_current({k:v for k,v in audit.items() if k != 'policy_sha256'}, current['composition'])
-    assert {defect['category'] for defect in audit['critical_defects']} == {
-        'low_non_logo_text_recall', 'severe_visual_divergence',
-    }
-    assert audit['pages'][0]['summary']['unmatched_ocr'][0]['ocr_text'] == 'ABCD'
-    assert audit['pages'][0]['summary']['non_logo_line_recall'] == round(1025 / 1100, 4)
-
-
 def test_short_data_labels_keep_their_words_and_whole_numeric_value():
     frame = [0, 0, 100, 20]
     for original, rendered, matches in [

@@ -393,7 +393,7 @@ def _calibrate_text_block(
     if lines and not size_locked and not text_locked and (fit_display_title or fit_compact_label):
         # OCR boxes include padding. Measure the colored glyphs and compare
         # them with the same editable face, before sharing sizes across labels.
-        from ...parallel_font_match import face
+        from ...font_match import face
         record = next((f for f in font_faces if f.get('family') == ea_font and f.get('bold') == bold
                        and f.get('file')), None)
         if record is not None:

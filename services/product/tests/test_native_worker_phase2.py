@@ -239,7 +239,7 @@ def test_libreoffice_config(monkeypatch):
 
 def test_empty_review_keys_skip_both_review_paths(tmp_path, monkeypatch):
     import numpy as np
-    from product.runtime.provider import has_vision_model
+    from product.vlm_provider import has_vision_model
     from product.native_synthesis import crop_review, one_shot_review
     from product.native_synthesis.contracts import NativeSlideBlueprint, FailingRegion
 
@@ -429,7 +429,7 @@ def test_libreoffice_export_and_backend_resolution(tmp_path,monkeypatch):
 
 def test_keypool_backoff_content_finish_and_reviewer(monkeypatch):
     from product.native_worker import key_pool_adapter
-    from product.runtime.provider import has_independent_vlm_reviewer
+    from product.vlm_provider import has_independent_vlm_reviewer
     sleeps = []
     monkeypatch.setattr(key_pool_adapter.time,'sleep',sleeps.append)
     statuses = iter([429,503,200])
@@ -449,7 +449,7 @@ def test_keypool_backoff_content_finish_and_reviewer(monkeypatch):
 
 
 def test_provider_backoff_ssl_and_mixed_content(monkeypatch):
-    from product.runtime import provider
+    from product import vlm_provider as provider
     sleeps, options = [], []
     monkeypatch.setattr(provider.time,'sleep',sleeps.append)
     statuses = iter([429,503,200])

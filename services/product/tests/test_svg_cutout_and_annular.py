@@ -11,7 +11,7 @@ from product.native_synthesis.contracts import NativeSlideBlueprint
 def test_vector_extraction_and_compilation(tmp_path, monkeypatch):
     from test_unlimited_svg_pipeline import SVG
     from product.native_synthesis import svg_vectorizer as vector
-    from product.recovery import unlimited_svg_adapter as adapter
+    from product.adapters import unlimited_svg_adapter as adapter
     from product.native_synthesis.compiler_bridge import compile_slide_irs
     from test_native_worker_phase2 import fixture_ir
     import json

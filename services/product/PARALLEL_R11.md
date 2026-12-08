@@ -1,3 +1,5 @@
+> Historical evidence only. Referenced Gen 0–6 sources are archived at `archive/pre-m7-legacy`; the active architecture is `services/product/NATIVE_SYNTHESIS.md`.
+
 # r11 候选重建：第一批实现与验证边界
 
 基线：`43d6833a293bda10e470173651f4ae65b5739676`。工作分支：`codex/r11-edit-value-candidate-engine`。

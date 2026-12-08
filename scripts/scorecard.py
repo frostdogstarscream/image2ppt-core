@@ -27,7 +27,7 @@ def _ocr(args, cache: Path) -> dict | None:
         return None
     if args.ocr_python_path:
         sys.path.insert(0, str(Path(args.ocr_python_path).resolve()))
-    from product.parallel_branches import local_ocr, snapshot
+    from product.perception_io import local_ocr, snapshot
     snap = snapshot(args.source, cache / 'snapshot')
     return local_ocr(snap, cache, args.ocr_manifest)
 

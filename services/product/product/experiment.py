@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .materialize import digest, write
-from .parallel_store import key
+from .artifact_store import key
 
 PROFILES = ('baseline','marks','pp-l','doclayout','omni','vitmatte','local-layerd','vtracer','combined')
 ALIASES = {'figure':'image','picture':'image','plain_text':'text','figure_caption':'figure_caption',
@@ -195,4 +195,3 @@ def mark_blocks(source, rows, directory):
         tile.save(pic)
         write(info,[{k:row[k] for k in ('id','mark','label','bbox','parent','text') if k in row} for row in part])
         yield {'bbox':[l,t,r-l,b-t],'count':len(part)},pic,info
-

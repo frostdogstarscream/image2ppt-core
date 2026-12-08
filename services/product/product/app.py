@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from PIL import Image, ImageOps, UnidentifiedImageError
 from .materialize import write, digest
 from .config import load_config, validate_provider_base_url
-from .runtime.provider import SUPPORTED_PROVIDERS
+from .vlm_provider import SUPPORTED_PROVIDERS
 
 ROOT=Path(__file__).resolve().parents[3]
 TERMINAL={'SUCCEEDED','REVIEW_REQUIRED','QUALITY_FAILED','FAILED','INTERRUPTED','CANCELLED'}
@@ -54,17 +54,7 @@ class Queue:
             import fcntl
             fcntl.flock(self.lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
         with self.connect() as db:
-            # r10 resumes immutable artifacts and call receipts; UNKNOWN calls
-            # are never repeated by the worker's durable reservation ledger.
-            for (id,) in db.execute("SELECT id FROM jobs WHERE state='RUNNING'").fetchall():
-                resume=False
-                if re.fullmatch(r'[a-f0-9]{32}',id):
-                    try:
-                        request=json.loads((self.root/id/'request.json').read_text(encoding='utf-8'))
-                        resume=request.get('pipeline_mode') in ('parallel_review','parallel_shadow') and (self.root/id/'state/parallel.sqlite').is_file()
-                        resume=resume or (request.get('orchestrator')=='opencode' and ((self.root/id/'runtime/session.json').is_file() or (self.root/id/'host-baseline/started.json').is_file()))
-                    except (OSError,ValueError):pass
-                db.execute('UPDATE jobs SET state=? WHERE id=?',('QUEUED' if resume else 'INTERRUPTED',id))
+            db.execute("UPDATE jobs SET state='INTERRUPTED' WHERE state='RUNNING'")
         count=int(os.environ.get('IMAGE2PPT_JOB_WORKERS','1'))
         if count not in (1,2):raise ValueError('job workers must be 1 or 2')
         self.threads=[threading.Thread(target=self.loop,daemon=True) for _ in range(count)]
@@ -109,46 +99,21 @@ class Queue:
                     request=json.loads((job/'request.json').read_text(encoding='utf-8'))
                     start_mono=time.monotonic()
                     runtime_s=request.get('runtime_seconds',7200)
-                    if request.get('orchestrator')=='opencode':
-                        extra=(min(runtime_s,max(300,int(runtime_s*0.5))) if runtime_s>0 else 0) if request.get('host_stage0') else 0
-                        deadline=start_mono+runtime_s+extra+180
-                        cap_deadline=start_mono+(runtime_s*2+300 if runtime_s>0 else 180)
-                    else:
-                        deadline=start_mono+max(3600,1800*len(request['sources']))
-                        cap_deadline=deadline
-                    session_synced=False
-                    while process.poll() is None and not self.stop_event.wait(.2) and time.monotonic()<deadline:
-                        if not session_synced and request.get('orchestrator')=='opencode':
-                            sf=job/'runtime/session.json'
-                            if sf.is_file():
-                                try:
-                                    s_dead=json.loads(sf.read_text(encoding='utf-8')).get('deadline')
-                                    if isinstance(s_dead,(int,float)):
-                                        deadline=max(deadline,min(cap_deadline,time.monotonic()+max(0.0,s_dead-time.time())+180))
-                                        session_synced=True
-                                except (OSError,ValueError):
-                                    pass
+                    deadline=start_mono+runtime_s
+                    while process.poll() is None and not self.stop_event.wait(.2) and time.monotonic()<deadline and not (job/'cancel.requested').exists():
+                        pass
                     if process.poll() is None:
+                        cancelled = (job/'cancel.requested').exists()
                         if not self.stop_event.is_set() and not (job/'cancel.requested').exists():
                             try:
                                 (job/'cancel.requested').write_text('{"requested":true}',encoding='utf-8')
                             except OSError:
                                 pass
                         self.kill(process)
-                        if not self.stop_event.is_set() and (job/'host-baseline/manifest.json').is_file():
-                            from .runtime.host_baseline import publish
-                            outcome=publish(job,{'reason':'Job watchdog deadline expired'},['TIME_BUDGET_EXHAUSTED'])
-                            self.set(id,outcome['status'])
-                        else:
-                            self.set(id,'INTERRUPTED' if self.stop_event.is_set() else 'FAILED')
+                        self.set(id,'CANCELLED' if cancelled else ('INTERRUPTED' if self.stop_event.is_set() else 'FAILED'))
                     else:
                         try:result=json.loads((job/'result.json').read_text(encoding='utf-8'))
                         except (OSError,ValueError):result={'status':'FAILED'}
-                        if (job/'host-baseline/manifest.json').is_file() and result.get('status')!='CANCELLED':
-                            selection=job/'runtime/delivery-selection.json'
-                            if not selection.is_file() or json.loads(selection.read_text(encoding='utf-8')).get('result_sha256')!=digest(job/'result.json'):
-                                from .runtime.host_baseline import publish
-                                result=publish(job,{'reason':'Worker exited before selecting a verified delivery'},['WORKER_INTERRUPTED'])
                         self.set(id,result['status'] if result.get('status') in TERMINAL else 'FAILED')
             except Exception as exc:
                 import traceback
@@ -192,24 +157,6 @@ class Queue:
         for name in ('progress','result'):
             file=self.root/id/(name+'.json')
             if file.exists():result[name]=json.loads(file.read_text(encoding='utf-8'))
-        runtime=self.root/id/'runtime/state.json'
-        if runtime.exists():
-            state=json.loads(runtime.read_text('utf8'))
-            committed=[]
-            for page in state['pages']:
-                scene=Path(page['scene']) if page else None
-                if scene and scene.resolve().is_relative_to(self.root/id) and scene.exists():
-                    committed.append(sorted(json.loads(scene.read_text('utf8')).get('selected',{})))
-                else:committed.append([])
-            result['runtime']={'version':state['version'],'candidates':len(state['candidates']),
-                'candidate_states':{name:sum(c['status']==name for c in state['candidates'].values())
-                                    for name in sorted({c['status'] for c in state['candidates'].values()})},
-                'committed_objects':committed,'recall':None,
-                'visual_qa':state.get('visual_review',{}).get('status','UNKNOWN')}
-            if state.get('host_evidence'):
-                result['runtime']['host_evidence']={k:{name:v for name,v in rec.items() if name!='blocks'}
-                                                    for k,rec in state['host_evidence'].items()}
-                result['runtime']['baseline_frozen']=(self.root/id/'host-baseline/manifest.json').is_file()
         return result
 
 
@@ -304,7 +251,7 @@ def create_app(root=None, token=None, run_worker=True):
     def office_auth(authorization: str=Header(default='')):
         worker_token=os.environ.get('IMAGE2PPT_OFFICE_WORKER_TOKEN','')
         if len(worker_token)<24 or not hmac.compare_digest(authorization,'Bearer '+worker_token):raise HTTPException(401)
-    from .runtime.office_bridge import OfficeQueue
+    from .office_queue import OfficeQueue
     office_queue=OfficeQueue(root)
     @app.post('/api/v1/office/claim',dependencies=[Depends(office_auth)])
     def office_claim(x_image2ppt_worker_binding:str=Header(default='')):
@@ -398,8 +345,8 @@ def create_app(root=None, token=None, run_worker=True):
         return {'configured': True, 'storage': 'process_memory'}
     @app.post('/api/jobs',status_code=202,dependencies=[Depends(auth)])
     @app.post('/api/v1/jobs',status_code=202,dependencies=[Depends(auth)])
-    def submit(request:Request,files:list[UploadFile]=File(...),object_extraction:str='default',pipeline_mode:str='parallel_review',
-               orchestrator:str='pipeline',goal:str='Restore these images as an editable PPTX.',fresh_perception:bool=True,
+    def submit(request:Request,files:list[UploadFile]=File(...),object_extraction:str='default',pipeline_mode:str='native_synthesis',
+               orchestrator:str='native_synthesis',goal:str='Restore these images as an editable PPTX.',fresh_perception:bool=True,
                native_variant:str='combined',baseline_only:bool=False,experiment_profile:str|None=None,agent_steps:int|None=None,runtime_seconds:int|None=None,candidate_limit:int=4,model_calls:int=12,office_validations:int=60,tool_profile:str='all',agent_thinking:bool=False,agent_model:str|None=None,agent_provider:str|None=None,office_mode:str|None=None):
         from .experiment import PROFILES
         if office_mode is not None and office_mode not in ('local','remote'):
@@ -418,30 +365,22 @@ def create_app(root=None, token=None, run_worker=True):
         agent_steps = agent_steps if agent_steps is not None else (192 if experiment_profile else 64)
         runtime_seconds = runtime_seconds if runtime_seconds is not None else (10800 if experiment_profile else 7200)
         if agent_model is not None and ('..' in agent_model or not re.fullmatch(r'[A-Za-z0-9._:-]{1,40}(?:/[A-Za-z0-9._:-]{1,60})?',agent_model)):raise HTTPException(422,'模型标识格式无效')
-        if request.url.path=='/api/v1/jobs' and orchestrator=='pipeline':orchestrator='opencode'
-        if os.environ.get('IMAGE2PPT_DEFAULT_ORCHESTRATOR')=='opencode' and orchestrator=='pipeline':orchestrator='opencode'
-        if orchestrator not in ('pipeline','opencode','native_synthesis'):raise HTTPException(422,'未知执行器')
+        if orchestrator == 'opencode':
+            orchestrator = 'native_synthesis'
+        if orchestrator != 'native_synthesis':
+            raise HTTPException(422, 'Unknown execution engine')
         if tool_profile not in ('all','basic','planner'):raise HTTPException(422,'未知工具目录')
         from .job_dispatch import strategy,mode
         try:object_route=strategy(object_extraction);selected_mode=mode(pipeline_mode)
         except ValueError:raise HTTPException(422,'未知对象提取模式') from None
-        max_pages=32 if orchestrator=='opencode' else 12
+        max_pages=32
         if not 1<=len(files)<=max_pages:raise HTTPException(422,f'请上传 1–{max_pages} 张图片')
-        if not (1<=agent_steps<=(192 if orchestrator=='opencode' else 128) and 60<=runtime_seconds<=21600 and 1<=candidate_limit<=12
+        if not (1<=agent_steps<=192 and 60<=runtime_seconds<=21600 and 1<=candidate_limit<=12
                 and 0<=model_calls<=200 and 1<=office_validations<=200):raise HTTPException(422,'执行预算超出支持范围')
         cfg = runtime_store.config()
         selected_provider = agent_provider or cfg.models.agent.provider
         profile = cfg.providers[selected_provider]
         selected_model = agent_model or (cfg.models.agent.model if selected_provider == cfg.models.agent.provider else '') or profile.default_model
-        if orchestrator == 'pipeline' and not profile.raw_keys():
-            # Retain the legacy launcher credential fallback for existing deployments.
-            from .pipeline import settings
-            try:
-                settings()
-            except (RuntimeError, OSError):
-                raise HTTPException(503, 'Model credentials unavailable') from None
-            if not cfg.providers['opencode_go'].raw_keys():
-                raise HTTPException(503, 'Review credentials unavailable')
         selected_base = profile.base_url
         if selected_provider == 'custom' and not selected_base:
             raise HTTPException(422, '无效或不安全的 Base URL')
@@ -484,9 +423,9 @@ def create_app(root=None, token=None, run_worker=True):
                                      'agent_base_url':selected_base,
                                      'agent_model':selected_model,
                                      'object_extraction':object_route,'pipeline_mode':selected_mode,'original_inputs':original_refs,
-                                     'orchestrator':orchestrator,'host_stage0':orchestrator=='opencode','baseline_only':baseline_only,'native_variant':native_variant,
-                                     'visual_review_backend':'opencode' if orchestrator=='opencode' else 'go',
-                                     'goal':goal,'fresh_perception':fresh_perception,'candidate_engine':'r12-regional' if orchestrator=='opencode' else 'off',
+                                     'orchestrator':orchestrator,'host_stage0':False,'baseline_only':baseline_only,'native_variant':native_variant,
+                                     'visual_review_backend':'native_synthesis',
+                                     'goal':goal,'fresh_perception':fresh_perception,'candidate_engine':'native_synthesis',
                                      'agent_steps':agent_steps,'runtime_seconds':runtime_seconds,
                                      'tool_profile':tool_profile, **({'experiment_profile':experiment_profile} if experiment_profile else {}),
                                      **({'office_mode':office_mode} if office_mode else {}),
@@ -509,17 +448,11 @@ def create_app(root=None, token=None, run_worker=True):
         async def stream():
             cursor=max(0,after)
             while not await request.is_disconnected():
-                file=root/id/'runtime/runtime.sqlite'
-                rows=[]
-                if file.exists():
-                    with sqlite3.connect(file,timeout=10) as db:
-                        rows=db.execute('SELECT id,payload FROM events WHERE id>? ORDER BY id LIMIT 100',(cursor,)).fetchall()
-                for cursor,payload in rows:yield f'id: {cursor}\ndata: {payload}\n\n'
                 current=queue.status(id)
                 if current['status'] in TERMINAL:
                     yield 'event: complete\ndata: '+json.dumps(current,ensure_ascii=False)+'\n\n'
                     break
-                if not rows:yield ': heartbeat\n\n'
+                yield ': heartbeat\n\n'
                 await asyncio.sleep(1)
         return StreamingResponse(stream(),media_type='text/event-stream')
     @app.post('/api/v1/jobs/{id}/cancel',dependencies=[Depends(auth)])
@@ -539,12 +472,6 @@ def create_app(root=None, token=None, run_worker=True):
     def artifact(id:str,name:str):
         status=queue.status(id)
         if status['status'] not in ('SUCCEEDED','REVIEW_REQUIRED'):raise HTTPException(409,'该任务尚无可交付文件')
-        if status.get('result',{}).get('pipeline_mode','').startswith('parallel_') and status.get('result',{}).get('visual_review_backend')!='opencode':
-            from .parallel_store import Store
-            try:
-                committed=Store(root/id/'state').committed()
-                if committed is None or committed['result']!=status['result']:raise ValueError()
-            except (ValueError,OSError):raise HTTPException(409,'可交付版本校验失败') from None
         manifest=status.get('result',{}).get('artifacts',{})
         if name not in manifest or Path(name).name!=name:raise HTTPException(404)
         path=root/id/'delivery'/name

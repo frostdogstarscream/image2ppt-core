@@ -1,4 +1,4 @@
-﻿"""Worker source normalization preserves alpha, color mode and geometry."""
+"""Worker source normalization preserves alpha, color mode and geometry."""
 from pathlib import Path
 import sys
 import numpy as np

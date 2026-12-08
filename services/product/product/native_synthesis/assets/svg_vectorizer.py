@@ -8,7 +8,7 @@ import os
 import xml.etree.ElementTree as ET
 import numpy as np
 from PIL import Image
-from ...recovery.unlimited_svg_adapter import UnlimitedSvgClient, default_unlimited_svg_url
+from ...adapters.unlimited_svg_adapter import UnlimitedSvgClient, default_unlimited_svg_url
 
 NUM = r'[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?'
 SVG = 'http://www.w3.org/2000/svg'

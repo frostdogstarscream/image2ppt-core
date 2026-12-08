@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / 'services/product'))
 
 import httpx
 from product import scorecard
-from product.runtime.client import load_profile
+from product.service_profile import load_profile
 
 INPUT_DIR = ROOT / 'outputs/benchmark-ai-workbench-8p/inputs'
 BASELINE_08 = ROOT / 'outputs/e2e-hy4-flash-free-08-a441b7fb/scorecard.json'
@@ -279,12 +279,12 @@ def _ensure_bridge(profile: dict):
         # Ensure a PowerPoint office_bridge worker is connected to tunnel without duplicating existing ones
         if not _office_bridge_running(profile['url']):
             env = os.environ.copy()
-            env['PYTHONPATH'] = f"{ROOT / 'services/product'};{ROOT / 'ppt-rebuild/src'}"
+            env['PYTHONPATH'] = str(ROOT / 'services/product')
             env['IMAGE2PPT_OFFICE_WORKER_TOKEN'] = profile['office_token']
             office_root = ROOT / '.build/office-worker'
             office_root.mkdir(parents=True, exist_ok=True)
             worker_p = subprocess.Popen(
-                [sys.executable, '-m', 'product.runtime.office_bridge', '--url', profile['url'], '--root', str(office_root)],
+                [sys.executable, '-m', 'product.office_queue', '--url', profile['url'], '--root', str(office_root)],
                 env=env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,

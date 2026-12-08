@@ -589,11 +589,11 @@ def test_photo_rim_white_icon_extracts_before_photo_and_preserves_provenance(tmp
     by_id = {a['id']: a for a in assets}
     assert 'v_icon_1' in by_id
     assert 'v_ghost' not in by_id
-    # Photo label stripped misread '盘 ' and retained provenance
+    # CJK source characters remain intact even when an icon overlaps the label.
     tns = {t['id']: t for t in measured['text_nodes']}
-    assert tns['tb_ph']['text'] == '楚汉文化'
+    assert tns['tb_ph']['text'] == '盘 楚汉文化'
     assert tns['tb_ph']['source_text'] == '盘 楚汉文化'
-    assert 'photo_icon_glyph_strip' in tns['tb_ph'].get('text_override_reason', '')
+    assert 'photo_icon_glyph_strip' not in tns['tb_ph'].get('text_override_reason', '')
 
     src_p = Path(tmp_path) / 'src_rim.png'
     Image.fromarray(src).save(src_p)
@@ -612,7 +612,7 @@ def test_photo_rim_white_icon_extracts_before_photo_and_preserves_provenance(tmp
     ir_by_id = {n['id']: n for n in ir['nodes']}
     assert ('v_icon_1' in ir_by_id or 'svec-v_icon_1' in ir_by_id)
     assert 'v_ghost' not in ir_by_id and 'svec-v_ghost' not in ir_by_id
-    assert ir_by_id['tb_ph']['text'] == '楚汉文化'
+    assert ir_by_id['tb_ph']['text'] == '盘 楚汉文化'
 
 
 def test_hue_preserving_hls_shift_and_adaptive_opacity_without_hardcoded_blues():
@@ -813,13 +813,13 @@ def test_subcard_thin_line_icon_beyond_left_wall_preserved(tmp_path: Path):
     assert sc1_after.bbox[0] < ic['bbox'][0]
 
 
-def test_circle_badge_bad_cutout_falls_back_to_solid_badge(tmp_path: Path):
-    """When sphere icon extraction yields no crisp foreground, fall back to solid-interior badge and drop circle shape."""
+def test_circle_badge_without_glyph_stays_native(tmp_path: Path):
+    """A large flat badge without a glyph keeps its editable native ellipse."""
     h, w = 220, 220
     canvas = np.full((h, w, 3), (242, 248, 255), dtype=np.uint8)
     img = Image.fromarray(canvas)
     dr = ImageDraw.Draw(img)
-    # Pale flat sphere (too pale for vivid separation & no white glyph) -> triggers clean solid-badge fallback
+    # Pale flat sphere contains no icon pixels to extract.
     dr.ellipse([60, 60, 150, 150], fill=(215, 224, 236), outline=(255, 255, 255), width=2)
     src = np.array(img, dtype=np.uint8)
 
@@ -839,18 +839,13 @@ def test_circle_badge_bad_cutout_falls_back_to_solid_badge(tmp_path: Path):
         src, measured['blueprint'], measured['parent_of'], measured['shape_styles'], [], tmp_path,
         use_matting=False, measured=measured,
     )
-    assert len(assets) == 1
-    assert 'fallback' in assets[0]['description'].lower()
-    rgba = np.array(Image.open(tmp_path / assets[0]['path']).convert('RGBA'))
-    cy_p, cx_p = rgba.shape[0] // 2, rgba.shape[1] // 2
-    assert int(rgba[cy_p - 10:cy_p + 10, cx_p - 10:cx_p + 10, 3].min()) == 255
-    # Strict immutability: measured['blueprint'] & shape_styles are NOT mutated in place;
-    # suppression is recorded in AssetBundle and honored by Stage 6 synthesize_slide_ir!
+    assert assets == []
+    # Empty foreground must not replace the native shape with a redundant raster.
     assert measured['blueprint'].model_dump() == bp_before.model_dump()
     assert measured['shape_styles'] == styles_before
     assert any(s.id == 'cb_bad' for s in measured['blueprint'].shapes)
-    assert 'cb_bad' in meta['asset_bundle'].suppressed_shape_ids
-    assert 'cb_bad' in measured['_asset_bundle'].suppressed_shape_ids
+    assert 'cb_bad' not in meta['asset_bundle'].suppressed_shape_ids
+    assert 'cb_bad' not in measured['_asset_bundle'].suppressed_shape_ids
 
     src_p = tmp_path / 'src_cb_bad.png'
     img.save(src_p)
@@ -866,8 +861,8 @@ def test_circle_badge_bad_cutout_falls_back_to_solid_badge(tmp_path: Path):
         asset_bundle=meta['asset_bundle'],
         out_dir=tmp_path,
     )
-    assert all(n['id'] != 'cb_bad' for n in ir['nodes'])
-    assert any(n['id'] == 'ic_bad' and n['type'] == 'image' for n in ir['nodes'])
+    assert any(n['id'] == 'cb_bad' and n['type'] == 'shape' for n in ir['nodes'])
+    assert all(n['id'] != 'ic_bad' for n in ir['nodes'])
 
 
 def test_unpack_slide_zip_gbk_names_and_natural_sort(tmp_path: Path):
@@ -1310,7 +1305,7 @@ def test_v61_accent_bar_bloated_badge_snap_pad_alignment_and_wide_ocr_icon(tmp_p
     sh_pp = next(s for s in measured['blueprint'].shapes if s.id.startswith('sh_ppill_'))
     assert measured['shape_styles'][sh_pp.id]['fill'] == 'FFFFFF'
     assert any(a.id.startswith('va_ppill_ic_') for a in measured['blueprint'].visual_assets)
-    # 5. Wide OCR overlap icon extracts cleanly & glued '小' prefix stripped
+    # 5. Wide OCR overlap icon extracts cleanly without deleting a source CJK character.
     assets, _ = extract_visual_assets(
         src, measured['blueprint'], measured['parent_of'], measured['shape_styles'], ocr_lines, tmp_path,
         use_matting=False, measured=measured,
@@ -1319,7 +1314,7 @@ def test_v61_accent_bar_bloated_badge_snap_pad_alignment_and_wide_ocr_icon(tmp_p
     assert 'ic_ocr_ov' in by_a
     t_ph = next(t for t in measured['text_nodes'] if t['id'] == 't_ph_lbl')
     assert t_ph['color'] != 'FFFFFF'
-    assert t_ph['text'] == '语音问历史'
+    assert t_ph['text'] == '小语音问历史'
 
 
 def test_v62_col_header_split_dropdown_fit_and_cjk_pill_guards(tmp_path: Path):
@@ -1910,7 +1905,7 @@ def test_v7_regional_gate_patch_group_atomic_rollback(tmp_path: Path):
 
 
 def test_v8_clean_ocr_cjk_no_first_char_chop_and_glued_bars():
-    """(v8-1/2) Python 3 CJK `isalnum()` must NOT trigger 1st-char chop, while glued `'103'`/`'02 |'` bars decouple cleanly."""
+    """(v8-1/2) CJK and unconfirmed numeric prefixes remain intact; confirmed trailing `'103'`/`'02 |'` bars decouple cleanly."""
     from product.native_synthesis.cv_anchors import clean_ocr_lines
 
     h, w = 240, 720
@@ -1937,8 +1932,8 @@ def test_v8_clean_ocr_cjk_no_first_char_chop_and_glued_bars():
     by_id = {c.id: c for c in cleaned}
     assert by_id['l1'].text == '文旅运营'
     assert by_id['l1'].stripped_prefix is False
-    assert by_id['l2'].text == '03文旅'
-    assert by_id['l2'].stripped_prefix is True
+    assert by_id['l2'].text == '103文旅'
+    assert by_id['l2'].stripped_prefix is False
     assert by_id['l3'].text == '02'
     assert by_id['l3'].stripped_prefix is True
     assert any(sa.category_hint == 'divider_line' for sa in splits)
@@ -2097,12 +2092,12 @@ def test_v8_scorecard_occlusion_short_recall_and_live_asset_monotonicity(tmp_pat
         'text_nodes': [
             {
                 'id': 't_hidden', 'bbox': [110.0, 150.0, 90.0, 34.0], 'text': '家庭游',
-                'font': {'latin': 'Arial', 'ea': 'Microsoft YaHei', 'size_pt': 16.0},
+                'font': {'latin': 'Microsoft YaHei', 'ea': 'Microsoft YaHei', 'size_pt': 16.0},
                 'bold': False, 'color': '1F2937', 'align': 'left', 'wrap': False,
             },
             {
                 'id': 't_chop', 'bbox': [300.0, 150.0, 120.0, 34.0], 'text': '旅运营',
-                'font': {'latin': 'Arial', 'ea': 'Microsoft YaHei', 'size_pt': 16.0},
+                'font': {'latin': 'Microsoft YaHei', 'ea': 'Microsoft YaHei', 'size_pt': 16.0},
                 'bold': False, 'color': '1F2937', 'align': 'left', 'wrap': False,
             },
         ],
@@ -2388,6 +2383,3 @@ def test_v10_twozone_card_header_chart_excl_and_thin_accent_bar():
     assert min(hex_to_rgb(st['s_col']['fill'])) >= 230
     assert min(hex_to_rgb(st['s_chart']['fill'])) >= 245
     assert min(hex_to_rgb(next(t['color'] for t in m['text_nodes'] if t['id'] == 't_hdr'))) >= 240
-
-
-

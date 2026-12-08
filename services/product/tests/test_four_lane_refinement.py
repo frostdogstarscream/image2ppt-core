@@ -712,7 +712,6 @@ def test_domain_ocr_correction():
         assert _correct_domain_ocr(source) == source
 
 
-
 @pytest.mark.parametrize('locked', [False, True])
 def test_kpi_font_lock_and_paragraph_sync(locked):
     plan = NativeSlideBlueprint(shapes=[dict(id='a', role='card', bbox=[0, 0, 300, 200]), dict(id='b', role='card', bbox=[320, 0, 300, 200])])

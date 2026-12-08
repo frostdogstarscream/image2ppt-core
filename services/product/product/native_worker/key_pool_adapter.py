@@ -96,7 +96,7 @@ class KeyPool:
         raise RuntimeError(error or 'No model credentials available') from None
 
     def actor(self, role):
-        from ..runtime.provider import OpenAICompatReviewer
+        from ..vlm_provider import OpenAICompatReviewer
         pool = self
 
         class Actor(OpenAICompatReviewer):

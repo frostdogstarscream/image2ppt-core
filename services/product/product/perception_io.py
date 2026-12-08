@@ -1,5 +1,4 @@
 """Shared source, OCR and LayerD I/O without legacy object planning."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,10 +10,8 @@ import numpy as np
 from PIL import Image
 from .config import current_config
 from .materialize import digest, write
-from .parallel_store import key
+from .artifact_store import key
 from .resource_lease import lease
-from .repo_bootstrap import bootstrap
-bootstrap('ppt-rebuild/src')
 ROOT = Path(__file__).resolve().parents[3]
 OCR_LOCK = threading.Lock()
 
@@ -75,7 +72,7 @@ def local_ocr(snap,cache,model_manifest):
         r=config['models'][name]
         if digest(r['path'])!=r['sha256']:raise ValueError('offline OCR model missing or hash mismatch')
     identity=key({'source':snap['source_sha256'],'models':{n:r['sha256'] for n,r in config['models'].items()},
-                  'preprocess':'rapidocr-3.10.0-bgr/1','implementation':digest(ROOT/'ppt-rebuild/src/ocr_engine.py')})
+                  'preprocess':'rapidocr-3.10.0-bgr/1','implementation':digest(Path(__file__).parent/'adapters/ocr_engine.py')})
     file=Path(cache)/'ocr'/f'{identity}.json'
     with lease('ocr-'+identity,capacity=1):
         if file.exists():
@@ -84,12 +81,13 @@ def local_ocr(snap,cache,model_manifest):
             return result
         # One engine per process; separate processes protected by CPU capacity.
         with OCR_LOCK,lease('cpu'):
-            modulefile=ROOT/'ppt-rebuild/src/ocr_engine.py'
-            spec=importlib.util.spec_from_file_location('r10_local_ocr',modulefile)
-            module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
+            from .adapters import ocr_engine as module
             dirs={str(Path(r['path']).parent) for r in config['models'].values()}
             if len(dirs)!=1:raise ValueError('OCR models must share a verified directory')
-            module.MODELS=Path(next(iter(dirs)))
+            model_directory = Path(next(iter(dirs)))
+            if module.MODELS != model_directory:
+                module._ENGINE = None
+                module.MODELS = model_directory
             lines=module.detect(snap['path']);boxes=module.group_lines(lines)
             result=module.to_record(lines,boxes,snap['image_size'])
         result.update(source_sha256=snap['source_sha256'],identity=identity,model_manifest_sha256=digest(model_manifest))
@@ -97,7 +95,7 @@ def local_ocr(snap,cache,model_manifest):
 
 
 def layer_evidence(snap,cache,saved=None):
-    from layerd_loader import load_page
+    from .adapters.layerd_loader import load_page
     expected=os.environ.get('LAYERD_MODEL_BINDING')
     if not expected and (ROOT/'.runtime/parallel-services.json').is_file():
         cfg=json.loads((ROOT/'.runtime/parallel-services.json').read_text(encoding='utf-8')).get('layerd') or {}

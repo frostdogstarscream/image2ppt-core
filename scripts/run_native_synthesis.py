@@ -8,7 +8,6 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'services/product'))
-sys.path.insert(0, str(ROOT / 'services/planner/src'))
 sys.path.insert(0, str(ROOT / 'services/vision/src'))
 sys.path.insert(0, str(ROOT / 'services/windows'))
 

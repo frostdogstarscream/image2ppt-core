@@ -18,8 +18,8 @@ import httpx
 
 from .config import current_config, ServicesConfig
 from .materialize import digest, write
-from .parallel_config import ROOT
-from .parallel_store import key
+from .repo_paths import ROOT
+from .artifact_store import key
 
 WORKER = ROOT / 'services/layout/worker.py'
 # Labels whose content is usually pictorial or has intrinsic text that should

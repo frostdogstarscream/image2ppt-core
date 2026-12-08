@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from ..contracts import Shape
 from ..materialize import digest
-from ..recovery.vector_icons import try_vectorize_monochrome_icon
+from ..adapters.vector_icons import try_vectorize_monochrome_icon
 from .contracts import (
     AssetBundle, AssetPatch, CVAnchorPack, CleanedOCRLine,
     NativeShapeSpec, NativeSlideBlueprint, VisualAssetSpec,

@@ -29,7 +29,7 @@ from PIL import Image
 
 from .materialize import digest
 from .perception_io import rectangle
-from .parallel_config import ROOT
+from .repo_paths import ROOT
 from .resource_lease import lease
 
 WORKER = ROOT / 'services/matting/worker.py'
@@ -207,35 +207,3 @@ def unmix(crop: np.ndarray, backing: np.ndarray, alpha: np.ndarray, *, floor: fl
     rgba[..., :3] = np.clip(np.rint(fg), 0, 255).astype(np.uint8)
     rgba[..., 3] = np.clip(np.rint(a[..., 0] * 255), 0, 255).astype(np.uint8)
     return rgba
-
-
-def matte_candidate(obj, source: np.ndarray, protected: np.ndarray, surface=None, *, predictor=None):
-    """Return (full-canvas RGBA, metadata) or raise ValueError."""
-    from .object_unmix import backing_from_evidence
-    size = (source.shape[1], source.shape[0])
-    region = rectangle(obj.bbox, size, pad=PAD)
-    ys, xs = np.nonzero(region)
-    x, y = int(xs.min()), int(ys.min())
-    w, h = int(xs.max() - x + 1), int(ys.max() - y + 1)
-    excluded = protected.copy()
-    for e in obj.exclusions:
-        excluded |= rectangle(e.bbox, size)
-    backing, error, evidence = backing_from_evidence(source, [x, y, w, h], excluded, surface)
-    if not np.isfinite(error) or error > 6:
-        raise ValueError('matte backing uncertain')
-    crop = source[y:y + h, x:x + w]
-    alpha = (predictor or predict_alpha)(crop)
-    alpha[excluded[y:y + h, x:x + w]] = 0.0
-    rgba = unmix(crop, backing, alpha)
-    visible = rgba[..., 3] > 0
-    if not visible.any():
-        raise ValueError('empty matte')
-    if visible[:, [0, -1]].any() or visible[[0, -1]].any():
-        raise ValueError('matte touches crop boundary')
-    full = np.zeros((*source.shape[:2], 4), np.uint8)
-    full[y:y + h, x:x + w] = rgba
-    for part in obj.parts:
-        if not (rectangle(part.bbox, size) & (full[..., 3] > 0)).any():
-            raise ValueError('matte missing required part')
-    return full, {'method': 'rmbg2', 'scope': [x, y, w, h], 'ring_error': float(error),
-                  'background_evidence': evidence, 'independent_review_required': True}

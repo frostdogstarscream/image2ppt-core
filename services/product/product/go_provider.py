@@ -27,39 +27,21 @@ def load_profile(path):
     _profile.set(dict(api_key=result.stdout.decode('utf-8').strip(), base_url=profile['base_url'], model=profile['model']))
 
 
-class GoProvider:
-    def __init__(self, session):
-        self.key=_profile.get().get('api_key') or os.environ.get('OPENCODE_GO_API_KEY','')
-        if not self.key:raise RuntimeError('OpenCode Go key absent')
-        self.model=_profile.get().get('model') or os.environ.get('OPENCODE_GO_MODEL','deepseek-v4.1-flash')
-        self.base_url=_profile.get().get('base_url') or os.environ.get('OPENCODE_GO_BASE_URL','https://opencode.ai/inference/go/openai/v1')
-        if self.base_url!='https://opencode.ai/inference/go/openai/v1':raise ValueError('unsupported OpenCode Go endpoint')
-        self.session=str(uuid.uuid5(uuid.NAMESPACE_URL,str(session)))
 
-    def ask(self,system,context,images,contract):
-        from .model_protocol import PipelineError,image_part
-        text=json.dumps({**context,'output_schema':contract.model_json_schema()},ensure_ascii=False)
-        content=[{'type':'text','text':text},*[image_part(p) for p in images]] if images else text
-        body={'model':self.model,'messages':[{'role':'system','content':system},
-              {'role':'user','content':content}],
-              'temperature':0,'stream':False,'max_tokens':32768,'response_format':{'type':'json_object'},
-              'thinking':{'type':'disabled'}}
-        try:
-            response = gateway.request(self.base_url, json=body,
-                headers={'Authorization': 'Bearer ' + self.key, 'User-Agent': 'image2ppt-product/1.0',
-                         'x-opencode-session': self.session},
-                client_options={'proxy': os.environ.get('OPENCODE_GO_PROXY') or None,
-                                'timeout': httpx.Timeout(600, connect=20)})
-            if response.status_code!=200:raise PipelineError('opencode_http_'+str(response.status_code))
-            data=response.json();choice=data['choices'][0];content=choice['message']['content']
-            self.last_usage = data.get('usage')
-            self.reported_model = data.get('model')
-            if self.key in content:raise PipelineError('credential_echo_rejected')
-            if choice.get('finish_reason') not in ('stop',None):raise ValueError('OpenCode Go response truncated')
-            from image2ppt_planner.client import strip_code_fence
-            return json.loads(strip_code_fence(content))
-        except httpx.HTTPError as exc:
-            error=PipelineError('opencode_'+type(exc).__name__)
-            detail=str(exc)
-            error.transport_detail=detail[:500] if self.key not in detail else 'credential_redacted'
-        raise error
+class GoProvider:
+    """Compatibility client using the shared native VLM transport."""
+    def __init__(self, session):
+        from .vlm_provider import OpenAICompatReviewer
+        profile = _profile.get()
+        self.actor = OpenAICompatReviewer(
+            provider='opencode_go',
+            base_url=profile.get('base_url') or os.environ.get('OPENCODE_GO_BASE_URL', 'https://opencode.ai/inference/go/openai/v1'),
+            api_keys=[profile.get('api_key') or os.environ.get('OPENCODE_GO_API_KEY', '')],
+            model=profile.get('model') or os.environ.get('OPENCODE_GO_MODEL', 'deepseek-v4.1-flash'),
+            session=str(session))
+
+    def ask(self, system, context, images, contract):
+        result = self.actor.ask(system, context, images, contract)
+        self.last_usage = self.actor.last_usage
+        self.reported_model = self.actor.reported_model
+        return result

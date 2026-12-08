@@ -1,4 +1,5 @@
 """Package each skill flavor from its own maintained source."""
+import argparse
 import hashlib
 import json
 from datetime import datetime
@@ -15,11 +16,15 @@ variants = {
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "exports")
+    output_dir = parser.parse_args().output_dir.resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6]
     results = []
     for name, source in variants.items():
         files = skill_files(source)
-        archive = ROOT / "exports" / f"image2ppt-skill-{name}-{stamp}.zip"
+        archive = output_dir / f"image2ppt-skill-{name}-{stamp}.zip"
         payload = {}
         for relative in files:
             item = source / relative
@@ -37,7 +42,7 @@ def main():
                         "bytes": archive.stat().st_size,
                         "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
                         "verified": True})
-    report = ROOT / "exports" / f"image2ppt-skill-packaging-{stamp}.json"
+    report = output_dir / f"image2ppt-skill-packaging-{stamp}.json"
     report.write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"packages": results, "report": str(report)}, ensure_ascii=False, indent=2))
 

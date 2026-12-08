@@ -12,7 +12,7 @@ import math
 
 from pathlib import Path
 
-from ...parallel_office import _node_bleed_margin_px
+from ...office_metrics import _node_bleed_margin_px
 
 from ..contracts import AssetBundle, CropRefinementPatch, NativeSlideBlueprint, RefinementPatch
 

@@ -6,7 +6,7 @@ _lock = RLock()
 def bootstrap(*directories, prioritize=False):
     root = Path(__file__).resolve().parents[3]
     with _lock:
-        for directory in directories or ('services/planner/src', 'services/vision/src', 'services/windows'):
+        for directory in directories or ('services/vision/src', 'services/windows'):
             path = str(root / directory)
             if prioritize and path in sys.path:
                 sys.path.remove(path)

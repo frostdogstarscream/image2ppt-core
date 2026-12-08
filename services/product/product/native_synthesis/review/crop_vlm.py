@@ -20,11 +20,11 @@ from PIL import Image, ImageDraw, ImageFont
 
 from ...materialize import write
 
-from ...parallel_store import key
+from ...artifact_store import key
 
 import inspect
 
-from ...runtime.provider import vision_actor, format_vlm_error, has_vision_model
+from ...vlm_provider import vision_actor, format_vlm_error, has_vision_model
 
 from ..contracts import CVAnchorPack, CropRefinementPatch, FailingRegion, NativeSlideBlueprint, strip_hallucinated_pictographs
 

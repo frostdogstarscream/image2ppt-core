@@ -26,8 +26,8 @@ from ..fonts import font_manifest
 from ..materialize import digest, write
 from ..scorecard import read_office_text_layout
 from ..perception_io import layer_evidence, local_ocr, snapshot
-from ..parallel_config import ROOT
-from ..recovery.lama_adapter import LamaClient
+from ..repo_paths import ROOT
+from ..adapters.lama_adapter import LamaClient
 from . import asset_cutout as _asset_cutout_mod
 from . import clean_canvas as _clean_canvas_mod
 from .layerd_surface import build_text_free_plate, DeckIconVectorPool

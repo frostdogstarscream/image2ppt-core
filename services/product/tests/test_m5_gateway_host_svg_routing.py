@@ -23,7 +23,7 @@ from PIL import Image
 
 from product.model_gateway import ModelGateway
 from product.native_worker.key_pool_adapter import KeyPool
-from product.runtime.provider import vision_actor, OpenAICompatReviewer, configure_model
+from product.vlm_provider import vision_actor, OpenAICompatReviewer, configure_model
 from product import office_host, svg_ooxml
 
 ROOT = Path(__file__).parents[1] / 'product'
@@ -149,7 +149,7 @@ def test_svg_authority_idempotence_and_atomic_failure(tmp_path, monkeypatch):
 
 def test_app_import_is_lazy():
     code = "import sys; import product.app; assert 'product.parallel_pipeline' not in sys.modules; assert 'product.pipeline' not in sys.modules; assert not any(n.startswith('product.object_') for n in sys.modules)"
-    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+    result = subprocess.run([sys.executable, '-c', code], cwd=ROOT.parent, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 
 
@@ -167,7 +167,7 @@ def test_native_dispatch_and_default_api(tmp_path, monkeypatch):
                 headers={'Authorization': 'Bearer ' + 't' * 32}, files=[('files', ('page.png', payload.getvalue(), 'image/png'))])
             assert response.status_code == 202, response.text
             job = tmp_path / 'jobs' / response.json()['id']
-            assert json.loads((job / 'request.json').read_text())['orchestrator'] == engine
+            assert json.loads((job / 'request.json').read_text())['orchestrator'] == 'native_synthesis'
             if engine == 'native_synthesis':
                 calls = []
                 monkeypatch.setattr(pipeline, 'reconstruct_deck_native', lambda sources, output: calls.append(sources) or {})
@@ -195,7 +195,7 @@ def test_active_module_boundaries():
 
 def test_native_import_has_no_legacy_dependencies():
     code = "import sys; import product.native_synthesis; import product.native_worker.runner; assert 'product.pipeline' not in sys.modules; assert not any(n.startswith('product.object_') for n in sys.modules)"
-    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+    result = subprocess.run([sys.executable, '-c', code], cwd=ROOT.parent, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 
 
@@ -210,7 +210,7 @@ def test_configure_model_does_not_mutate_environment(monkeypatch):
 
 @pytest.mark.parametrize('provider', ['deepseek', 'opencode_go', 'openai', 'custom'])
 def test_missing_provider_key_cannot_inherit_planner_credentials(provider, monkeypatch):
-    from product.runtime import provider as runtime
+    from product import vlm_provider as runtime
     monkeypatch.setenv('PLANNER_API_KEY', 'fixture-unrelated-planner-credential')
     monkeypatch.setattr(runtime, 'inspect_agent_spec', lambda job: (provider, 'https://fixture.test', [], 'fixture'))
     before = dict(os.environ)

@@ -28,7 +28,7 @@ import cv2
 
 import numpy as np
 
-from ...parallel_office import _node_bleed_margin_px
+from ...office_metrics import _node_bleed_margin_px
 
 from ...scorecard import inspect_pptx
 
@@ -269,7 +269,7 @@ def evaluate_regional_gate(
             oid_list = [va.id] + ([f'svec-{va.id}'] if svec_node is not None else [])
             _emit_region(cur_bb, a_trigs, oid_list)
 
-    # 3. Object Bleed Windows (`parallel_office._node_bleed_margin_px`)
+    # 3. Object Bleed Windows (`office_metrics._node_bleed_margin_px`)
     high_obj_error_count = 0
     photo_boxes = [
         _clip_xywh(bundle_by_id[a.id]['bbox'] if a.id in bundle_by_id and bundle_by_id[a.id].get('bbox') else a.bbox, w, h)

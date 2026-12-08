@@ -1,5 +1,5 @@
 """Reuse the existing provider and durable call journal; structured JSON only."""
-from ..parallel_store import Store
+from ..artifact_store import Store
 from ..resource_lease import lease
 
 

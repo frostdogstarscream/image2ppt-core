@@ -26,4 +26,4 @@ from .planning.blueprint_vlm import _build_deterministic_fallback_blueprint
 from .planning.blueprint_vlm import extract_blueprint
 from .planning.sanitize_rules import _rescue_visual_surfaces
 from .planning.guide_render import BLUEPRINT_SYSTEM_PROMPT
-from ..runtime.provider import vision_actor
+from ..vlm_provider import vision_actor

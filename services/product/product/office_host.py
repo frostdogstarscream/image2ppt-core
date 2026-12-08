@@ -116,7 +116,7 @@ def render_pptx_slides_once(
             return rendered
         if backend == 'preview':
             raise RuntimeError('Compiler preview rendering selected')
-        from .parallel_office import inspect
+        from .office_metrics import inspect
         inspect(pptx_path, ir_paths, out_root, render_only=True)
         rendered = [out_root / f'page-{i:02d}-before.png' for i in range(1, len(ir_paths) + 1)]
         if all(p.is_file() for p in rendered):
@@ -217,3 +217,11 @@ def compile_pages(irs, output, pages):
         attach(artifacts['pptx'],irs)
     verify_package(artifacts['pptx'],pages)
     return artifacts
+
+
+def check_local(pptx, irs, directory, *, target_ids=None, actions=('delete', 'move-scale')):
+    """Inspect a portable Office packet using the current shared Office implementation."""
+    from .office_metrics import inspect
+    from .resource_lease import lease
+    with lease('office'):
+        return inspect(pptx, irs, directory, target_ids=target_ids, actions=actions)

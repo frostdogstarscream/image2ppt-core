@@ -1,3 +1,5 @@
+> Historical evidence only. Referenced Gen 0–6 sources are archived at `archive/pre-m7-legacy`; the active architecture is `services/product/NATIVE_SYNTHESIS.md`.
+
 # 宿主确定性基线与 Agent 增量的双页实测
 
 2026-11-18，测试源码为 `caa63169f668034da56aaa3a2cd55454253c4a00`。本次使用两张业务原图，经产品上传接口创建新任务。实验配置为 `combined`，Agent 为 OpenCode Go `hy4-flash-free`，预算为 180 分钟、192 步。两组共用一次宿主预计算和一份冻结的基线文件。评测副本分别在实际 PowerPoint 中执行相同的六项编辑，私有参考字段与操作答案只交给离线评测程序。

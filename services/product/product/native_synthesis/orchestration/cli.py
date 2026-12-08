@@ -9,7 +9,7 @@ import httpx
 
 from ...config import load_config, config_scope, redact_secrets, validate_provider_base_url
 from ...config.loader import ROOT
-from ...runtime.provider import SUPPORTED_PROVIDERS
+from ...vlm_provider import SUPPORTED_PROVIDERS
 from ..compiler_bridge import resolve_render_backend
 from ..pipeline import reconstruct_deck_native
 

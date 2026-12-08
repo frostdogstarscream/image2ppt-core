@@ -1,8 +1,8 @@
 """planning / blueprint_vlm implementation."""
 from __future__ import annotations
 from ...materialize import digest, write
-from ...parallel_store import key
-from ...runtime.provider import format_vlm_error
+from ...artifact_store import key
+from ...vlm_provider import format_vlm_error
 from ..contracts import BackgroundSpec, CVAnchorPack, NativeShapeSpec, NativeSlideBlueprint, TextBlockSpec, VisualAssetSpec, _unwrap_blueprint_dict
 from ..core.geometry import clip_box_preserve_size as _clip_box
 from ..core.geometry import inter_area as _inter_area

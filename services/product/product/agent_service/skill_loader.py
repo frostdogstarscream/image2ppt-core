@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 from ..materialize import digest
-from ..parallel_store import key
+from ..artifact_store import key
 
 FILES = ('SKILL.md', 'references/architecture.md', 'references/tool-catalog.md',
     'references/region-reconstruction.md', 'references/quality-and-editability.md',

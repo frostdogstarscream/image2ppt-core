@@ -11,7 +11,7 @@ from ...materialize import digest
 from ..cv_anchors import expand_logo_bbox_cc
 import math
 import numpy as np
-from ...recovery.vector_icons import try_vectorize_monochrome_icon
+from ...adapters.vector_icons import try_vectorize_monochrome_icon
 from .photo_clean import _clean_photo_overlays
 from .sphere_disc_icons import _container_inner_mask
 from .alpha_unmix import _ensure_min_rgba_canvas

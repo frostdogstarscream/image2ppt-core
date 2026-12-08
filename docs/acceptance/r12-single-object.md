@@ -1,3 +1,5 @@
+> Historical evidence only. Referenced Gen 0–6 sources are archived at `archive/pre-m7-legacy`; the active architecture is `services/product/NATIVE_SYNTHESIS.md`.
+
 # R12 单对象素材恢复验收
 
 开发基线为 `21caac6faf660b528eb647927eb32c0f4b05ca32`，分支为 `codex/r12-single-object-sam-repair`。机器可读收据见同目录 `r12-single-object.json`。

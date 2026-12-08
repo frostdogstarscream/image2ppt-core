@@ -9,7 +9,7 @@ import pytest
 from product.config import (Image2PPTConfig, config_scope, current_config, load_config,
     redact_secrets, resolve_role_spec, secret_fingerprint, validate_provider_base_url)
 from product.config import loader
-from product.runtime.provider import format_vlm_error, vision_actor, inspect_agent_spec
+from product.vlm_provider import format_vlm_error, vision_actor, inspect_agent_spec
 
 
 @pytest.fixture
@@ -342,7 +342,7 @@ def test_queue_passes_credentials_only_to_child(clean_config, monkeypatch, tmp_p
 @pytest.mark.parametrize('provider,prefix', [('openai', 'OPENAI'), ('dashscope', 'DASHSCOPE'),
     ('openrouter', 'OPENROUTER'), ('gemini_openai', 'GEMINI'), ('custom', 'CUSTOM_VLM')])
 def test_audit_p0_provider_credentials_and_workspace(clean_config, monkeypatch, tmp_path, provider, prefix):
-    from product.runtime import provider as runtime, runner
+    from product import vlm_provider as runtime
     from types import SimpleNamespace
     monkeypatch.setenv('MOMA_API_KEYS', 'moma-secret-one,moma-secret-two')
     monkeypatch.setenv(prefix + '_API_KEY', 'selected-provider-secret')
@@ -357,20 +357,11 @@ def test_audit_p0_provider_credentials_and_workspace(clean_config, monkeypatch, 
     assert actor.keys == ['selected-provider-secret']
     assert actor.base_url == 'https://selected.example/v1' and actor.model == 'model-test'
     assert dict(os.environ) == before
-    monkeypatch.setattr(runtime, 'configure_model', lambda job: (provider,
-        SimpleNamespace(base_url=actor.base_url, model=actor.model)))
-    workspace = runner.prepare_workspace(job)
-    config = json.loads((workspace / 'opencode.json').read_text(encoding='utf-8'))
-    profile = config['providers'][runtime.provider_id(provider)]
-    assert profile['env'] == [prefix + '_API_KEY', 'IMAGE2PPT_AGENT_API_KEY']
-    assert 'MOMA_API_KEY' not in profile['env']
-    assert profile['body'] == ({'enable_thinking': False} if provider == 'dashscope' else {})
-    assert runtime.provider_id(provider) == 'image2ppt-' + provider.replace('_', '-')
 
 
 def test_audit_p0_header_and_escaped_secret_redaction(clean_config, monkeypatch):
     from pydantic import SecretStr
-    from product.runtime.provider import all_secret_env_values
+    from product.vlm_provider import all_secret_env_values
     secret = 'header-secret-"quoted"-\\path'
     cfg = clean_config
     cfg.providers['openai'].headers = {'Authorization': secret}
@@ -423,19 +414,6 @@ def test_audit_p1_url_bypasses_rejected(url):
             validate_provider_base_url(url, allow_http=allow_http)
 
 
-def test_audit_p1_private_endpoints_require_opt_in(clean_config, monkeypatch):
-    for url in ('https://127.0.0.1', 'https://10.0.0.1', 'https://[::ffff:127.0.0.1]'):
-        with pytest.raises(ValueError):
-            validate_provider_base_url(url)
-        assert validate_provider_base_url(url, allow_http=True) == url
-    from product import pipeline
-    monkeypatch.setenv('PLANNER_API_KEY', 'local-private-key')
-    monkeypatch.setenv('PLANNER_BASE_URL', 'http://127.0.0.1:8080/v1')
-    clean_config.services.allow_http_custom_base_url = True
-    with config_scope(clean_config):
-        assert pipeline.settings().base_url == 'http://127.0.0.1:8080/v1'
-
-
 def test_audit_p1_nullable_worker_preserves_defaults(clean_config, monkeypatch, tmp_path):
     from product.native_worker.runner import Runner
     from product.native_worker.config import Config
@@ -454,40 +432,6 @@ def test_audit_p1_nullable_worker_preserves_defaults(clean_config, monkeypatch, 
         calls.append(kw) or {'ir_path': tmp_path / 'slide.json'})
     Runner(Config(token='test', work_root=tmp_path, render_backend='preview'))._reconstruct(tmp_path / 's.png', tmp_path, spec)
     assert calls[0]['use_matting'] is False
-
-
-def test_audit_p1_config_object_and_services(clean_config, monkeypatch, tmp_path):
-    from product import layout_evidence, object_stage, matting, tolerance_config
-    from product.native_synthesis import pipeline
-    cfg = clean_config
-    cfg.services.pp_doclayout.url = 'http://layout.example:1234'
-    cfg.services.pp_doclayout.enabled = False
-    cfg.services.layerd.enabled = False
-    cfg.services.rmbg_matting.model_dir = 'configured-model'
-    cfg.services.rmbg_matting.python_bin = 'configured-python'
-    cfg.services.rmbg_matting.pythonpath = 'configured-path'
-    cfg.services.rmbg_matting.enabled = False
-    tolerance = tmp_path / 'tolerance.json'
-    tolerance.write_text(json.dumps({'profile': 'audit-custom'}))
-    cfg.synthesis.fidelity_tolerance_path = str(tolerance)
-    monkeypatch.setenv('IMAGE2PPT_MATTING_MODEL', 'ambient-model')
-    monkeypatch.setenv('IMAGE2PPT_CONFIG', str(tmp_path / 'missing.json'))
-    monkeypatch.setattr(pipeline, 'load_config', lambda *a: pytest.fail('Config object was reloaded'))
-    def perception(*args, **kwargs):
-        assert current_config() is cfg
-        assert layout_evidence._config()['url'] == 'http://layout.example:1234'
-        assert not layout_evidence.available()
-        assert not matting.available()
-        assert matting._config()['model'] == 'configured-model'
-        assert matting._config()['python'] == 'configured-python'
-        assert matting._config()['python_path'] == 'configured-path'
-        assert tolerance_config.load_tolerance_config()['profile'] == 'audit-custom'
-        with pytest.raises(RuntimeError, match='layerd_disabled'):
-            object_stage.obtain_layers(tmp_path / 'source.png', tmp_path / 'layers')
-        raise RuntimeError('verified services')
-    monkeypatch.setattr(pipeline, '_prepare_page_perception', perception)
-    with pytest.raises(RuntimeError, match='verified services'):
-        pipeline.reconstruct_page_native(tmp_path / 'source.png', tmp_path, config=cfg)
 
 
 def test_audit_p1_web_blank_reset_and_external_daemon(clean_config, monkeypatch, tmp_path):
@@ -512,53 +456,6 @@ def test_audit_p1_web_blank_reset_and_external_daemon(clean_config, monkeypatch,
         assert client.get('/api/health', headers=headers).json()['opencode_runtime_configured'] is True
 
 
-@pytest.mark.parametrize('independent', [False, True])
-def test_audit_p1_pipeline_without_go_key(clean_config, monkeypatch, tmp_path, independent):
-    from product import parallel_pipeline, parallel_config, parallel_provider, fonts
-    from product.runtime import provider
-    from product.recovery import product_pipeline
-    monkeypatch.delenv('OPENCODE_GO_API_KEY', raising=False)
-    monkeypatch.setenv('IMAGE2PPT_PARALLEL_CACHE', str(tmp_path / 'cache'))
-    monkeypatch.setattr(parallel_config, 'configure', lambda: None)
-    monkeypatch.setattr(provider, 'has_independent_vlm_reviewer', lambda job: independent)
-    chosen = []
-    monkeypatch.setattr(provider, 'review_actor', lambda *a: chosen.append('independent') or ('openai', 'review-model', object()))
-    monkeypatch.setattr(product_pipeline, 'UnavailableReviewer', lambda: chosen.append('unavailable') or object())
-    monkeypatch.setattr(parallel_provider, 'Reviewer', lambda *a: pytest.fail('Go reviewer constructed without key'))
-    def stop(*args):
-        raise RuntimeError('reviewer selected')
-    monkeypatch.setattr(fonts, 'font_manifest', stop)
-    job = tmp_path / 'job'
-    job.mkdir()
-    (job / 'request.json').write_text(json.dumps({'sources': [], 'agent_inference_provider': 'openai'}))
-    with pytest.raises(RuntimeError, match='reviewer selected'):
-        parallel_pipeline.run(job, provider=object())
-    assert chosen == ['independent' if independent else 'unavailable']
-
-
-def test_audit_service_urls_reach_transports(clean_config, monkeypatch, tmp_path):
-    from product import object_stage, layout_evidence
-    cfg = clean_config
-    cfg.services.layerd.url = 'http://layerd.example:1234'
-    cfg.services.pp_doclayout.url = 'http://layout.example:2345'
-    monkeypatch.setenv('LAYERD_TOKEN_FILE', str(tmp_path / 'token'))
-    def run(args, **kwargs):
-        assert args[args.index('--url') + 1] == cfg.services.layerd.url
-        raise RuntimeError('transport checked')
-    monkeypatch.setattr(object_stage.subprocess, 'run', run)
-    class Response:
-        def raise_for_status(self): pass
-        def json(self): return {'status': 'checked'}
-    def post(url, **kwargs):
-        assert url == cfg.services.pp_doclayout.url + '/detect'
-        return Response()
-    monkeypatch.setattr(layout_evidence.httpx, 'post', post)
-    with config_scope(cfg):
-        with pytest.raises(RuntimeError, match='transport checked'):
-            object_stage.obtain_layers(tmp_path / 'source.png', tmp_path / 'layers')
-        assert layout_evidence._detect_http({'path': 'source.png'}, layout_evidence._config()) == {'status': 'checked'}
-
-
 def test_audit_short_header_secret_does_not_corrupt_config(clean_config):
     clean_config.providers['openai'].headers = {'X-Token': '1'}
     report = clean_config.redacted_dict()
@@ -567,88 +464,13 @@ def test_audit_short_header_secret_does_not_corrupt_config(clean_config):
 
 
 def test_audit_request_provider_does_not_inherit_other_model(clean_config, monkeypatch, tmp_path):
-    from product.runtime.provider import planning_actor
+    from product.vlm_provider import planning_actor
     monkeypatch.setenv('IMAGE2PPT_AGENT_PROVIDER', 'moma')
     monkeypatch.setenv('IMAGE2PPT_AGENT_MODEL', 'moma-model')
     monkeypatch.setenv('OPENAI_API_KEY', 'openai-private-key')
     (tmp_path / 'request.json').write_text(json.dumps({'agent_inference_provider': 'openai'}))
     actor = planning_actor(tmp_path)
     assert actor.model == 'gpt-4.1' and actor.keys == ['openai-private-key']
-
-
-@pytest.mark.parametrize('provider,model,expected', [
-    ('moma', 'qwen/qwen3.8-max', 'qwen/qwen3.8-max'),
-    ('deepseek', 'deepseek-v4.1-flash', 'deepseek-flash'),
-    ('opencode_go', 'hunyuan4-flash-free', 'hy4-flash-free')])
-def test_round2_web_request_preserves_legacy_actor(clean_config, monkeypatch, tmp_path, provider, model, expected):
-    from product.runtime import provider as runtime
-    from product.parallel_provider import Planner
-    # Legacy configure_model writes PLANNER variables; keep those writes local
-    # to this test as well as restoring the ordinary monkeypatched values.
-    monkeypatch.setattr(os, 'environ', dict(os.environ))
-    for name in ('MOMA_API_KEY', 'MOMA_API_KEYS', 'MOMA_API_KEY_BACKUP', 'MOMA_API_KEY_2', 'IMAGE2PPT_AGENT_API_KEY'):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv('IMAGE2PPT_AGENT_PROVIDER', provider)
-    monkeypatch.setenv('PLANNER_BASE_URL', 'https://moma.cmecloud.cn/v1')
-    monkeypatch.setenv('PLANNER_API_KEY', 'legacy-key')
-    monkeypatch.setenv('DEEPSEEK_API_KEY', 'deepseek-key')
-    monkeypatch.setenv('OPENCODE_GO_API_KEY', 'go-key')
-    base = 'https://moma.cmecloud.cn/v1' if provider == 'moma' else 'https://override.example/v1'
-    request = {'agent_inference_provider': provider, 'agent_model': model, 'agent_base_url': base}
-    (tmp_path / 'request.json').write_text(json.dumps(request))
-    assert runtime._configured_spec('agent', tmp_path) is None
-    assert runtime.inspect_agent_spec(tmp_path)[1::2] == (base, expected)
-    actor = runtime.planning_actor(tmp_path)
-    assert actor.model == expected
-    if provider == 'moma':
-        assert isinstance(actor, Planner) and actor.cfg.api_key == 'legacy-key'
-        assert actor.cfg.base_url == base
-    else:
-        assert actor.base_url == base
-        if provider == 'opencode_go':
-            assert type(actor).__name__ == 'GoAgentPlanner'
-    request['agent_base_url'] = 'https://169.254.169.254/v1'
-    (tmp_path / 'request.json').write_text(json.dumps(request))
-    with pytest.raises(ValueError):
-        runtime.inspect_agent_spec(tmp_path)
-
-
-@pytest.mark.parametrize('provider,body', [('deepseek', {'thinking': {'type': 'enabled'}}),
-    ('opencode_go', {'thinking': {'type': 'enabled'}}), ('moma', {'enable_thinking': True}), ('openai', {})])
-def test_round2_thinking_flag_respects_protocol(clean_config, monkeypatch, tmp_path, provider, body):
-    from types import SimpleNamespace
-    from product.runtime import provider as runtime, runner
-    (tmp_path / 'request.json').write_text(json.dumps({'agent_thinking': True}))
-    monkeypatch.setattr(runtime, 'configure_model', lambda job: (provider,
-        SimpleNamespace(base_url='https://provider.example/v1', model='test-model')))
-    workspace = runner.prepare_workspace(tmp_path)
-    configured = json.loads((workspace / 'opencode.json').read_text(encoding='utf-8'))
-    assert configured['providers'][runtime.provider_id(provider)]['body'] == body
-
-
-@pytest.mark.parametrize('provider,prefix', [('openai', 'OPENAI'), ('gemini_openai', 'GEMINI'), ('custom', 'CUSTOM_VLM')])
-def test_round2_parallel_pipeline_uses_configured_actor(clean_config, monkeypatch, tmp_path, provider, prefix):
-    from product import parallel_pipeline, parallel_config, parallel_provider
-    from product.runtime import provider as runtime
-    monkeypatch.setenv(prefix + '_API_KEYS', 'new-key-one,new-key-two')
-    monkeypatch.setenv(prefix + '_BASE_URL', 'https://provider.example/v1')
-    monkeypatch.delenv('IMAGE2PPT_AGENT_API_KEY', raising=False)
-    monkeypatch.setenv('IMAGE2PPT_AGENT_PROVIDER', provider)
-    monkeypatch.setenv('IMAGE2PPT_PARALLEL_CACHE', str(tmp_path / 'cache'))
-    monkeypatch.setattr(parallel_config, 'configure', lambda: None)
-    monkeypatch.setattr(parallel_provider, 'Planner', lambda *a: pytest.fail('Legacy planner selected'))
-    original = runtime.planning_actor
-    def inspect(job):
-        actor = original(job)
-        assert actor.provider == provider and actor.thinking_mode == 'none'
-        assert actor.keys == ['new-key-one', 'new-key-two']
-        raise RuntimeError('correct actor selected')
-    monkeypatch.setattr(runtime, 'planning_actor', inspect)
-    job = tmp_path / 'job'
-    job.mkdir()
-    (job / 'request.json').write_text(json.dumps({'sources': [], 'agent_inference_provider': provider}))
-    with pytest.raises(RuntimeError, match='correct actor selected'):
-        parallel_pipeline.run(job)
 
 
 def test_round2_worker_review_default_and_overrides(clean_config, monkeypatch, tmp_path):

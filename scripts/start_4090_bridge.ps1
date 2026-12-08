@@ -53,7 +53,7 @@ if (($statusOut -match 'api=0') -and $BootRemoteIfStopped) {
         $env:_I2P_TMP_AGENT_KEY = $plainKey
         $bootScript = @"
 import json, os, subprocess
-from product.runtime.client import load_profile
+from product.service_profile import load_profile
 prof = load_profile(r'$ProfilePath')
 payload = {
     'business_token': prof['business_token'],
@@ -71,7 +71,7 @@ else:
     payload['agent_model'] = '$AgentModel'
 res = subprocess.run(
     ['ssh', '-o', 'BatchMode=yes', '-b', '$BindAddress', '-i', '$IdentityFile', '$RemoteUser@$RemoteHost',
-     r'F:\i2oc\venv\Scripts\python.exe', r'F:\i2oc\app\services\product\product\runtime\windows_host.py', '--root', r'F:\i2oc'],
+     r'F:\i2oc\venv\Scripts\python.exe', r'F:\i2oc\app\services\product\product\service_host.py', '--root', r'F:\i2oc'],
     input=json.dumps(payload), text=True, capture_output=True, check=True
 )
 print(res.stdout.strip())
@@ -108,12 +108,12 @@ if (-not $workerRunning) {
     $workerLauncher = @"
 import os, subprocess, sys
 sys.path.insert(0, r'$RepoRoot\services\product')
-from product.runtime.client import load_profile
+from product.service_profile import load_profile
 prof = load_profile(r'$ProfilePath')
 env = os.environ.copy()
 env['PYTHONPATH'] = r'$RepoRoot\services\product'
 env['IMAGE2PPT_OFFICE_WORKER_TOKEN'] = prof['office_token']
-p = subprocess.Popen([sys.executable, '-m', 'product.runtime.office_bridge', '--url', 'http://127.0.0.1:$LocalTunnelPort', '--root', r'$OfficeRoot'], env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+p = subprocess.Popen([sys.executable, '-m', 'product.office_queue', '--url', 'http://127.0.0.1:$LocalTunnelPort', '--root', r'$OfficeRoot'], env=env, creationflags=subprocess.CREATE_NO_WINDOW)
 print('Started office_bridge PID=' + str(p.pid))
 "@
     $workerLauncher | python -

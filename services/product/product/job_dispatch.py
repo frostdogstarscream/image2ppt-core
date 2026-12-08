@@ -4,10 +4,10 @@ import sys
 from pathlib import Path
 from .materialize import write, digest
 
-def mode(value='parallel_review'):
-    if value not in ('parallel_review','parallel_shadow','parallel_auto'):raise ValueError('serial and unknown modes are not supported')
-    if value=='parallel_auto':raise ValueError('parallel_auto release qualification has not passed')
-    return value
+def mode(value='native_synthesis'):
+    if value not in ('native_synthesis', 'parallel_review', 'parallel_shadow'):
+        raise ValueError('Unsupported execution mode')
+    return 'native_synthesis'
 
 
 def strategy(value='default'):
@@ -19,11 +19,8 @@ def strategy(value='default'):
 def run(job):
     job = Path(job)
     request = json.loads((job / 'request.json').read_text(encoding='utf-8'))
-    engine = request.get('orchestrator', 'pipeline')
-    if engine == 'opencode':
-        from .runtime.runner import run as run_agent
-        return run_agent(job)
-    if engine == 'native_synthesis':
+    engine = request.get('orchestrator', 'native_synthesis')
+    if engine in ('native_synthesis', 'opencode'):
         from .native_synthesis.pipeline import reconstruct_deck_native
         delivery = job / 'delivery'
         delivery.mkdir(exist_ok=True)
@@ -32,8 +29,7 @@ def run(job):
                       artifacts={p.name: digest(p) for p in delivery.iterdir() if p.is_file()})
         write(job / 'result.json', result)
         return result
-    from .parallel_pipeline import run as run_parallel
-    return run_parallel(job)
+    raise ValueError('Unsupported execution engine')
 
 if __name__ == '__main__':
     try:

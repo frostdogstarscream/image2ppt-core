@@ -154,10 +154,10 @@ def test_compact_label_keeps_the_observed_line_pitch_and_explicit_normal_weight(
 
 
 def test_display_title_can_exceed_72_points_when_the_source_ink_and_face_agree(monkeypatch):
-    from product import parallel_font_match
+    from product import font_match
 
     monkeypatch.setattr(
-        parallel_font_match, 'face', lambda path, index, size: ImageFont.load_default(size=size)
+        font_match, 'face', lambda path, index, size: ImageFont.load_default(size=size)
     )
     canvas = Image.new('RGB', (1600, 480), 'white')
     draw = ImageDraw.Draw(canvas)

@@ -12,8 +12,8 @@ import webbrowser
 from urllib.request import Request, urlopen
 
 def main():
-    from product.parallel_config import configure
-    configure()
+
+
     parser=argparse.ArgumentParser()
     parser.add_argument('--port',type=int,default=8765)
     parser.add_argument('--no-browser',action='store_true')
@@ -34,7 +34,7 @@ def main():
     token=os.environ.get('IMAGE2PPT_PRODUCT_TOKEN') or secrets.token_urlsafe(32)
     os.environ['IMAGE2PPT_PRODUCT_TOKEN']=token
     if args.background:
-        from product.pipeline import ROOT
+        from product.repo_paths import ROOT
         (ROOT/'outputs').mkdir(exist_ok=True)
         with (ROOT/'outputs/product-server.stdout.log').open('a',encoding='utf-8') as out, (ROOT/'outputs/product-server.stderr.log').open('a',encoding='utf-8') as err:
             process=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),'--no-browser','--port',str(args.port)],
