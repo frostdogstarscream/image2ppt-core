@@ -1,6 +1,7 @@
 """Host-selected Agent and independent reviewer inference credentials and endpoint configuration."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,8 +11,8 @@ import time
 
 import httpx
 from .config.redact import active_pool
-from .model_gateway import (AmbiguousTransportError, credential_scope, decode_completion, gateway,
-                            query_secrets, redact_transport, retry_delay)
+from .model_gateway import (AmbiguousTransportError, completion_url, credential_scope, decode_completion, gateway,
+                            extract_url_secrets, redact_transport, retry_delay)
 
 GO_BASE_URL = 'https://opencode.ai/inference/go/openai/v1'
 DEFAULT_GO_MODEL = 'hy4-flash-free'
@@ -149,6 +150,17 @@ def _configured_spec(role, job=None):
                 cfg.providers[selected].base_url = validate_provider_base_url(req_base,
                     allow_http=cfg.services.allow_http_custom_base_url)
     return resolve_role_spec(cfg, role)
+
+
+def review_cache_binding(actor):
+    base = getattr(actor, 'base_url', '')
+    endpoints = dict.fromkeys((base, *getattr(actor, 'review_endpoints', ())))
+    try:
+        return {'provider': getattr(actor, 'provider', ''), 'endpoints': [
+            hashlib.sha256(completion_url(url).encode('utf-8')).hexdigest()[:16] for url in endpoints if url]}
+    except ValueError:
+        pass
+    raise ValueError('Invalid review endpoint')
 
 
 def _configured_actor(spec, session):
@@ -293,7 +305,7 @@ class OpenAICompatReviewer:
 
     def _redact(self, text: str) -> str:
         secrets = (*self.keys, *self.extra_headers.values())
-        with credential_scope({}, (*secrets, *query_secrets(self.base_url))):
+        with credential_scope({}, (*secrets, *extract_url_secrets(self.base_url))):
             return redact_transport(redact_secrets(text, secrets))
 
     def _post(self, body: dict) -> dict:

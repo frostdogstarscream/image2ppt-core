@@ -8,7 +8,7 @@ import time
 import io, hashlib, posixpath, zipfile, xml.etree.ElementTree as ET
 import numpy as np
 from PIL import Image
-from .materialize import digest,write
+from .materialize import digest, pptx_slide_count, write
 
 
 class OfficeValidationError(ValueError):
@@ -224,8 +224,11 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None,actions=('delete
     import pythoncom
     from pywintypes import com_error
     import win32com.client
-    pythoncom.CoInitialize()
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=False);pptx=Path(pptx).resolve();original=digest(pptx)
+    slide_count = pptx_slide_count(pptx)
+    if not slide_count or slide_count != len(irs):
+        raise ValueError('PPTX slide count does not match the supplied IR pages')
+    pythoncom.CoInitialize()
     requested_actions=tuple(actions) if actions is not None else ('delete','move-scale')
     if not requested_actions:
         requested_actions=('delete','move-scale')
@@ -367,6 +370,8 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None,actions=('delete
         pic_cache={}
         verify_pictures(pptx,irs,cache=pic_cache)
         deck=app.Presentations.Open(str(pptx),ReadOnly=True,Untitled=False,WithWindow=False)
+        if deck.Slides.Count != slide_count:
+            raise ValueError('Office slide count does not match the PPTX')
         pw=round(float(deck.PageSetup.SlideWidth)/.75);ph=round(float(deck.PageSetup.SlideHeight)/.75)
         sx=pw/float(deck.PageSetup.SlideWidth);sy=ph/float(deck.PageSetup.SlideHeight);inventory=[];before_arrays={};restore_maps={};margin_maps={}
         for i,file in enumerate(irs,1):
@@ -474,13 +479,13 @@ def inspect(pptx,irs,output,*,render_only=False,target_ids=None,actions=('delete
                 for action in requested_actions:
                     records.append(records_by_key[(name,action)])
         if digest(pptx)!=original:raise ValueError('Office modified original')
-        result={'status':'PASS_APP_AUTOMATED','pptx_sha256':original,'records':records,'human_acceptance':False,
+        result={'status':'PASS_APP_AUTOMATED','pptx_sha256':original,'slide_count':slide_count,'records':records,'human_acceptance':False,
                 'edit_checked':not render_only,'embedded_alpha_and_visible_rgb_checked':True,'powerpoint_version':app.Version}
         write(output/'report.json',result);return result
     except Exception as exc:
         write(output/'report.json',{'status':'FAIL_APP_AUTOMATED','failed_object_id':current_id,
               'reason':str(exc)[:400],'error_type':type(exc).__name__,'records':records,
-              'pptx_sha256':original,'human_acceptance':False})
+              'pptx_sha256':original,'slide_count':slide_count,'human_acceptance':False})
         raise OfficeValidationError(current_id,str(exc)) from None
     finally:
         if deck is not None:

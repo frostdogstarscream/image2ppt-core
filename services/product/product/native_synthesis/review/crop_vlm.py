@@ -25,7 +25,7 @@ from ...vlm_reservation import VlmReplayBlocked, cached_vlm_request
 
 import inspect
 
-from ...vlm_provider import vision_actor, format_vlm_error, has_vision_model
+from ...vlm_provider import vision_actor, format_vlm_error, has_vision_model, review_cache_binding
 
 from ..contracts import CVAnchorPack, CropRefinementPatch, FailingRegion, NativeSlideBlueprint, strip_hallucinated_pictographs
 
@@ -349,11 +349,13 @@ def request_crop_refinement_patches(
     actor = None
     actor_error = None
     model_tag = 'no_vision'
+    binding = {}
     try:
         if has_vision_model(job, role='crop_review'):
             factory = _legacy_ns.vision_actor
             actor = factory(job, role='crop_review') if 'role' in inspect.signature(factory).parameters else factory(job)
             model_tag = actor.model
+            binding = review_cache_binding(actor)
     except Exception as exc:
         actor_error = format_vlm_error(exc)
     src_hash = str(pack.source_sha256 if (pack and pack.source_sha256) else hashlib.sha256(src_rgb.tobytes()).hexdigest()[:16])
@@ -365,19 +367,21 @@ def request_crop_refinement_patches(
         'src_digest': src_hash,
         'render_digest': rnd_hash,
     }
-    ckey = key({'version': 'crop-review/v3', **request_inputs})
+    previous_inputs = {'version': 'crop-review/v3', **request_inputs}
+    legacy_name = f'crop-review-{key(previous_inputs)[:16]}.json'
+    ckey = key({**previous_inputs, **binding})
     reservation_key = key({'stage': 'crop-review', **request_inputs})
     receipt_file = cache_root / f'crop-review-{ckey[:16]}.json'
-    with cached_vlm_request(receipt_file, reservation_key) as dispatch:
+    with cached_vlm_request(receipt_file, reservation_key, legacy_names=(legacy_name,)) as dispatch:
         called = False
         try:
-            if receipt_file.is_file():
+            if actor_error is not None:
+                raise ValueError(actor_error)
+            if actor is not None and receipt_file.is_file():
                 saved = json.loads(receipt_file.read_text('utf-8'))
                 if saved.get('status') == 'READY':
                     return _unwrap_crop_refinement_patch(saved['patch']), {**saved, 'vlm_called': False}
 
-            if actor_error is not None:
-                raise ValueError(actor_error)
             if actor is None:
                 rec = {'status': 'SKIPPED_NO_VISION_MODEL', 'clusters': [c['cluster_id'] for c in cluster_contexts]}
                 write(receipt_file, rec)
@@ -419,6 +423,7 @@ def request_crop_refinement_patches(
         except Exception as exc:
             err = format_vlm_error(exc)
             rec = {'status': 'UNKNOWN_IN_FLIGHT' if getattr(exc, 'outcome_unknown', False) else 'FAILED',
+                   'request_hash': reservation_key,
                    'vlm_called': called and not isinstance(exc, VlmReplayBlocked), 'error': err, 'clusters': [c['cluster_id'] for c in cluster_contexts]}
             write(receipt_file, rec)
             return CropRefinementPatch(verdict='UNAVAILABLE', notes=[f'crop_review_error:{err}']), rec

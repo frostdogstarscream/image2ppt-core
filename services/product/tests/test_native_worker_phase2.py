@@ -402,7 +402,8 @@ def test_libreoffice_export_and_backend_resolution(tmp_path,monkeypatch):
     monkeypatch.setattr(bridge.shutil,'which',lambda name:'/usr/bin/soffice' if name=='soffice' else None)
     assert bridge.resolve_render_backend('libreoffice') == 'libreoffice'
     assert bridge.resolve_render_backend('preview') == 'preview'
-    (tmp_path / 'deck.pptx').write_bytes(b'fixture package')
+    from test_scorecard import build_pptx
+    build_pptx(tmp_path / 'deck.pptx', (160, 90), [], {})
     commands = []
     def run(command,**kwargs):
         commands.append(command)

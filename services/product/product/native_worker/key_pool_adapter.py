@@ -6,7 +6,7 @@ import json
 import time
 import httpx
 from ..model_gateway import (AmbiguousTransportError, credential_scope, decode_completion, gateway,
-                             query_secrets, redact_transport, retry_delay)
+                             extract_url_secrets, redact_transport, retry_delay)
 from ..config import redact_secrets
 
 from ..config.redact import active_pool
@@ -21,7 +21,7 @@ class KeyPool:
         self.secrets = [entry['apiKey'] for entries in self.keys.values() for entry in entries]
         bases = [self.config.get(role + 'BaseUrl', '') for role in self.keys]
         bases.extend(entry.get('baseUrl', '') for entries in self.keys.values() for entry in entries)
-        self.query_tokens = tuple(token for base in bases for token in query_secrets(base))
+        self.query_tokens = tuple(token for base in bases for token in extract_url_secrets(base))
         self.metrics = {}
         self.lock = RLock()
         self.client = client
@@ -120,7 +120,10 @@ class KeyPool:
                     content = ''.join(part if isinstance(part, str) else part.get('text', '') for part in content if isinstance(part, (str, dict)))
                 return {'data': data, 'content': content, 'finish_reason': choice.get('finish_reason')}
 
-        return Actor(provider=self.config.get(role + 'Provider', 'moma'),
+        actor = Actor(provider=self.config.get(role + 'Provider', 'moma'),
                      base_url=self.config.get(role + 'BaseUrl', ''),
                      api_keys=[entry['apiKey'] for entry in self.keys[role]],
                      model=self.config.get(role + 'Model', ''), session='native-worker')
+        actor.review_endpoints = tuple(dict.fromkeys(entry.get('baseUrl') or actor.base_url
+                                                     for entry in self.keys[role]))
+        return actor

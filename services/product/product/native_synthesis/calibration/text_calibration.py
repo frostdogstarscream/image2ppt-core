@@ -66,12 +66,14 @@ def _match_line(source, render, box, ink_color, frame, anchor, allow_scale):
     tx, ty = x - left, y - top
     template = cv2.morphologyEx(gray, operation, kernel)[ty : ty + height, tx : tx + width]
     strokes = np.count_nonzero(template > 35)
-    if strokes < max(8, round(55 * pixel_scale ** 2)) or strokes > 0.72 * template.size:
+    if strokes < max(1, round(55 * pixel_scale ** 2)) or strokes > 0.72 * template.size:
         return None
     drawn = cv2.cvtColor(render[top:bottom, left:right], cv2.COLOR_RGB2GRAY)
     drawn = cv2.morphologyEx(drawn, operation, kernel)
-    radius = min(max(4, round(18 * pixel_scale)), max(4, round(height * 0.55)), tx, ty, right - x - width, bottom - y - height)
-    if radius < 3:
+    min_radius = max(1, round(4 * pixel_scale))
+    radius = min(max(1, round(18 * pixel_scale)), max(min_radius, round(height * 0.55)),
+                 tx, ty, right - x - width, bottom - y - height)
+    if radius < max(1, round(3 * pixel_scale)):
         return None
     cx = frame[0] + anchor[0] * frame[2] - left
     cy = frame[1] + anchor[1] * frame[3] - top
@@ -85,7 +87,7 @@ def _match_line(source, render, box, ink_color, frame, anchor, allow_scale):
                 drawn, cv2.getRotationMatrix2D((cx, cy), 0, scale), (drawn.shape[1], drawn.shape[0])
             )
         )
-        r = radius if scale == 1 else min(radius, 8)
+        r = radius if scale == 1 else min(radius, max(1, round(8 * pixel_scale)))
         window = aligned[ty - r : ty + height + r, tx - r : tx + width + r]
         scores = cv2.matchTemplate(window, template, cv2.TM_CCORR_NORMED)
         _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
@@ -114,12 +116,14 @@ def _source_line_boxes(source, box, color, expected):
     alpha = ((crop - bg) * direction).sum(axis=2) / (norm * norm)
     residual = np.linalg.norm(crop - (bg + alpha[:, :, None] * direction), axis=2)
     ink = (alpha >= 0.43) & (residual < norm * 0.55)
-    occupied = (ink.sum(axis=1) >= max(2, int(w * 0.008))).astype(np.uint8)
-    occupied = cv2.morphologyEx(occupied[:, None], cv2.MORPH_CLOSE, np.ones((3, 1), np.uint8))[:, 0]
+    scale = canvas_scale(source.shape[1], source.shape[0])
+    occupied = (ink.sum(axis=1) >= max(1, round(2 * scale), int(w * 0.008))).astype(np.uint8)
+    kernel = np.ones((max(1, round(3 * scale) | 1), 1), np.uint8)
+    occupied = cv2.morphologyEx(occupied[:, None], cv2.MORPH_CLOSE, kernel)[:, 0]
     bands = np.flatnonzero(np.diff(np.r_[False, occupied > 0, False])).reshape(-1, 2)
     boxes = []
     for start, stop in bands:
-        if stop - start < 6:
+        if stop - start < max(2, round(6 * scale)):
             continue
         columns = np.flatnonzero(ink[start:stop].any(axis=0))
         if len(columns):
@@ -138,6 +142,8 @@ def _paragraph_translation(source, rendered, boxes, office_rows, color):
     """Move a paragraph only when all row masks and actual pixels agree on the move."""
     shifts = []
     centers = []
+    canvas_h, canvas_w = source.shape[:2]
+    scale = canvas_scale(canvas_w, canvas_h)
     for reference, line in zip(boxes, office_rows, strict=True):
         visible = _source_line_boxes(rendered, line, color, 1)
         if not visible:
@@ -148,16 +154,16 @@ def _paragraph_translation(source, rendered, boxes, office_rows, color):
             return None
         shifts.append((x - rx, y - ry))
         centers.append(x - rx + (width - rw) / 2)
-    if np.max(np.ptp(shifts, axis=0)) > 4:
+    if np.max(np.ptp(shifts, axis=0)) > 4 * scale:
         return None
     left_dx, dy = map(int, np.rint(np.median(shifts, axis=0)))
     center_dx = round(float(np.median(centers)))
-    if not 2 <= max(abs(left_dx), abs(dy)) <= 14:
+    if not 2 * scale <= max(abs(left_dx), abs(dy)) <= 14 * scale:
         return None
-    canvas_h, canvas_w = source.shape[:2]
+    step = max(1, round(scale))
     candidates = []
-    for dx in sorted({left_dx, center_dx - 1, center_dx, center_dx + 1}):
-        if abs(dx) > 14:
+    for dx in sorted({left_dx, center_dx - step, center_dx, center_dx + step}):
+        if abs(dx) > 14 * scale:
             continue
         ratios = []
         for x, y, width, height in boxes:
@@ -226,6 +232,7 @@ def propose_text_calibration(source_rgb, office_rgb, ir, office_lines):
     ):
         return {}
     layouts = office_lines.get('objects', office_lines)
+    pixel_scale = canvas_scale(source_rgb.shape[1], source_rgb.shape[0])
     proposed = {}
     for node in ir.get('nodes', []):
         if node.get('type') != 'text' or not node.get('text') or not node.get('source_text_bbox'):
@@ -264,7 +271,7 @@ def propose_text_calibration(source_rgb, office_rgb, ir, office_lines):
         ]
         reliable = all(fit is not None for fit in fits)
         if reliable and len(fits) > 1:
-            reliable = np.max(np.ptp(np.asarray(fits)[:, 1:], axis=0)) <= 4
+            reliable = np.max(np.ptp(np.asarray(fits)[:, 1:], axis=0)) <= 4 * pixel_scale
         if reliable:
             scale, dx, dy = np.median(fits, axis=0)
         elif len(rows) >= 2:
@@ -280,10 +287,10 @@ def propose_text_calibration(source_rgb, office_rgb, ir, office_lines):
             len(rows) == 1
             and align == 0.5
             and frame[2] > 1.21 * source_box[2]
-            and abs(frame[0] + frame[2] / 2 - source_box[0] - source_box[2] / 2) < 3
+            and abs(frame[0] + frame[2] / 2 - source_box[0] - source_box[2] / 2) < 3 * pixel_scale
         ):
             dx = 0.0
-        if scale > 1 and rows[0][2] * scale > frame[2] - 2:
+        if scale > 1 and rows[0][2] * scale > frame[2] - 2 * pixel_scale:
             continue
         x, y = round(frame[0] + float(dx), 2), round(frame[1] + float(dy), 2)
         if scale == 1 and (x, y) == (frame[0], frame[1]):
@@ -299,16 +306,16 @@ def propose_text_calibration(source_rgb, office_rgb, ir, office_lines):
             if node['id'] not in members:
                 continue
             host = next((shapes[key] for key in members if key in shapes), None)
-            if host and min(host['bbox'][2:]) >= 20 and overlap(host['bbox']) >= .5 * fw * fh:
+            if host and min(host['bbox'][2:]) >= 20 * pixel_scale and overlap(host['bbox']) >= .5 * fw * fh:
                 host_box = host['bbox']
                 break
         if host_box is None:
             carriers = []
             for host in shapes.values():
                 hx, hy, hw, hh = host['bbox']
-                if (host.get('z', 0) < node.get('z', 0) and min(hw, hh) >= 24
+                if (host.get('z', 0) < node.get('z', 0) and min(hw, hh) >= 24 * pixel_scale
                         and hw * hh > 1.2 * fw * fh and overlap(host['bbox']) >= .75 * fw * fh
-                        and max(hx - fx, hy - fy, fx + fw - hx - hw, fy + fh - hy - hh) <= 4):
+                        and max(hx - fx, hy - fy, fx + fw - hx - hw, fy + fh - hy - hh) <= 4 * pixel_scale):
                     carriers.append(host['bbox'])
             if carriers:
                 host_box = min(carriers, key=lambda box: box[2] * box[3])
@@ -319,18 +326,20 @@ def propose_text_calibration(source_rgb, office_rgb, ir, office_lines):
                 if vertical == .5:
                     cy = y + .5 * fh
                     span_h = (max(r[1] + r[3] for r in rows) - min(r[1] for r in rows)) * float(scale)
-                    min_h = min(fh, max(16.0, span_h + 4.0))
+                    min_h = min(fh, max(16 * pixel_scale, span_h + 4 * pixel_scale))
                     sym_h = 2 * min(cy - hy, hy + hh - cy)
                     if sym_h >= min_h:
                         new_h = round(min(fh, sym_h), 2)
                         y = round(cy - .5 * new_h, 2)
                 elif vertical == 0 and y >= hy:
-                    min_h = min(fh, max(16.0, (max(r[1] + r[3] for r in rows) - fy) * float(scale) + 4))
+                    span_h = (max(r[1] + r[3] for r in rows) - fy) * float(scale)
+                    min_h = min(fh, max(16 * pixel_scale, span_h + 4 * pixel_scale))
                     if hy + hh - y >= min_h:
                         new_h = round(min(fh, hy + hh - y), 2)
             if align == .5 and (x != fx or scale != 1) and (x < hx or x + fw > hx + hw):
                 cx = x + .5 * fw
-                min_w = min(fw, max(16.0, (max(r[0] + r[2] for r in rows) - min(r[0] for r in rows)) * float(scale) + 4))
+                span_w = (max(r[0] + r[2] for r in rows) - min(r[0] for r in rows)) * float(scale)
+                min_w = min(fw, max(16 * pixel_scale, span_w + 4 * pixel_scale))
                 sym_w = 2 * min(cx - hx, hx + hw - cx)
                 if sym_w >= min_w:
                     new_w = round(min(fw, sym_w), 2)
@@ -338,8 +347,8 @@ def propose_text_calibration(source_rgb, office_rgb, ir, office_lines):
         if (
             x < 0
             or y < 0
-            or x + new_w > source_rgb.shape[1] + 0.5
-            or y + new_h > source_rgb.shape[0] + 0.5
+            or x + new_w > source_rgb.shape[1] + 0.5 * pixel_scale
+            or y + new_h > source_rgb.shape[0] + 0.5 * pixel_scale
         ):
             continue
         if scale == 1 and [x, y, new_w, new_h] == list(frame):

@@ -264,5 +264,6 @@ def extract_blueprint(
         except Exception as exc:
             err_msg = format_vlm_error(exc)
             status = 'UNKNOWN_IN_FLIGHT' if getattr(exc, 'outcome_unknown', False) else 'FAILED'
-            write(receipt_file, {'status': status, 'error': err_msg, 'source_sha256': src_sha})
+            write(receipt_file, {'status': status, 'error': err_msg, 'source_sha256': src_sha,
+                                 'request_hash': reservation_key})
             raise

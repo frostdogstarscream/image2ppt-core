@@ -1,5 +1,7 @@
 """Offline regressions for review evidence, paid dispatch, rendering and pixel scale."""
 import ast
+import asyncio
+from contextlib import nullcontext
 from functools import wraps
 from hashlib import sha256
 import io
@@ -13,11 +15,13 @@ import time
 import traceback
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import quote
 
 import httpx
 import numpy as np
 from PIL import Image
 import pytest
+from test_scorecard import build_pptx
 
 from product import model_gateway, office_host
 from product.model_protocol import PipelineError
@@ -37,26 +41,30 @@ from product.native_synthesis.style_layout import text_deoverlap
 from product.vlm_reservation import VlmReplayBlocked, cached_vlm_request, vlm_reservation_scope
 
 
-@pytest.fixture(params=['whole', 'crop'])
-def review(request, monkeypatch, tmp_path):
+def _review_runner(kind, monkeypatch, tmp_path, factory, enabled):
     pixels = np.full((72, 128, 3), 220, np.uint8)
     source = tmp_path / 'source.png'
     Image.fromarray(pixels).save(source)
     measured = dict(blueprint=NativeSlideBlueprint(), shape_styles={}, text_nodes=[])
     region = FailingRegion(region_id='r', bbox=[2, 3, 40, 20])
-    actor = SimpleNamespace(model='fixture', reported_model=None, last_usage=None, ask=Mock())
-    enabled = Mock(return_value=True)
-    if request.param == 'whole':
-        monkeypatch.setattr(one_shot_review, 'vision_actor', lambda job: actor)
+    if kind == 'whole':
+        monkeypatch.setattr(one_shot_review, 'vision_actor', factory)
         monkeypatch.setattr(patch_request, 'has_vision_model', enabled)
         def run():
             return patch_request.request_one_shot_patch(source, source, measured, tmp_path)
     else:
-        monkeypatch.setattr(crop_review, 'vision_actor', lambda job: actor)
+        monkeypatch.setattr(crop_review, 'vision_actor', factory)
         monkeypatch.setattr(crop_vlm, 'has_vision_model', enabled)
         def run():
             return crop_vlm.request_crop_refinement_patches(pixels, pixels, measured, [region], None, tmp_path)
-    return run, actor.ask, enabled
+    return run
+
+
+@pytest.fixture(params=['whole', 'crop'])
+def review(request, monkeypatch, tmp_path):
+    actor = SimpleNamespace(model='fixture', reported_model=None, last_usage=None, ask=Mock())
+    enabled = Mock(return_value=True)
+    return _review_runner(request.param, monkeypatch, tmp_path, lambda job: actor, enabled), actor.ask, enabled
 
 
 @pytest.mark.parametrize('payload', [[], {}, {'notes': ['seen']}, {'patch': [{}]}])
@@ -280,7 +288,7 @@ def test_libreoffice_provenance_and_context_ownership(tmp_path, monkeypatch):
         assert 'native_worker' not in {part for n in ast.walk(ast.parse(source.read_text('utf8')))
             if isinstance(n, ast.ImportFrom) for part in (n.module or '').split('.')}
     pptx = tmp_path / 'deck.pptx'
-    pptx.write_bytes(b'locally mocked package')
+    build_pptx(pptx, (160, 90), [], {})
     out = tmp_path / 'render'
     def convert(command, **kwargs):
         target = Path(command[command.index('--outdir') + 1])
@@ -350,8 +358,9 @@ def test_scaled_text_fit_and_morphology(scale, monkeypatch):
         for n in ast.walk(tree))
 
 
-def test_runner_batch_timeout_and_page_fallback_share_job_reservations(tmp_path, monkeypatch):
+def _run_two_page_job(tmp_path, monkeypatch, *, legacy_crash=False):
     from test_native_worker_phase2 import Config, Runner, spec
+    from product.native_worker import runner as runner_module
     job = spec(count=2)
     job.update(visionKeys=[dict(keyId=1, fingerprint='fixture', apiKey='fixture-auth')], modelConfig=dict(
         visionBaseUrl='https://model.invalid/v1', visionModel='fixture', vlmConcurrency=1, runVlmReview=True))
@@ -363,6 +372,8 @@ def test_runner_batch_timeout_and_page_fallback_share_job_reservations(tmp_path,
 
     def backend(request):
         if request.method == 'GET':
+            if legacy_crash and request.url.path.endswith(job['pages'][1]['sourceUrl']):
+                return httpx.Response(503)
             return httpx.Response(200, content=next(data for path, data in sources.items() if request.url.path.endswith(path)))
         return httpx.Response(200, json={})
 
@@ -375,8 +386,14 @@ def test_runner_batch_timeout_and_page_fallback_share_job_reservations(tmp_path,
     bodies = []
     def model(request):
         bodies.append(sha256(request.content).hexdigest())
+        if legacy_crash:
+            (tmp_path / 'first-send').write_text(bodies[-1])
+            os._exit(73)
         raise httpx.ReadTimeout('test read timeout')
 
+    if legacy_crash:
+        # R1 had only a page-local reservation. The second missing source forces per-page mode.
+        monkeypatch.setattr(runner_module, 'vlm_reservation_scope', lambda _: nullcontext())
     client_type = httpx.Client
     monkeypatch.setattr(httpx, 'Client', lambda **kw: client_type(transport=httpx.MockTransport(model)))
     monkeypatch.setattr(pipeline, '_default_ocr_manifest', lambda: None)
@@ -384,6 +401,11 @@ def test_runner_batch_timeout_and_page_fallback_share_job_reservations(tmp_path,
     with client_type(transport=httpx.MockTransport(backend)) as backend_client:
         runner = Runner(Config(token='fixture', work_root=tmp_path, render_backend='preview'), backend_client)
         result = runner.run(job)
+    return job, preparations, bodies, result
+
+
+def test_runner_batch_timeout_and_page_fallback_share_job_reservations(tmp_path, monkeypatch):
+    job, preparations, bodies, result = _run_two_page_job(tmp_path, monkeypatch)
     assert preparations == [f"{job['jobKey']}/{path}/page-01" for path in
                             ('batch_synthesis', 'page-01/synthesis', 'page-02/synthesis')]
     assert len(bodies) == len(set(bodies)) == 2
@@ -392,6 +414,51 @@ def test_runner_batch_timeout_and_page_fallback_share_job_reservations(tmp_path,
     assert 'test read timeout' in result['pages'][1]['failureReason']
     store = tmp_path / job['jobKey'] / 'vlm-reservations'
     assert [json.loads(p.read_text())['status'] for p in store.glob('*.json')] == ['UNKNOWN', 'UNKNOWN']
+
+
+def test_legacy_per_page_crash_before_first_batch_resume(tmp_path, monkeypatch):
+    command = """import sys, pytest
+from pathlib import Path
+from test_m8_trust_retry_host_hygiene import _run_two_page_job
+_run_two_page_job(Path(sys.argv[1]), pytest.MonkeyPatch(), legacy_crash=True)
+"""
+    tests = Path(__file__).resolve().parent
+    env = dict(os.environ, PYTHONPATH=str(tests.parent) + os.pathsep + os.environ.get('PYTHONPATH', ''))
+    child = subprocess.run([sys.executable, '-c', command, str(tmp_path)], cwd=tests, env=env, timeout=60)
+    assert child.returncode == 73
+    marker, = tmp_path.rglob('vlm-reservations/*.json')
+    assert marker.parent.parent.relative_to(tmp_path).parts[1:] == ('page-01', 'synthesis', 'page-01', 'cache')
+    assert json.loads(marker.read_text()) == {'status': 'RESERVED'}
+    first_body = (tmp_path / 'first-send').read_text()
+    job, preparations, bodies, result = _run_two_page_job(tmp_path, monkeypatch)
+    assert preparations[0].startswith(job['jobKey'] + '/batch_synthesis/')
+    assert len(bodies) == 1 and first_body not in bodies
+    assert 'previous vlm dispatch' in result['pages'][0]['failureReason'].lower()
+    assert 'test read timeout' in result['pages'][1]['failureReason']
+    assert json.loads((tmp_path / job['jobKey'] / 'vlm-reservations' / marker.name).read_text()) == {'status': 'UNKNOWN'}
+
+
+@pytest.mark.parametrize('status', ['UNKNOWN', 'UNKNOWN_IN_FLIGHT', 'RESERVED'])
+@pytest.mark.parametrize('explicit_hash', [True, False])
+def test_legacy_page_receipt_without_reservation_blocks_first_batch_dispatch(tmp_path, status, explicit_hash):
+    legacy = tmp_path / 'page-01/synthesis/page-01/cache/blueprint-old.json'
+    legacy.parent.mkdir(parents=True)
+    record = {'status': status}
+    if explicit_hash:
+        record['request_hash'] = 'same'
+    legacy.write_text(json.dumps({'status': 'READY'}))
+    scope = tmp_path / 'vlm-reservations'
+    actor = Mock()
+    with vlm_reservation_scope(scope):
+        with cached_vlm_request(tmp_path / 'batch_synthesis/cache/independent.json', 'independent') as dispatch:
+            assert dispatch(lambda: 'sent') == 'sent'
+        legacy.write_text(json.dumps(record))
+        name = 'new-format.json' if explicit_hash else legacy.name
+        with cached_vlm_request(tmp_path / 'batch_synthesis/cache' / name, 'same') as dispatch:
+            with pytest.raises(VlmReplayBlocked):
+                dispatch(actor)
+    actor.assert_not_called()
+    assert json.loads((scope / 'same.json').read_text()) == {'status': 'UNKNOWN'}
 
 
 def test_scoped_job_honors_and_adopts_an_older_page_reservation(tmp_path):
@@ -409,7 +476,6 @@ def test_scoped_job_honors_and_adopts_an_older_page_reservation(tmp_path):
 
 @pytest.fixture
 def regional_audit(tmp_path, monkeypatch):
-    from test_scorecard import build_pptx
     package = tmp_path / 'valid.pptx'
     build_pptx(package, (120, 80), [], {})
     pixels = np.full((80, 120, 3), 255, np.uint8)
@@ -477,7 +543,7 @@ def test_positive_audit_count_without_names_emits_region(regional_audit, defect)
 def test_renderer_never_reads_old_pdf_when_conversion_produces_nothing(tmp_path, monkeypatch):
     import fitz
     pptx = tmp_path / 'deck.pptx'
-    pptx.write_bytes(b'new deck')
+    build_pptx(pptx, (160, 90), [], {})
     out = tmp_path / 'render'
     out.mkdir()
     with fitz.open() as pdf:
@@ -497,18 +563,22 @@ def test_renderer_never_reads_old_pdf_when_conversion_produces_nothing(tmp_path,
 
 def test_preview_receipt_and_locked_stale_output(tmp_path, monkeypatch):
     package = tmp_path / 'deck.pptx'
-    package.write_bytes(b'fixture deck')
+    build_pptx(package, (160, 90), [], {})
     preview = tmp_path / 'preview.png'
     Image.new('RGB', (64, 32), 'green').save(preview)
     out = tmp_path / 'render'
     out.mkdir()
     stale = out / 'report.json'
+    old_png = out / 'page-01-before.png'
+    old_png.write_bytes(b'prior render')
     stale.write_text(json.dumps({'status': 'PASS_APP_AUTOMATED', 'pptx_sha256': 'old'}))
     def render():
         return office_host.render_pptx_slides_once(package, ['slide'], out, [preview], backend_resolver=lambda _: 'preview')
     if os.name == 'nt':
         with stale.open('rb'), pytest.raises(RuntimeError, match='replace render output'):
             render()
+        assert old_png.read_bytes() == b'prior render'
+        assert json.loads(stale.read_text())['pptx_sha256'] == 'old'
         assert not (out / 'render-receipt.json').exists()
         assert not list(tmp_path.glob('.render-stage-*'))
     paths = render()
@@ -522,14 +592,17 @@ def test_preview_receipt_and_locked_stale_output(tmp_path, monkeypatch):
 @pytest.mark.parametrize('digest,render_count', [('correct', 1), ('stale', 1), (None, 1), ('correct', 2)])
 def test_native_provenance_requires_current_file_and_count(tmp_path, monkeypatch, native, digest, render_count):
     pptx = tmp_path / 'deck.pptx'
-    pptx.write_bytes(b'current')
+    build_pptx(pptx, (160, 90), [], {})
     report = dict(status='PASS_APP_AUTOMATED') if native == 'office_com' else dict(
-        status='PASS_LIBREOFFICE', backend='libreoffice', slide_count=render_count)
+        status='PASS_LIBREOFFICE', backend='libreoffice')
+    report['slide_count'] = render_count
     if digest is not None:
         report['pptx_sha256'] = office_host.digest(pptx) if digest == 'correct' else digest
     name = 'report.json' if native == 'office_com' else 'render-receipt.json'
     (tmp_path / name).write_text(json.dumps(report))
-    monkeypatch.setattr(pipeline, 'render_pptx_slides_once', Mock(return_value=['page.png'] * render_count))
+    png = tmp_path / 'page-01-before.png'
+    Image.new('RGB', (16, 9)).save(png)
+    monkeypatch.setattr(pipeline, 'render_pptx_slides_once', Mock(return_value=[png] * render_count))
     _, backend = deck_runner._render_deck_with_provenance(pptx, ['slide'], tmp_path)
     assert backend == (native if digest == 'correct' and render_count == 1 else 'preview_fallback')
 
@@ -729,3 +802,347 @@ def test_actual_stroke_offsets_calibrate_across_resolutions(scale, expected):
         render[y:bottom, x - expected:x - expected + width] = 0
     box = [round(v * scale) for v in (100, 100, 80, 32)]
     assert text_calibration._match_line(source, render, box, np.zeros(3), box, (0, 0), False) == (1., expected, 0)
+
+
+@pytest.fixture(scope='module')
+def two_slide_pptx(tmp_path_factory):
+    from test_native_worker_phase2 import fixture_ir
+    root = tmp_path_factory.mktemp('two-slide-package')
+    irs = [fixture_ir(root / name) for name in ('first', 'second')]
+    return compiler_bridge.compile_slide_irs(irs, root / 'deck')['pptx']
+
+
+def test_package_slide_count_includes_zero_padded_numbers_and_excludes_relationships(tmp_path):
+    from zipfile import ZipFile
+    path = tmp_path / 'numbered.pptx'
+    with ZipFile(path, 'w') as archive:
+        for name in ('ppt/slides/slide1.xml', 'ppt/slides/slide02.xml',
+                     'ppt/slides/_rels/slide1.xml.rels', 'ppt/notesSlides/notesSlide1.xml'):
+            archive.writestr(name, '<part/>')
+    assert office_host.pptx_slide_count(path) == 2
+
+
+@pytest.mark.parametrize('backend', ['office_com', 'libreoffice'])
+def test_incomplete_native_export_rejected_by_writer_and_reader(tmp_path, monkeypatch, two_slide_pptx, backend):
+    out = tmp_path / 'render'
+    convert = Mock()
+    with pytest.raises(RuntimeError) as caught:
+        office_host.render_pptx_slides_once(two_slide_pptx, ['one'], out, backend_resolver=lambda _: backend,
+                                           command_runner=convert)
+    assert 'slide count' in str(caught.value.__cause__)
+    convert.assert_not_called()
+    assert {p.name for p in out.iterdir()} == {'office-error.json'}
+    png = out / 'page-01-before.png'
+    Image.new('RGB', (16, 9)).save(png)
+    monkeypatch.setattr(pipeline, 'render_pptx_slides_once', lambda *a, **kw: [png])
+    report = dict(pptx_sha256=office_host.digest(two_slide_pptx), slide_count=1, status='PASS_APP_AUTOMATED')
+    filename = 'report.json'
+    if backend == 'libreoffice':
+        report.update(status='PASS_LIBREOFFICE', backend=backend)
+        filename = 'render-receipt.json'
+    (out / filename).write_text(json.dumps(report))
+    assert deck_runner._render_deck_with_provenance(two_slide_pptx, ['one'], out)[1] == 'preview_fallback'
+
+
+@pytest.mark.parametrize('backend', ['office_com', 'libreoffice'])
+@pytest.mark.parametrize('count', ['missing', True, False, 1.0, 0, 2])
+def test_native_receipt_requires_real_integer_page_count(tmp_path, monkeypatch, backend, count):
+    pptx = tmp_path / 'deck.pptx'
+    build_pptx(pptx, (160, 90), [], {})
+    receipt = dict(status='PASS_APP_AUTOMATED', pptx_sha256=office_host.digest(pptx))
+    name = 'report.json'
+    if backend == 'libreoffice':
+        name = 'render-receipt.json'
+        receipt.update(backend=backend, status='PASS_LIBREOFFICE')
+    if count != 'missing':
+        receipt['slide_count'] = count
+    (tmp_path / name).write_text(json.dumps(receipt))
+    png = tmp_path / 'page-01-before.png'
+    Image.new('RGB', (16, 9)).save(png)
+    monkeypatch.setattr(pipeline, 'render_pptx_slides_once', lambda *a, **kw: [png])
+    assert deck_runner._render_deck_with_provenance(pptx, ['one'], tmp_path)[1] == 'preview_fallback'
+
+
+@pytest.mark.parametrize('backend', ['office_com', 'libreoffice'])
+def test_native_export_uses_staged_bytes_when_original_is_replaced(tmp_path, monkeypatch, backend):
+    import fitz
+    pptx = tmp_path / 'deck.pptx'
+    ir = tmp_path / 'slideir.json'
+    ir.write_text(json.dumps(dict(nodes=[], assets=[])))
+    build_pptx(pptx, (160, 90), [], {})
+    original = office_host.digest(pptx)
+    out = tmp_path / 'render'
+
+    def replace_caller_file(staged):
+        staged = Path(staged)
+        assert staged.name == pptx.name and staged != pptx and staged.parent.name.startswith('.render-stage-')
+        assert office_host.digest(staged) == original
+        build_pptx(pptx, (320, 180), [], {})
+        assert office_host.digest(staged) == original != office_host.digest(pptx)
+
+    if backend == 'office_com':
+        app = Mock(Version='fixture')
+        deck = app.Presentations.Open.return_value
+        deck.PageSetup = SimpleNamespace(SlideWidth=120, SlideHeight=67.5)
+        deck.Slides.Count = 1
+        def export(path, _, width, height):
+            replace_caller_file(app.Presentations.Open.call_args.args[0])
+            Image.new('RGB', (width, height), 'red').save(path)
+        deck.Slides.return_value = SimpleNamespace(Shapes=[], Export=export)
+        client = SimpleNamespace(Dispatch=lambda _: app)
+        monkeypatch.setitem(sys.modules, 'win32com', SimpleNamespace(client=client))
+        monkeypatch.setitem(sys.modules, 'win32com.client', client)
+        monkeypatch.setitem(sys.modules, 'pywintypes', SimpleNamespace(com_error=RuntimeError))
+        monkeypatch.setitem(sys.modules, 'pythoncom', SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: None))
+        filename = 'report.json'
+    else:
+        def convert(command, **kwargs):
+            replace_caller_file(command[-1])
+            with fitz.open() as pdf:
+                pdf.new_page(width=160, height=90)
+                pdf.save(Path(command[command.index('--outdir') + 1]) / 'deck.pdf')
+        monkeypatch.setattr(office_host.shutil, 'which', lambda _: 'fixture')
+        monkeypatch.setattr(office_host, 'run_process_tree', convert)
+        filename = 'render-receipt.json'
+    token = office_host.render_preference.set(backend)
+    try:
+        paths, source = deck_runner._render_deck_with_provenance(pptx, [ir], out)
+    finally:
+        office_host.render_preference.reset(token)
+    assert paths[0].is_file() and source == 'preview_fallback'
+    report = json.loads((out / filename).read_text())
+    assert report['pptx_sha256'] == original and type(report['slide_count']) is int and report['slide_count'] == 1
+
+
+def test_failed_directory_install_restores_complete_previous_output(tmp_path, monkeypatch):
+    out, stage = tmp_path / 'render', tmp_path / 'stage'
+    out.mkdir()
+    stage.mkdir()
+    old = {'page-01.png': b'previous page', 'report.json': b'previous report'}
+    for name, content in old.items():
+        (out / name).write_bytes(content)
+    rename = Path.rename
+    def fail_install(path, destination):
+        if path == stage:
+            assert not out.exists()
+            raise PermissionError('test installation failure')
+        return rename(path, destination)
+    monkeypatch.setattr(Path, 'rename', fail_install)
+    with pytest.raises(RuntimeError, match='replace render output'):
+        office_host._publish_render(stage, out)
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == old
+    assert not list(tmp_path.glob('.render-prev-*'))
+
+
+@pytest.mark.parametrize('scale,expected', [(.5, -2), (1., -4), (2., -8)])
+def test_two_small_glyph_rows_move_together_at_every_scale(scale, expected):
+    def scaled(values):
+        return [round(value * scale) for value in values]
+    h, w = scaled((1080, 1920))
+    source = np.full((h, w, 3), 255, np.uint8)
+    render = source.copy()
+    rows = []
+    for top in (100, 122):
+        for offset, glyph_height in ((0, 10), (12, 6), (30, 8), (42, 10)):
+            x, y, width, height = scaled((100 + offset, top, 4, glyph_height))
+            source[y:y + height, x:x + width] = 0
+            render[y:y + height, x - expected:x - expected + width] = 0
+        rows.append(scaled([100, top - 2, 60, 14]))
+    frame = scaled([96, 96, 72, 44])
+    node = dict(id='paragraph', type='text', text='First\nSecond', font={'size_pt': 8 * scale},
+                color='000000', source_text_bbox=frame, bbox=frame)
+    proposed = text_calibration.propose_text_calibration(source, render, {'nodes': [node]}, {'paragraph': rows})
+    assert proposed['paragraph']['bbox'] == [frame[0] + expected, *frame[1:]]
+    assert proposed['paragraph']['font'] == node['font']
+
+
+@pytest.mark.parametrize('route', ['request', 'post', 'pool', 'reviewer'])
+@pytest.mark.parametrize('error', [httpx.ConnectError, httpx.ReadTimeout])
+def test_multi_encoded_userinfo_and_redirect_tokens_are_scrubbed_on_every_route(monkeypatch, caplog, route, error):
+    user, password = 'first/user+name', 'first/pass+word'
+    values = ['first/query+token', 'second/query+token', 'third/query+token']
+    def encoded(value, passes):
+        for _ in range(passes):
+            value = quote(value, safe='')
+        return value
+    base = f'https://{encoded(user, 2)}:{encoded(password, 2)}@fixture.invalid/v1?opaque={encoded(values[0], 2)}'
+    hops = [f'https://fixture.invalid/hop-{i}?opaque={encoded(values[i], i + 2)}' for i in (1, 2)]
+    seen = []
+    def fail(request):
+        hop = len(seen)
+        seen.append(request.url.path)
+        was_seen = [user, password, *values[:hop + 1]]
+        diagnostic = ' '.join(encoded(value, depth) for value in was_seen for depth in (0, 1, 2))
+        logging.getLogger('httpcore.transport').warning('fixture: %s', diagnostic)
+        if hop < len(hops):
+            logging.getLogger('httpcore.http11').debug(
+                'receive_response_headers.complete return_value=%r', (b'HTTP/1.1', 307, [(b'Location', hops[hop].encode())]))
+            return httpx.Response(307, headers={'Location': hops[hop]})
+        raise error(diagnostic)
+    real_client = httpx.Client
+    before_send = Mock(side_effect=lambda request: logging.getLogger('httpcore.transport').warning(
+        'route %s', values[len(seen)]))
+    caplog.set_level(logging.DEBUG, 'httpcore.http11')
+    def on_response(response):
+        if response.status_code == 307:
+            logging.getLogger('httpcore.transport').warning('redirect to %s', values[len(seen)])
+    def client(**kwargs):
+        return real_client(transport=httpx.MockTransport(fail), follow_redirects=True,
+                           event_hooks={'request': [before_send], 'response': [on_response]})
+    monkeypatch.setattr(httpx, 'Client', client)
+    with client() as transport:
+        pool = key_pool_adapter.KeyPool(dict(modelConfig={'visionModel': 'fixture'},
+            visionKeys=[dict(baseUrl=base, keyId=1, fingerprint='fixture', apiKey='separate-auth')]), transport)
+        actor = OpenAICompatReviewer(provider='fixture', base_url=base, api_keys=['separate-auth'], model='m', session='test')
+        with pytest.raises((PipelineError, httpx.TransportError)) as caught:
+            if route == 'request':
+                model_gateway.gateway.request(base, client=transport, json={}, headers={})
+            elif route == 'post':
+                model_gateway.gateway.post(transport, base, json={}, headers={})
+            elif route == 'pool':
+                pool.post('vision', {})
+            else:
+                actor._post({})
+        assert transport.event_hooks == {'request': [before_send], 'response': [on_response]}
+    assert len(seen) == before_send.call_count == 3
+    diagnostics = [str(caught.value), getattr(caught.value, 'transport_detail', ''), caplog.text]
+    if route == 'pool':
+        diagnostics.append(pool.peek()[0]['lastError'])
+    for diagnostic in diagnostics:
+        for secret in (user, password, *values):
+            assert all(encoded(secret, depth) not in diagnostic for depth in range(5))
+    assert '***' in caplog.text
+
+
+def test_gateway_extracts_unvisited_request_and_response_history_from_error():
+    tokens = ['request/bare', 'response/bare', 'history/bare']
+    requests = [httpx.Request('GET', 'https://fixture.invalid/?opaque=' + quote(quote(t, safe=''), safe=''))
+                for t in tokens]
+    def fail(_):
+        err = RuntimeError(' '.join(tokens))
+        err.request = requests[0]
+        err.response = httpx.Response(503, request=requests[1], history=[httpx.Response(307, request=requests[2])])
+        raise err
+    with httpx.Client(transport=httpx.MockTransport(fail)) as client, pytest.raises(model_gateway.AmbiguousTransportError) as caught:
+        model_gateway.gateway.post(client, 'https://fixture.invalid', json={}, headers={})
+    assert str(caught.value) == '*** *** ***'
+    assert caught.value.__cause__ is caught.value.__context__ is None
+
+
+def test_simultaneous_redirects_on_one_client_keep_secrets_local_and_restore_hooks():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    ready = Barrier(2)
+    markers = {'one': 'first/private', 'two': 'second/private'}
+    def handle(request):
+        label = request.url.path.split('/')[1]
+        if not request.url.query:
+            ready.wait(timeout=10)
+            return httpx.Response(307, headers={'Location': f'/{label}?key=' + quote(markers[label], safe='')})
+        ready.wait(timeout=10)
+        secrets = model_gateway._active_secrets.get()
+        assert markers[label] in secrets
+        assert all(secret not in secrets for other, secret in markers.items() if other != label)
+        raise httpx.ReadTimeout(markers[label])
+    with httpx.Client(transport=httpx.MockTransport(handle), follow_redirects=True) as client:
+        def send(label):
+            with pytest.raises(model_gateway.AmbiguousTransportError) as caught:
+                model_gateway.gateway.post(client, 'https://fixture.invalid/' + label, headers={}, json={})
+            assert str(caught.value) == '***' and not model_gateway._active_secrets.get()
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            list(threads.map(send, markers))
+        assert client.event_hooks == {'request': [], 'response': []}
+
+
+@pytest.mark.parametrize('kind', ['blueprint', 'whole', 'crop'])
+@pytest.mark.parametrize('explicit', [False, True])
+def test_cancelled_actor_propagates_cleanly_and_cannot_be_replayed(tmp_path, monkeypatch, kind, explicit):
+    secret = 'fixture-cancel-credential'
+    monkeypatch.setenv('CUSTOM_VLM_API_KEY', secret)
+    def cancel(*args):
+        try:
+            raise ValueError(secret)
+        except ValueError as original:
+            if explicit:
+                raise asyncio.CancelledError('cancelled ' + secret) from original
+            raise asyncio.CancelledError('cancelled ' + secret)
+    actor = SimpleNamespace(model='fixture', ask=Mock(side_effect=cancel))
+    if kind == 'blueprint':
+        monkeypatch.setattr(blueprint, 'vision_actor', lambda job: actor)
+        image = tmp_path / 'source.png'
+        Image.new('RGB', (80, 50)).save(image)
+        def run():
+            return blueprint_vlm.extract_blueprint(image, {}, {}, tmp_path, anchor_pack=CVAnchorPack(image_size=(80, 50)))
+    else:
+        run = _review_runner(kind, monkeypatch, tmp_path, lambda job: actor, Mock(return_value=True))
+    with pytest.raises(asyncio.CancelledError) as caught:
+        run()
+    error = caught.value
+    assert error.__cause__ is error.__context__ is None and error.__suppress_context__
+    assert secret not in ''.join(traceback.format_exception(error)) and secret not in str(error.args)
+    marker, = (tmp_path / 'vlm-reservations').glob('*.json')
+    assert json.loads(marker.read_text()) == {'status': 'UNKNOWN'}
+    if kind == 'blueprint':
+        with pytest.raises(VlmReplayBlocked):
+            run()
+    else:
+        assert run()[1]['status'] == 'UNKNOWN_IN_FLIGHT'
+    actor.ask.assert_called_once()
+    assert all(secret not in p.read_text('utf8') for p in tmp_path.rglob('*.json'))
+
+
+@pytest.mark.parametrize('kind', ['whole', 'crop'])
+@pytest.mark.parametrize('change', ['provider', 'base_url', 'key_endpoint'])
+def test_review_cache_separates_providers_and_endpoints_with_same_model_alias(tmp_path, monkeypatch, kind, change):
+    def make_pool(binding):
+        provider = binding if change == 'provider' else 'same'
+        host = binding if change == 'base_url' else 'same'
+        entry = dict(apiKey='fixture', keyId=1, fingerprint='test')
+        if change == 'key_endpoint':
+            entry['baseUrl'] = f'https://{binding}.invalid/v1'
+        pool = key_pool_adapter.KeyPool(dict(modelConfig=dict(
+            visionProvider=provider, visionBaseUrl=f'https://{host}.invalid/v1', visionModel='primary'), visionKeys=[entry]))
+        actor = pool.actor('vision')
+        actor.reported_model = 'resolved-' + binding
+        actor.ask = Mock(return_value={'verdict': 'PASS'} if binding == 'a' else {'dropped_ids': ['shape']})
+        return actor
+    first, second = make_pool('a'), make_pool('b')
+    actor = first
+    run = _review_runner(kind, monkeypatch, tmp_path, lambda job: actor, Mock(return_value=True))
+    assert run()[0].verdict == 'PASS'
+    actor = second
+    patch, report = run()
+    assert (patch.verdict, report['model']) == ('REVISE', 'resolved-b')
+    assert run()[1]['vlm_called'] is False
+    actor = first
+    patch, report = run()
+    assert (patch.verdict, report['model'], report['vlm_called']) == ('PASS', 'resolved-a', False)
+    first.ask.assert_called_once()
+    second.ask.assert_called_once()
+
+
+@pytest.mark.parametrize('kind', ['whole', 'crop'])
+def test_uncertain_review_reservation_survives_provider_change(tmp_path, monkeypatch, kind):
+    actor = SimpleNamespace(provider='a', base_url='https://a.invalid', model='primary',
+                            ask=Mock(side_effect=httpx.ReadTimeout('fixture timeout')))
+    run = _review_runner(kind, monkeypatch, tmp_path, lambda job: actor, Mock(return_value=True))
+    source, first = run()
+    assert source.verdict == 'UNAVAILABLE' and first['status'] == 'UNKNOWN_IN_FLIGHT'
+    original_key = first['request_hash']
+    assert (tmp_path / 'vlm-reservations' / (original_key + '.json')).is_file()
+    actor.provider, actor.base_url = 'b', 'https://b.invalid'
+    source, later = run()
+    assert source.verdict == 'UNAVAILABLE' and later['request_hash'] == original_key and not later['vlm_called']
+    actor.ask.assert_called_once()
+
+
+def test_unreconstructable_cancellation_falls_back_to_sanitized_cancelled_error(tmp_path):
+    class NeedsKeyword(BaseException):
+        def __init__(self, *, message):
+            super().__init__(message)
+    def cancel():
+        raise NeedsKeyword(message='fixture-only-marker') from ValueError('fixture-only-marker')
+    with cached_vlm_request(tmp_path / 'receipt.json', 'cancel') as dispatch, pytest.raises(asyncio.CancelledError) as caught:
+        dispatch(cancel)
+    assert not caught.value.args and caught.value.__cause__ is caught.value.__context__ is None
+    assert json.loads((tmp_path / 'vlm-reservations/cancel.json').read_text()) == {'status': 'UNKNOWN'}

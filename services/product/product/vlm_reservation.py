@@ -1,8 +1,11 @@
 """Serialize cache reads and paid calls, retaining uncertain sends across process exits."""
+import asyncio
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
+from functools import cache
 import json
 from pathlib import Path
+from stat import S_ISREG
 
 import httpx
 
@@ -18,14 +21,32 @@ class VlmReplayBlocked(AmbiguousTransportError):
 
 
 _job_root = ContextVar('vlm_reservation_root', default=None)
+_receipt_history = ContextVar('vlm_receipt_history', default=None)
+_UNCERTAIN = ('UNKNOWN', 'UNKNOWN_IN_FLIGHT', 'RESERVED')
 
 
 @contextmanager
 def vlm_reservation_scope(directory):
-    token = _job_root.set(Path(directory))
+    directory = Path(directory)
+
+    @cache
+    def receipt_identity(path, file_version):
+        # Cache only the identity, and invalidate it if an older worker replaces the file.
+        try:
+            record = json.loads(path.read_text('utf-8-sig'))
+        except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
+            return None
+        if isinstance(record, dict) and record.get('status') in _UNCERTAIN:
+            request_hash = record.get('request_hash')
+            return request_hash if isinstance(request_hash, str) else path.name
+        return None
+
+    token = _job_root.set(directory)
+    history_token = _receipt_history.set(receipt_identity)
     try:
         yield
     finally:
+        _receipt_history.reset(history_token)
         _job_root.reset(token)
 
 
@@ -56,11 +77,42 @@ def _clean_failure(error, known):
     return clean
 
 
+def _has_uncertain_record(receipt, request_hash, reservations, scope, legacy_names):
+    if any(path.is_file() for path in reservations):
+        return True
+    names = {receipt.name, *legacy_names}
+    if scope is not None:
+        # A pre-upgrade worker may have visited another page or batch directory first.
+        receipt_identity = _receipt_history.get()
+        for path in scope.parent.rglob('*.json'):
+            if path.parent.name == 'vlm-reservations':
+                if path.name == request_hash + '.json':
+                    return True
+                continue
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue
+            if not S_ISREG(info.st_mode):
+                continue
+            identity = receipt_identity(path, (info.st_mtime_ns, info.st_size, info.st_ino))
+            if identity == request_hash or identity in names:
+                return True
+    for name in names:
+        path = receipt.parent / name
+        if path.is_file():
+            record = json.loads(path.read_text('utf-8'))
+            if record.get('status') in _UNCERTAIN and record.get('request_hash', request_hash) == request_hash:
+                return True
+    return False
+
+
 @contextmanager
-def cached_vlm_request(receipt: Path, request_hash: str):
+def cached_vlm_request(receipt: Path, request_hash: str, *, legacy_names=()):
     """Hold the per-request lock through publication of the caller's final receipt."""
     local = receipt.parent / 'vlm-reservations'
-    directories = sorted({path.resolve() for path in (local, _job_root.get() or local)})
+    scope = _job_root.get()
+    directories = sorted({path.resolve() for path in (local, scope or local)})
     reservations = [directory / (request_hash + '.json') for directory in directories]
     with ExitStack() as locks:
         for directory in directories:
@@ -69,11 +121,7 @@ def cached_vlm_request(receipt: Path, request_hash: str):
 
         def dispatch(function, *args):
             nonlocal answered
-            prior_unknown = any(path.exists() for path in reservations)
-            if not answered and not prior_unknown and receipt.is_file():
-                prior_status = json.loads(receipt.read_text('utf-8')).get('status')
-                prior_unknown = prior_status in ('UNKNOWN', 'UNKNOWN_IN_FLIGHT', 'RESERVED')
-            if not answered and prior_unknown:
+            if not answered and _has_uncertain_record(receipt, request_hash, reservations, scope, legacy_names):
                 # Includes a RESERVED record left behind by forceful process termination.
                 for path in reservations:
                     write(path, {'status': 'UNKNOWN'})
@@ -94,10 +142,18 @@ def cached_vlm_request(receipt: Path, request_hash: str):
                     for path in reservations:
                         write(path, {'status': 'UNKNOWN'})
                 sanitized_error = _clean_failure(error, known)
-            except BaseException:
+            except BaseException as error:
                 for path in reservations:
                     write(path, {'status': 'UNKNOWN'})
-                raise
+                try:
+                    args = tuple(arg if type(arg) in (type(None), bool, int, float)
+                                 else redact_transport(redact_secrets(str(arg)))
+                                 for arg in error.args)
+                    sanitized_error = type(error)(*args)
+                except BaseException:
+                    sanitized_error = asyncio.CancelledError()
+                sanitized_error.__cause__ = sanitized_error.__context__ = None
+                sanitized_error.__suppress_context__ = True
             else:
                 answered = True
                 return result

@@ -504,9 +504,10 @@ def test_bridge_renderer_uses_current_resolver(tmp_path, monkeypatch):
     from product.native_synthesis.emit import compiler_bridge
     resolver = Mock(return_value='preview')
     monkeypatch.setattr(compiler_bridge, 'resolve_render_backend', resolver)
-    package = tmp_path / 'fixture.pptx'
-    package.write_bytes(b'fixture')
-    assert compiler_bridge.render_pptx_slides_once(package, [], tmp_path / 'render') == []
+    package, ir = svg_fixture(tmp_path)
+    preview = tmp_path / 'preview.png'
+    Image.new('RGB', (16, 9)).save(preview)
+    assert len(compiler_bridge.render_pptx_slides_once(package, [ir], tmp_path / 'render', [preview])) == 1
     resolver.assert_called_once()
 
 
@@ -514,9 +515,10 @@ def test_bridge_renderer_delegates_to_current_host_resolver(tmp_path, monkeypatc
     from product.native_synthesis.emit import compiler_bridge
     resolver = Mock(return_value='preview')
     monkeypatch.setattr(office_host, 'resolve_render_backend', resolver)
-    package = tmp_path / 'fixture.pptx'
-    package.write_bytes(b'fixture')
-    assert compiler_bridge.render_pptx_slides_once(package, [], tmp_path / 'render') == []
+    package, ir = svg_fixture(tmp_path)
+    preview = tmp_path / 'preview.png'
+    Image.new('RGB', (16, 9)).save(preview)
+    assert len(compiler_bridge.render_pptx_slides_once(package, [ir], tmp_path / 'render', [preview])) == 1
     resolver.assert_called_once_with('auto', platform=os.name)
     resolver.reset_mock()
     assert compiler_bridge.resolve_render_backend('auto', platform='posix') == 'preview'
@@ -636,7 +638,8 @@ def test_host_timeout_removes_real_grandchild(tmp_path, monkeypatch, route):
                 office_host.compile_pages([], tmp_path / 'compile', [])
             else:
                 monkeypatch.setattr(office_host.shutil, 'which', lambda name: sys.executable)
-                office_host.render_pptx_slides_once(tmp_path / 'deck.pptx', [], tmp_path / 'render',
+                package, ir = svg_fixture(tmp_path)
+                office_host.render_pptx_slides_once(package, [ir], tmp_path / 'render',
                                                   backend_resolver=lambda _: 'libreoffice')
         assert pidfile.is_file(), 'The real grandchild must have started'
         pid = int(pidfile.read_text())

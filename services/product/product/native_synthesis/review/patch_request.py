@@ -15,7 +15,7 @@ from ...materialize import digest, write
 from ...artifact_store import key
 from ...vlm_reservation import VlmReplayBlocked, cached_vlm_request
 
-from ...vlm_provider import vision_actor, format_vlm_error, has_vision_model
+from ...vlm_provider import vision_actor, format_vlm_error, has_vision_model, review_cache_binding
 
 from ..contracts import NativeSlideBlueprint, RefinementPatch
 
@@ -115,18 +115,23 @@ def request_one_shot_patch(
     actor = None
     actor_error = None
     model_tag = 'no_vision'
+    binding = {}
     try:
         if has_vision_model(job, role='crop_review'):
             factory = _osr_ns.vision_actor
             actor = factory(job, role='crop_review') if 'role' in inspect.signature(factory).parameters else factory(job)
             model_tag = getattr(actor, 'model', None)
+            binding = review_cache_binding(actor)
     except Exception as exc:
         actor_error = format_vlm_error(exc)
-    rkey = key({'version': 'native-review/v7', 'model': model_tag, **request_inputs})
+    previous_inputs = {'version': 'native-review/v7', **request_inputs}
+    model_inputs = {**previous_inputs, 'model': model_tag}
+    legacy_names = [f'review-{key(inputs)[:16]}.json' for inputs in (previous_inputs, model_inputs)]
+    rkey = key({**model_inputs, **binding})
     # Keep the pre-upgrade reservation key so an uncertain paid call stays blocked.
     reservation_key = key({'stage': 'review', **request_inputs})
     receipt = cache_root / f'review-{rkey[:16]}.json'
-    with cached_vlm_request(receipt, reservation_key) as dispatch:
+    with cached_vlm_request(receipt, reservation_key, legacy_names=legacy_names) as dispatch:
         called = False
         try:
             if actor_error is not None:
@@ -159,6 +164,7 @@ def request_one_shot_patch(
             return patch, rec
         except Exception as exc:
             rec = {'status': 'UNKNOWN_IN_FLIGHT' if getattr(exc, 'outcome_unknown', False) else 'FAILED',
+                   'request_hash': reservation_key,
                    'vlm_called': called and not isinstance(exc, VlmReplayBlocked), 'error': format_vlm_error(exc)}
             write(receipt, rec)
             return RefinementPatch(verdict='UNAVAILABLE', notes=[f'crop_review_error:{rec["error"]}']), rec

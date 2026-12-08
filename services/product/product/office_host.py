@@ -193,7 +193,23 @@ def render_pptx_slides_once(
     try:
         backend = (backend_resolver or resolve_render_backend)(render_preference.get())
         try:
-            rendered = _render_in_stage(backend, Path(pptx_path), ir_paths, output, fallback_previews, command_runner)
+            staged_pptx = stage / Path(pptx_path).name
+            shutil.copyfile(pptx_path, staged_pptx)
+            input_sha256 = digest(staged_pptx)
+            slide_count = pptx_slide_count(staged_pptx)
+            if slide_count == 0 or slide_count != len(ir_paths):
+                raise ValueError('PPTX slide count does not match the supplied IR pages')
+            rendered = _render_in_stage(backend, staged_pptx, ir_paths, output, fallback_previews, command_runner)
+            if len(rendered) != slide_count or not all(path.is_file() for path in rendered):
+                raise ValueError('Renderer did not export every PPTX slide')
+            if digest(staged_pptx) != input_sha256:
+                raise ValueError('Renderer modified the staged PPTX')
+            if backend != 'office_com':
+                native = backend == 'libreoffice'
+                write(output / 'render-receipt.json', {
+                    'backend': backend if native else 'preview_fallback',
+                    'status': 'PASS_LIBREOFFICE' if native else 'PREVIEW_FALLBACK',
+                    'pptx_sha256': input_sha256, 'slide_count': slide_count})
         except Exception as error:
             # Retain the failure diagnostic without publishing any partial render/receipt.
             failures = stage / 'failure'
@@ -207,12 +223,20 @@ def render_pptx_slides_once(
 
 
 def _publish_render(output, out_root):
+    backup = out_root.parent / ('.render-prev-' + uuid4().hex[:10])
     try:
         if out_root.exists():
-            shutil.rmtree(out_root)
-        output.rename(out_root)
+            out_root.rename(backup)
+        try:
+            output.rename(out_root)
+        except OSError:
+            if backup.exists():
+                backup.rename(out_root)
+            raise
     except OSError as error:
         raise RuntimeError('Could not replace render output directory') from error
+    if backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
 
 
 def _render_in_stage(backend, pptx, ir_paths, output, fallback_previews, command_runner):
@@ -220,8 +244,6 @@ def _render_in_stage(backend, pptx, ir_paths, output, fallback_previews, command
         from .office_metrics import inspect
         inspect(pptx, ir_paths, output, render_only=True)
         rendered = [output / f'page-{i:02d}-before.png' for i in range(1, len(ir_paths) + 1)]
-        if not all(path.is_file() for path in rendered):
-            raise RuntimeError('Office did not export every slide')
         return rendered
 
     output.mkdir()
@@ -245,17 +267,13 @@ def _render_in_stage(backend, pptx, ir_paths, output, fallback_previews, command
                 destination = output / f'page-{index:02d}-before.png'
                 page.get_pixmap(matrix=fitz.Matrix(2, 2)).save(destination)
                 rendered.append(destination)
-        status = 'PASS_LIBREOFFICE'
     elif backend == 'preview':
         for index, preview in enumerate(fallback_previews, 1):
             destination = output / f'page-{index:02d}-before.png'
             shutil.copy2(preview, destination)
             rendered.append(destination)
-        backend, status = 'preview_fallback', 'PREVIEW_FALLBACK'
     else:
         raise ValueError('Invalid render backend')
-    write(output / 'render-receipt.json', {'backend': backend, 'status': status,
-          'pptx_sha256': digest(pptx), 'slide_count': len(rendered)})
     return rendered
 
 
@@ -268,7 +286,7 @@ class OfficeHost:
 import gc
 import sys
 from .model_protocol import PipelineError
-from .materialize import write, digest, verify_package
+from .materialize import write, digest, pptx_slide_count, verify_package
 from image2ppt_vision.conversion import _compiled_artifacts
 _COMPILE_RETRY_PAUSE_S = 2.5
 

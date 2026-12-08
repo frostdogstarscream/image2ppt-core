@@ -9,6 +9,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit, unquote, unquote_plus
 import httpx
 
 _active_secrets = ContextVar('model_gateway_secrets', default=())
+_active_collector = ContextVar('model_gateway_url_collector', default=None)
 _filter_lock = RLock()
 
 
@@ -50,7 +51,12 @@ def redact_transport(value):
 
 class TransportLogFilter(logging.Filter):
     def filter(self, record):
-        record.msg = redact_transport(record.getMessage())
+        message = record.getMessage()
+        if (_active_collector.get() is not None and message.startswith('receive_response_headers.complete ')
+                and 'location' in message.lower()):
+            # HTTPCore logs raw Location headers before HTTPX can expose the response or next request.
+            message = 'receive_response_headers.complete [redirect headers redacted]'
+        record.msg = redact_transport(message)
         record.args = ()
         if record.exc_info:
             record.exc_text = redact_transport(logging.Formatter().formatException(record.exc_info))
@@ -94,13 +100,73 @@ def credential_scope(headers, secrets=()):
         _active_secrets.reset(marker)
 
 
-def query_secrets(base_url):
+def _basic_token(parsed):
+    credentials = f"{unquote(parsed.username or '')}:{unquote(parsed.password or '')}"
+    return base64.b64encode(credentials.encode('utf-8')).decode('ascii')
+
+
+def extract_url_secrets(url):
+    values = set()
     try:
-        query = urlsplit(str(base_url)).query
+        parsed = urlsplit(str(url))
+        query = parsed.query
+        if parsed.username is not None or parsed.password is not None:
+            token = _basic_token(parsed)
+            values.update((parsed.username, parsed.password, token, 'Basic ' + token))
     except ValueError:
         # Invalid authorities still need redaction before the pre-send error is formatted.
-        query = str(base_url).partition('?')[2].partition('#')[0]
-    return tuple(value for _, value in parse_qsl(query) if value)
+        query = str(url).partition('?')[2].partition('#')[0]
+    values.update(pair.partition('=')[2] for pair in query.split('&'))
+    values.update(value for _, value in parse_qsl(query, keep_blank_values=False))
+    secrets = {value for value in values if value}
+    for value in tuple(secrets):
+        for decode in (unquote, unquote_plus):
+            current = value
+            for _ in range(4):
+                decoded = decode(current)
+                if decoded == current:
+                    break
+                secrets.add(decoded)
+                current = decoded
+    return tuple(secrets)
+
+
+def query_secrets(base_url):
+    return extract_url_secrets(base_url)
+
+
+@contextmanager
+def _capture_request_urls(client, collected):
+    hooks = getattr(client, 'event_hooks', None)
+    if not isinstance(hooks, dict):
+        yield
+        return
+    marker = _active_collector.set(collected)
+    def capture(url):
+        if _active_collector.get() is collected:
+            secrets = extract_url_secrets(url)
+            collected.extend(secrets)
+            _active_secrets.set((*_active_secrets.get(), *secrets))
+
+    def on_request(request):
+        capture(request.url)
+
+    def on_response(response):
+        if location := response.headers.get('location'):
+            capture(location)
+
+    added = {'request': on_request, 'response': on_response}
+    # Replace the list so another request already iterating it can finish safely.
+    with _filter_lock:
+        for event, hook in added.items():
+            hooks[event] = [hook, *hooks[event]]
+    try:
+        yield
+    finally:
+        with _filter_lock:
+            for event, hook in added.items():
+                hooks[event] = [existing for existing in hooks[event] if existing is not hook]
+        _active_collector.reset(marker)
 
 
 def decode_completion(response):
@@ -146,11 +212,23 @@ class AmbiguousTransportError(httpx.TransportError):
     outcome_unknown = True
 
 
-def _transport_failure(error, *, dispatched):
+def _transport_failure(error, collected, *, dispatched):
     pre_send = (PreSendTransportError, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
                 httpx.UnsupportedProtocol, httpx.InvalidURL)
     kind = AmbiguousTransportError if dispatched and not isinstance(error, pre_send) else PreSendTransportError
-    message = re.sub(r'''(?i)https?://[^\s'"<>]+''', '[redacted URL]', redact_transport(error))
+    response = getattr(error, 'response', None)
+    for owner in [error, response, *getattr(response, 'history', ())]:
+        location = getattr(owner, 'headers', {}).get('location')
+        if location:
+            collected.extend(extract_url_secrets(location))
+        try:
+            request = getattr(owner, 'request', None)
+        except RuntimeError:  # HTTPX raises if no request was attached.
+            continue
+        if request is not None:
+            collected.extend(extract_url_secrets(request.url))
+    with credential_scope({}, collected):
+        message = re.sub(r'''(?i)https?://[^\s'"<>]+''', '[redacted URL]', redact_transport(error))
     return kind(message)
 
 
@@ -162,28 +240,28 @@ class ModelGateway:
 
     def request(self, base_url, *, json, headers, client=None, client_options=None, **kwargs):
         """Own a short-lived client unless a caller supplies its existing transport."""
-        with credential_scope(headers, query_secrets(base_url)):
+        collected = list(extract_url_secrets(base_url))
+        with credential_scope(headers, collected):
             dispatched = False
             try:
                 if client is not None:
-                    return self.post(client, base_url, json=json, headers=headers, **kwargs)
+                    return self._post(client, base_url, collected, json=json, headers=headers, **kwargs)
                 options = {'trust_env': False, 'follow_redirects': False,
                            'timeout': httpx.Timeout(300, connect=20), **(client_options or {})}
                 with httpx.Client(**options) as transport:
                     dispatched = True
-                    return self.post(transport, base_url, json=json, headers=headers, **kwargs)
+                    return self._post(transport, base_url, collected, json=json, headers=headers, **kwargs)
             except (PreSendTransportError, AmbiguousTransportError) as error:
-                failure = _transport_failure(error, dispatched=error.outcome_unknown)
+                failure = _transport_failure(error, collected, dispatched=error.outcome_unknown)
             except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
-                failure = _transport_failure(error, dispatched=dispatched)
+                failure = _transport_failure(error, collected, dispatched=dispatched)
             # Raising in the handler would retain the raw error in __context__.
             raise failure
 
     def post(self, client, base_url, *, json, headers, **kwargs):
-        with credential_scope(headers, query_secrets(base_url)):
-            return self._post(client, base_url, json=json, headers=headers, **kwargs)
+        return self.request(base_url, client=client, json=json, headers=headers, **kwargs)
 
-    def _post(self, client, base_url, *, json, headers, **kwargs):
+    def _post(self, client, base_url, collected, *, json, headers, **kwargs):
         with self.lock:
             self.calls += 1
         client_headers = getattr(client, 'headers', {})
@@ -194,17 +272,11 @@ class ModelGateway:
         with credential_scope(scoped_headers):
             try:
                 parsed = urlsplit(str(base_url))
-                password = unquote(parsed.password or '')
-                user = unquote(parsed.username or '')
-                url_secrets = ()
                 has_userinfo = parsed.username is not None or parsed.password is not None
-                if has_userinfo:
-                    basic_token = base64.b64encode(f'{user}:{password}'.encode('utf-8')).decode('ascii')
-                    url_secrets = (password, basic_token)
                 if has_userinfo and not scoped_headers.get('authorization'):
                     outgoing_headers = {key: value for key, value in outgoing_headers.items() if key.lower() != 'authorization'}
-                    outgoing_headers['Authorization'] = 'Basic ' + basic_token
-                with credential_scope(outgoing_headers, url_secrets):
+                    outgoing_headers['Authorization'] = 'Basic ' + _basic_token(parsed)
+                with credential_scope(outgoing_headers), _capture_request_urls(client, collected):
                     url = completion_url(base_url)
                     try:
                         response = client.post(url, json=json, headers=outgoing_headers, **kwargs)
@@ -212,9 +284,9 @@ class ModelGateway:
                         # A caller-supplied client hook may already have checked the response.
                         response = error.response
                     except Exception as error:
-                        failure = _transport_failure(error, dispatched=True)
+                        failure = _transport_failure(error, collected, dispatched=True)
             except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
-                failure = _transport_failure(error, dispatched=False)
+                failure = _transport_failure(error, collected, dispatched=False)
         if failure is not None:
             raise failure
         with self.lock:

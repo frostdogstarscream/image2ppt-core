@@ -4,6 +4,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import time
 from uuid import uuid4
@@ -16,6 +17,11 @@ from .contracts import Page, intersection
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def pptx_slide_count(path):
+    with zipfile.ZipFile(path) as archive:
+        return sum(1 for name in archive.namelist() if re.fullmatch(r'ppt/slides/slide[0-9]+\.xml', name))
 
 
 def write(path, value):
