@@ -116,6 +116,7 @@ def strongly_connected_components(graph):
     pytest.param(dict(parents=True), id='parent-initializers'),
     pytest.param(dict(parents=True, local=False), id='parent-initializers-module-scope'),
     pytest.param(dict(prefixes=True, parents=True), id='target-ancestors-and-parent-initializers'),
+    pytest.param(dict(prefixes=True, parents=True, local=False), id='ancestors-and-parents-module-scope'),
 ])
 def test_product_import_graph_is_acyclic(sources, rules):
     edges = import_graph(sources, **rules)
@@ -301,19 +302,55 @@ def test_standalone_source_archive_runs_its_own_tests(tmp_path):
     subprocess.run(command, cwd=package, check=True)
 
 
-def test_facade_patch_keeps_distinct_geometry_clipping_policy(monkeypatch):
+@pytest.mark.parametrize('order', ['single', 'native-first', 'native-second'])
+def test_facade_patch_keeps_distinct_geometry_clipping_policy(monkeypatch, order):
     from product.native_synthesis import cv_anchors
     from product.native_synthesis.core import geometry
+    from product.native_synthesis.perception import cv_discovery
 
-    original = geometry._clip_box
-    box = [[-5, 2, 20, 10]]
-    assert geometry.union_boxes(box, 100, 100)[2] == 20
-    with monkeypatch.context() as patch:
-        patch.setattr(cv_anchors, '_clip_box', object())
-        assert geometry._clip_box is original
-        assert geometry.union_boxes(box, 100, 100)[2] == 20
-    assert geometry._clip_box is original
-    assert geometry.union_boxes(box, 100, 100)[2] == 20
+    def check_bindings(expected):
+        assert cv_anchors._clip_box is cv_discovery._clip_box is expected
+        assert geometry._clip_box is geometry.clip_box_preserve_size
+        assert geometry.union_boxes([[-5, 2, 20, 10]], 100, 80)[2] == 20
+
+    check_bindings(geometry.clip_box)
+    native = geometry.clip_box_preserve_size
+    replacement = lambda box, w, h: geometry.clip_box(box, w, h)
+    first, second = (replacement, native) if order == 'native-second' else (native, replacement)
+    with monkeypatch.context() as outer:
+        outer.setattr(cv_anchors, '_clip_box', first)
+        check_bindings(first)
+        if order != 'single':
+            with monkeypatch.context() as inner:
+                inner.setattr(cv_anchors, '_clip_box', second)
+                check_bindings(second)
+            check_bindings(first)
+    check_bindings(geometry.clip_box)
+
+
+def test_nested_facade_patch_recognizes_newly_loaded_consumers(monkeypatch):
+    from types import ModuleType
+    from product.facade import install_facade
+
+    facade, owner, independent, late = map(ModuleType, ('facade_test', 'owner_test', 'independent_test', 'late_test'))
+    original, alias, nested, rebound = (object() for _ in range(4))
+    facade.hook = owner.hook = original
+    independent.hook = alias
+    for module in (facade, independent):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    install_facade(facade.__name__, [owner], [independent.__name__, late.__name__])
+    with monkeypatch.context() as outer:
+        outer.setattr(facade, 'hook', alias)
+        late.hook = facade.hook
+        monkeypatch.setitem(sys.modules, late.__name__, late)
+        with monkeypatch.context() as inner:
+            inner.setattr(facade, 'hook', nested)
+            assert owner.hook is late.hook is nested
+            assert independent.hook is alias
+            owner.hook = rebound
+        assert late.hook is alias and owner.hook is rebound
+    assert facade.hook is original and owner.hook is rebound
+    assert independent.hook is late.hook is alias
 
 
 def test_pipeline_module_hooks_drive_all_four_stage_adapters(tmp_path, monkeypatch):
@@ -401,20 +438,52 @@ def test_historical_serializer_exports_calls_and_patch_forwarding(card_slide, tm
         assert getattr(implementation, name) is getattr(ir_emitter, name) is fn
 
 
-def test_source_name_collision_matches_pure_and_staged_ir(card_slide, tmp_path):
+@pytest.mark.parametrize('occupied_count', [1, 2, 3])
+def test_source_name_collision_matches_pure_and_staged_ir(card_slide, tmp_path, monkeypatch, occupied_count):
+    from product.native_synthesis.emit import group_order
     from product.native_synthesis.emit.ir_emitter import build_slide_ir_document, synthesize_slide_ir
 
     destination = tmp_path / 'reused'
     destination.mkdir()
-    occupied = destination / 'input.png'
-    occupied.write_bytes(b'previous slide')
+    source, sha = card_slide[:2]
+    names = [source.name, f'source-{sha[:12]}.png', f'source-{sha}.png']
+    occupied = {destination / name: name.encode() for name in names[:occupied_count]}
+    for path, content in occupied.items():
+        path.write_bytes(content)
+    if occupied_count == len(names):
+        def reject_staging(*args, **kwargs):
+            pytest.fail('source filename conflict must be detected before staging')
+
+        monkeypatch.setattr(group_order, 'NamedTemporaryFile', reject_staging)
+        for build in (build_slide_ir_document, synthesize_slide_ir):
+            with pytest.raises(ValueError, match='^Staged source image filename conflict in output directory$'):
+                build(*card_slide, out_dir=destination)
+            assert {path: path.read_bytes() for path in destination.iterdir()} == occupied
+        return
+
     ir = build_slide_ir_document(*card_slide, out_dir=destination)
-    assert list(destination.iterdir()) == [occupied]
-    assert ir['source_image'] == f'source-{card_slide[1][:12]}.png'
+    assert {path: path.read_bytes() for path in destination.iterdir()} == occupied
+    assert ir['source_image'] == names[occupied_count]
     staged, saved = synthesize_slide_ir(*card_slide, out_dir=destination)
     assert staged == ir == json.loads(saved.read_text('utf-8'))
-    assert (destination / ir['source_image']).read_bytes() == card_slide[0].read_bytes()
-    assert occupied.read_bytes() == b'previous slide'
+    assert hashlib.sha256((destination / ir['source_image']).read_bytes()).hexdigest() == ir['source_sha256'] == sha
+    assert {path: path.read_bytes() for path in occupied} == occupied
+
+
+def test_staged_source_skips_directories_and_reuses_matching_file(card_slide, tmp_path, monkeypatch):
+    from product.native_synthesis.emit import group_order
+    from product.native_synthesis.emit.ir_emitter import build_slide_ir_document, synthesize_slide_ir
+
+    source, sha = card_slide[:2]
+    destination = tmp_path / 'reused'
+    (destination / source.name).mkdir(parents=True)
+    (destination / f'source-{sha[:12]}.png').mkdir()
+    existing = destination / f'source-{sha}.png'
+    existing.write_bytes(source.read_bytes())
+    monkeypatch.setattr(group_order, 'NamedTemporaryFile', lambda **kw: pytest.fail('matching source copied'))
+    ir = build_slide_ir_document(*card_slide, out_dir=destination)
+    staged, _ = synthesize_slide_ir(*card_slide, out_dir=destination)
+    assert ir == staged and ir['source_image'] == existing.name
 
 
 def test_card_png_encodes_once_then_reuses_exact_bytes(card_slide, tmp_path, monkeypatch):

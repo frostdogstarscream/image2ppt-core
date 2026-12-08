@@ -13,6 +13,38 @@ import pytest
 from product.native_synthesis.contracts import CVAnchorPack, CVAnchor, FailingRegion, CropRefinementPatch, ShapePatch
 
 
+def test_incomplete_final_winners_render_fails_at_render_boundary(tmp_path):
+    from types import SimpleNamespace
+    from product.native_synthesis.orchestration.render_budget import verify_hybrid_deck
+
+    picture = tmp_path / 'page.png'
+    Image.new('RGB', (8, 8)).save(picture)
+    pixels = np.zeros((8, 8, 3), np.uint8)
+    pages = [dict(ir_path=tmp_path / f'{i}.json', source_rgb=pixels, pass1_state={}) for i in range(3)]
+    groups = [dict(group_id=str(i), reject_reasons=[]) for i in range(2)]
+    candidates = {
+        1: dict(hybrid=True, kept_groups=groups, pass1_render_rgb=pixels, review_entry={'patch_groups': groups}),
+        2: dict(kept_groups=[{'group_id': 'retained'}]),
+    }
+
+    def verify(source, first, merged, state, page, remaining, **kwargs):
+        return dict(any_rejected=True, rejected_groups=remaining[:1], accepted_groups=remaining[1:], merged_state={})
+
+    def render(pptx, paths, directory, *, fallback_previews):
+        if directory.name == 'final_winners_render':
+            return fallback_previews[:-1], 'office_com'
+        return fallback_previews, 'office_com'
+
+    draft = {'pptx': tmp_path / 'draft.pptx', 'previews': [picture] * len(pages)}
+    hooks = SimpleNamespace(
+        compile_slide_irs=lambda paths, directory: {'pptx': directory / 'deck.pptx', 'previews': [picture] * len(paths)},
+        _office_text_layouts=lambda *args: {}, verify_and_merge_patch_groups=verify,
+        _stage_verified_subset=lambda *args: None, _restore_first_pass=lambda page: None,
+    )
+    with pytest.raises(RuntimeError, match='^Incomplete final_winners_render: expected 3 slides, got 2$'):
+        verify_hybrid_deck(hooks, pages, candidates, tmp_path, draft, draft['previews'], 'office_com', render)
+
+
 def test_deoverlap_normalizes_left_right_and_keeps_original_floor():
     left = node('left', 'ABCDEFGHABCDEFGH', [10, 22, 108, 28], 20)
     left['wrap'] = False

@@ -79,6 +79,8 @@ def verify_hybrid_deck(hooks, page_results, candidates_by_page, out_root,
                     final_comp['pptx'], winner_paths, out_root / 'final_winners_render',
                     fallback_previews=final_comp['previews'],
                 )
+                if len(final_renders) != len(winner_paths):
+                    raise RuntimeError(f'Incomplete final_winners_render: expected {len(winner_paths)} slides, got {len(final_renders)}')
     return final_comp, final_renders, final_render_backend, revised_any
 
 

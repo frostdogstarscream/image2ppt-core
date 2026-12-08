@@ -288,11 +288,13 @@ def _unpack_asset_bundle(
 
 def _resolve_staged_source_name(source_path, source_sha256, out_root=None):
     source = Path(source_path)
-    if out_root is not None:
-        preferred = Path(out_root) / source.name
-        if preferred.is_file() and digest(preferred) != source_sha256:
-            return f'source-{source_sha256[:12]}{source.suffix}'
-    return source.name
+    if out_root is None:
+        return source.name
+    for name in (source.name, f'source-{source_sha256[:12]}{source.suffix}', f'source-{source_sha256}{source.suffix}'):
+        candidate = Path(out_root) / name
+        if not os.path.lexists(candidate) or (candidate.is_file() and digest(candidate) == source_sha256):
+            return name
+    raise ValueError('Staged source image filename conflict in output directory')
 
 
 def _stage_source(source: Path, expected_sha: str, directory: Path) -> Path:
@@ -312,7 +314,7 @@ def _stage_source(source: Path, expected_sha: str, directory: Path) -> Path:
         if digest(staged) != expected_sha:
             raise ValueError('source image changed while copying')
         # A concurrent publisher may claim the basename before our atomic publish.
-        for _ in range(2):
+        for _ in range(3):
             try:
                 # Publish complete bytes atomically without replacing an older binding.
                 if os.name == 'nt':
@@ -321,7 +323,7 @@ def _stage_source(source: Path, expected_sha: str, directory: Path) -> Path:
                     os.link(staged, candidate)
                 return candidate
             except FileExistsError:
-                if digest(candidate) == expected_sha:
+                if candidate.is_file() and digest(candidate) == expected_sha:
                     return candidate
                 candidate = directory / _resolve_staged_source_name(source, expected_sha, directory)
         raise ValueError('bundled source already exists with a different SHA-256')
