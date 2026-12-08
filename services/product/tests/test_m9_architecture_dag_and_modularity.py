@@ -432,6 +432,52 @@ def test_nested_facade_patch_reuses_earlier_and_current_values(monkeypatch, mana
     assert not facade.__patch_history__
 
 
+def test_facade_pop_preserves_late_consumers_choice_on_next_push(monkeypatch):
+    from types import ModuleType
+    from unittest.mock import patch
+    from product.facade import install_facade
+
+    facade, late = ModuleType('pop_facade'), ModuleType('late_consumer')
+    original, outer, middle = object(), object(), object()
+    facade.hook = original
+    monkeypatch.setitem(sys.modules, facade.__name__, facade)
+    install_facade(facade.__name__, (), [late.__name__])
+
+    with patch.object(facade, 'hook', outer), patch.object(facade, 'hook', middle):
+        with patch.object(facade, 'hook', outer):
+            late.hook = facade.hook
+            monkeypatch.setitem(sys.modules, late.__name__, late)
+            late.hook = middle
+        with patch.object(facade, 'hook', outer):
+            assert facade.hook is outer
+            assert late.hook is middle
+    assert facade.hook is original and late.hook is middle
+    assert not facade.__patch_history__
+
+
+def test_facade_repeat_push_remembers_existing_divergence(monkeypatch):
+    from types import ModuleType
+    from unittest.mock import patch
+    from product.facade import install_facade
+
+    facade, owner = ModuleType('repeat_facade'), ModuleType('repeat_owner')
+    original, replacement = object(), object()
+    facade.hook = owner.hook = original
+    monkeypatch.setitem(sys.modules, facade.__name__, facade)
+    install_facade(facade.__name__, [owner])
+
+    with patch.object(facade, 'hook', replacement):
+        owner.hook = original
+        with patch.object(facade, 'hook', replacement):
+            assert owner.hook is original
+            owner.hook = replacement
+            with patch.object(facade, 'hook', original):
+                assert facade.hook is original
+                assert owner.hook is replacement
+    assert facade.hook is original and owner.hook is replacement
+    assert not facade.__patch_history__
+
+
 def test_pipeline_module_hooks_drive_all_four_stage_adapters(tmp_path, monkeypatch):
     from product.native_synthesis import pipeline
     from product.native_synthesis.contracts import AssetBundle, NativeSlideBlueprint

@@ -27,6 +27,7 @@ def lazy_exports(namespace, symbols, *, aliases=None, modules=None):
 
 def install_facade(module_name, modules, consumer_names=()):
     independent_bindings: dict[str, set[ModuleType]] = {}
+    all_targets = lambda: (*modules, *(sys.modules.get(key) for key in consumer_names))
 
     class Facade(ModuleType):
         def __setattr__(self, name, value):
@@ -56,21 +57,29 @@ def install_facade(module_name, modules, consumer_names=()):
             independent = independent_bindings.setdefault(name, set())
             if mode == "pop":
                 previous, modified = stack.pop()
-                for target in modified:
-                    if target in independent:
+                modified_set = set(modified)
+                for target in all_targets():
+                    if target is None or target in independent or name not in vars(target):
                         continue
-                    if name in vars(target) and vars(target)[name] is original:
+                    if vars(target)[name] is not original:
+                        independent.add(target)
+                    elif target in modified_set:
                         setattr(target, name, previous)
-                    else:
+                    elif previous is not original:
+                        # A consumer loaded inside this layer keeps the binding it imported.
                         independent.add(target)
                 if not stack:
                     del independent_bindings[name]
                     del self.__patch_history__[name]
             elif unchanged:
+                for target in all_targets():
+                    if (target is not None and target not in independent
+                            and name in vars(target) and vars(target)[name] is not original):
+                        independent.add(target)
                 stack.append((original, []))
             else:
                 modified = []
-                for target in (*modules, *(sys.modules.get(key) for key in consumer_names)):
+                for target in all_targets():
                     if target is None or target in independent or name not in vars(target):
                         continue
                     if vars(target)[name] is original:
